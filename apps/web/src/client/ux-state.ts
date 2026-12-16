@@ -285,6 +285,7 @@ export function saveNavPosition(
 export type LocalOutboundState = "sending" | "failed";
 
 export interface LocalOutboundMessage {
+  readonly reviewed_group_draft?: boolean;
   readonly local_id: string;
   readonly thread_id: string;
   readonly sender_handle?: string | undefined;

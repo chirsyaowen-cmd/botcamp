@@ -16337,3 +16337,44 @@ input:is([type="checkbox"], [type="radio"]) {
 }
 .bc-project-links strong { font-weight: 550; font-size: 13px; }
 .bc-project-links small { color: var(--text-secondary); font-size: 12px; margin-top: 3px; }
+
+.bc-hover-bar.expanded:has(.bc-draft-menu) { transform: none; z-index: 80; }
+.bc-draft-menu {
+  position: fixed; width: 166px; display: grid; padding: 6px;
+  border-radius: 14px; border: 1px solid var(--border-subtle);
+  background: var(--bg-surface); box-shadow: var(--shadow-popover);
+}
+.bc-draft-menu button, .bc-private button:not(.primary) {
+  border: 0; background: transparent; cursor: pointer; color: var(--ui-accent);
+  padding: 6px; font: inherit; border-radius: 8px;
+}
+.bc-draft-menu button { padding: 9px 12px; text-align: left; font-size: 13px; color: var(--text-primary); }
+.bc-draft-menu button:hover, .bc-private button:not(.primary):hover { background: #648ef51a; }
+.bc-private {
+  display: flex; flex-direction: column; gap: 7px; flex: 0 1 auto;
+  max-height: 55%; min-height: 166px; overflow: auto; font-size: 13px;
+  padding: 10px 16px; margin: 6px 16px 14px; border-radius: 18px;
+  background: color-mix(in srgb, var(--bg-surface) 95%, #77aaff);
+  border: 1px solid #80a9ee66; color: var(--text-primary);
+}
+.bc-private header, .bc-private footer, .bc-private header span {
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+}
+.bc-private header span { color: var(--text-secondary); margin-right: auto; font-size: 12px; }
+.bc-private blockquote, .bc-private article {
+  margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.55;
+}
+.bc-private blockquote {
+  border-left: 3px solid #80a9ee; padding-left: 10px; max-height: 64px;
+  min-height: 36px; overflow: auto; color: var(--text-secondary);
+}
+.bc-private blockquote b { display: block; }
+.bc-private select { align-self: start; background: var(--bg-surface); color: inherit; border: none; max-width: 100%; }
+.bc-private [role=log] { overflow: auto; min-height: 0; }
+.bc-private article p { margin: 6px 0; font-size: 14px; }
+.bc-private article + article { border-top: 1px solid var(--border-subtle); padding-top: 10px; }
+.bc-private textarea {
+  resize: none; flex: 1; min-width: 90px; border-radius: 12px; font: inherit; color: inherit;
+  background: var(--bg-surface); border: 1px solid var(--border-subtle); padding: 9px;
+}
+.bc-private button:disabled, .bc-draft-menu button:disabled { opacity: .5; cursor: default; }

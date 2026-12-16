@@ -1,3 +1,6 @@
+import { PrivateDraftPanel } from "./PrivateDraftPanel.js";
+import { getStoredApiBaseUrl } from "../api.js";
+import { buildAccountThreadScopeKey } from "../ux-state.js";
 import {
   ArrowUp,
   BellOff,
@@ -192,6 +195,8 @@ export interface PendingUploads {
 }
 
 export interface ImStageProps {
+  readonly messagesByThread: Readonly<Record<string, readonly MessageView[]>>;
+  readonly onOpenDraftThread: (id: string) => void;
   readonly uploads: PendingUploads;
   readonly onChangeUploads: (change: (prev: PendingUploads) => PendingUploads) => void;
   readonly me: ActorView | null;
@@ -202,6 +207,7 @@ export interface ImStageProps {
   readonly draft: string;
   readonly onChangeDraft: (threadId: string, text: string) => void;
   readonly onSendMessage: (params: {
+    readonly reviewed_group_draft?: boolean;
     readonly threadId: string;
     readonly body: string;
     readonly replyToMessageId?: string;
@@ -420,6 +426,8 @@ export function OnboardingCoachBar({
 }
 
 export function ImStage({
+  messagesByThread,
+  onOpenDraftThread,
   me,
   thread,
   messages,
@@ -498,6 +506,17 @@ export function ImStage({
   onBatchScheduleCliIntents,
   onPublishTaskToDealSpace,
 }: ImStageProps) {
+  const [quote, setQuote] = useState<MessageView | null>(null);
+  const privateSource = quote?.thread_id === thread?.thread_id ? quote : null;
+  useEffect(() => {
+    if (privateSource && messages.some(m => m.message_id === privateSource.message_id &&
+        (m.is_retracted || m.updated_at !== privateSource.updated_at))) {
+      setQuote(null);
+      onNotifyError?.("原消息已变更或撤回，已关闭私下起草。");
+    }
+  }, [privateSource, messages, onNotifyError]);
+  const [manualSend, setManualSend] = useState(() => new Set<string>());
+  const [menuPosition, setMenuPosition] = useState({ left: 0, top: 0 });
   const [replyTarget, setReplyTarget] = useState<MessageView | null>(null);
   const [sending, setSending] = useState(false);
   const sendingRef = useRef(false);
@@ -545,6 +564,18 @@ export function ImStage({
   const [collabMode, setCollabMode] = useState<CollabExecutionMode>("single");
   const [collabMenuOpen, setCollabMenuOpen] = useState(false);
   const [hoverMoreMsgId, setHoverMoreMsgId] = useState<string | null>(null);
+  useEffect(() => {
+    if (!hoverMoreMsgId) return;
+    const dismiss = (event: Event) => {
+      if (!(event.target instanceof Element && event.target.closest(".bc-hover-bar"))) setHoverMoreMsgId(null);
+    };
+    document.addEventListener("pointerdown", dismiss);
+    document.addEventListener("scroll", dismiss, true);
+    return () => {
+      document.removeEventListener("pointerdown", dismiss);
+      document.removeEventListener("scroll", dismiss, true);
+    };
+  }, [hoverMoreMsgId]);
   const [coachOverlayVisible, setCoachOverlayVisible] = useState(false);
   const [cliThreadEventFilter, setCliThreadEventFilter] =
     useState<CliEventFilterTab>("all");
@@ -576,6 +607,8 @@ export function ImStage({
   useEffect(() => {
     if (thread?.thread_id !== prevThreadIdRef.current) {
       prevThreadIdRef.current = thread?.thread_id ?? null;
+      setQuote(null);
+      setHoverMoreMsgId(null);
       setReplyTarget(null);
       setEditingMessageId(null);
       setEditingDraft("");
@@ -668,7 +701,7 @@ export function ImStage({
     }
     const isNearBottom =
       el.scrollHeight - el.scrollTop - el.clientHeight < 180;
-    if (isFirstLoad || isNearBottom || messages.length > prevMsgCountRef.current) {
+    if (isFirstLoad || isNearBottom || (!privateSource && messages.length > prevMsgCountRef.current)) {
       el.scrollTop = el.scrollHeight;
     }
     prevMsgCountRef.current = messages.length;
@@ -846,7 +879,24 @@ export function ImStage({
     }
   };
 
+  const guardKey = "bc:confirm:" + buildAccountThreadScopeKey(me?.handle, thread.thread_id, getStoredApiBaseUrl());
+  let clickOnly = manualSend.has(guardKey);
+  try { clickOnly ||= sessionStorage.getItem(guardKey) === "1"; } catch { /* storage disabled */ }
+  const requireClick = (active: boolean) => {
+    setManualSend(prev => {
+      const next = new Set(prev);
+      if (active) next.add(guardKey);
+      else next.delete(guardKey);
+      return next;
+    });
+    try {
+      if (active) sessionStorage.setItem(guardKey, "1");
+      else sessionStorage.removeItem(guardKey);
+    } catch { /* keep the in-memory guard */ }
+  };
+
   const handleSubmit = async (): Promise<void> => {
+    if (privateSource) return;
     const trimmed = draft.trim();
     const hasPendingFiles = pendingUploads.length > 0;
     if ((trimmed.length === 0 && !hasPendingFiles) || uploadingFiles || sending || sendingRef.current) {
@@ -860,12 +910,14 @@ export function ImStage({
       await onSendMessage({
         threadId: thread.thread_id,
         body: trimmed,
+        ...(clickOnly ? { reviewed_group_draft: true } : {}),
         ...(replyTarget ? { replyToMessageId: replyTarget.message_id } : {}),
         ...(attachments.length > 0 ? { attachments } : {}),
         ...(effectiveCollabMode !== "single"
           ? { collab_execution_mode: effectiveCollabMode }
           : {}),
       });
+      requireClick(false);
       onChangeDraft(thread.thread_id, "");
       setReplyTarget(null);
       onChangeUploads((prev) => ({
@@ -1612,7 +1664,7 @@ export function ImStage({
     <main
       className={`bc-stage bc-im-stage ${isDraggingFiles ? "dragging-files" : ""}`}
       onDragOver={(e) => {
-        if (!canPostInThread) return;
+        if (!canPostInThread || privateSource) return;
         if (e.dataTransfer.types.includes("Files")) {
           e.preventDefault();
           setIsDraggingFiles(true);
@@ -1625,7 +1677,7 @@ export function ImStage({
       }}
       onDrop={(e) => {
         setIsDraggingFiles(false);
-        if (!canPostInThread) return;
+        if (!canPostInThread || privateSource) return;
         if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
           e.preventDefault();
           void handleUploadSelectedFiles(e.dataTransfer.files);
@@ -2569,6 +2621,7 @@ export function ImStage({
                             <button
                               type="button"
                               className="bc-hover-btn"
+                              disabled={Boolean(privateSource)}
                               aria-label="引用回复"
                               title="引用回复"
                               onClick={() => {
@@ -2578,6 +2631,7 @@ export function ImStage({
                             >
                               <CornerUpLeft size={13} />
                             </button>
+                            {thread.thread_kind !== "group" && (
                             <button
                               type="button"
                               className="bc-hover-btn"
@@ -2589,6 +2643,7 @@ export function ImStage({
                             >
                               <Star size={13} />
                             </button>
+                            )}
                             <button
                               type="button"
                               className={`bc-hover-btn ${isHoverMoreOpen ? "active" : ""}`}
@@ -2596,15 +2651,33 @@ export function ImStage({
                               aria-expanded={isHoverMoreOpen}
                               aria-label="更多操作"
                               title="更多操作"
-                              onClick={() =>
-                                setHoverMoreMsgId(
-                                  isHoverMoreOpen ? null : msg.message_id,
-                                )
-                              }
+                              onClick={e => {
+                                const rect = e.currentTarget.getBoundingClientRect();
+                                setMenuPosition({
+                                  left: Math.max(8, Math.min(window.innerWidth - 174, rect.left - 60)),
+                                  top: Math.max(8, Math.min(window.innerHeight - 195, rect.bottom + 4)),
+                                });
+                                setHoverMoreMsgId(isHoverMoreOpen ? null : msg.message_id);
+                              }}
                             >
                               <MoreHorizontal size={13} />
                             </button>
-                            {isHoverMoreOpen && canPinInThread ? (
+                            {isHoverMoreOpen && thread.thread_kind === "group" && (
+                              <div className="bc-draft-menu" style={menuPosition} onClick={() => setHoverMoreMsgId(null)}>
+                                <button disabled={sending || uploadingFiles || msg.streaming_state !== "final" || !msg.body.trim()}
+                                  onClick={() => {
+                                    setEditingMessageId(null);
+                                    setQuote(msg);
+                                  }}>问我的 Agent</button>
+                                <button data-testid="save-message-btn" onClick={() => void onCollectMessageToSaved(msg.message_id)}>收藏</button>
+                                <button data-testid="pin-message-btn" disabled={!canPinInThread}
+                                  onClick={() => void onPinMessage(thread.thread_id, isPinnedThis ? null : msg.message_id)}>
+                                  {isPinnedThis ? "取消置顶" : "置顶"}
+                                </button>
+                                <button onClick={() => void navigator.clipboard.writeText(msg.body).catch(() => onNotifyError?.("复制失败"))}>复制</button>
+                              </div>
+                            )}
+                            {isHoverMoreOpen && thread.thread_kind !== "group" && canPinInThread ? (
                               <button
                                 type="button"
                                 className="bc-hover-btn"
@@ -2623,7 +2696,7 @@ export function ImStage({
                               </button>
                             ) : null}
                             {isHoverMoreOpen &&
-                            isMine &&
+                            isMine && !privateSource &&
                             msg.streaming_state !== "streaming" ? (
                               <button
                                 type="button"
@@ -3277,7 +3350,7 @@ export function ImStage({
                                 marginLeft: 4,
                               }}
                             >
-                              {onRetryLocalMessage ? (
+                              {onRetryLocalMessage && !privateSource ? (
                                 <button
                                   type="button"
                                   className="bc-btn sm primary"
@@ -3289,7 +3362,7 @@ export function ImStage({
                                   重试发送
                                 </button>
                               ) : null}
-                              {onDismissLocalMessage ? (
+                              {onDismissLocalMessage && !privateSource ? (
                                 <button
                                   type="button"
                                   className="bc-btn sm"
@@ -3598,7 +3671,24 @@ export function ImStage({
       </div>
 
       {/* Clean Task-First Composer */}
-      {canPostInThread ? (
+      {privateSource ? (
+        <PrivateDraftPanel key={privateSource.message_id}
+          source={privateSource} title={thread.title} messages={messagesByThread}
+          onClose={() => setQuote(null)}
+          onOpen={id => { setQuote(null); onOpenDraftThread(id); }}
+          onAdopt={body => {
+            if ((draft || replyTarget || pendingUploads.length) &&
+                !window.confirm("群里已有未发送的草稿、引用或附件。确定替换为这版正文吗？")) return;
+            setReplyTarget(null);
+            setCollabMode("single");
+            onChangeUploads(() => ({ busy: false, files: [] }));
+            requireClick(true);
+            onChangeDraft(thread.thread_id, body);
+            setQuote(null);
+            requestAnimationFrame(() => textareaRef.current?.focus());
+          }}
+        />
+      ) : canPostInThread ? (
         <div className="bc-composer-wrap">
           {mentionTrigger ? (
             <div className="bc-autocomplete-popover" data-testid="mention-popover">
@@ -3763,7 +3853,7 @@ export function ImStage({
                 type="button"
                 className="bc-hover-btn"
                 title="清空当前草稿"
-                onClick={() => onChangeDraft(thread.thread_id, "")}
+                onClick={() => { requireClick(false); onChangeDraft(thread.thread_id, ""); }}
               >
                 清空草稿
               </button>
@@ -3944,7 +4034,7 @@ export function ImStage({
                   }
                   if (e.key === "Enter" && !e.shiftKey) {
                     e.preventDefault();
-                    void handleSubmit();
+                    if (!clickOnly) void handleSubmit();
                   }
                 }}
               />
@@ -3958,9 +4048,10 @@ export function ImStage({
                   (draft.trim().length === 0 && pendingUploads.length === 0)
                 }
                 onClick={() => void handleSubmit()}
-                title="发送消息 (Enter)"
+                title={clickOnly ? "发送到群" : "发送消息 (Enter)"}
+                style={clickOnly ? { width: "auto", paddingInline: 14, borderRadius: 18 } : undefined}
               >
-                <ArrowUp size={16} strokeWidth={2.4} />
+                {clickOnly ? "发送到群" : <ArrowUp size={16} strokeWidth={2.4} />}
               </button>
             </div>
           </div>

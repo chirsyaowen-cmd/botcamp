@@ -4872,6 +4872,7 @@ export function App() {
     readonly attachments?: readonly MessageView["attachments"][number][];
     readonly collab_execution_mode?: CollabExecutionMode;
     readonly reuseLocalId?: string;
+    readonly reviewed_group_draft?: boolean;
   }): Promise<void> => {
     const senderActor = meRef.current;
     if (!senderActor) {
@@ -4896,6 +4897,7 @@ export function App() {
       `local_${String(Date.now())}_${Math.random().toString(36).slice(2, 8)}`;
     const optimisticEntry: LocalOutboundMessage = {
       local_id: localId,
+      ...(params.reviewed_group_draft ? { reviewed_group_draft: true } : {}),
       thread_id: params.threadId,
       sender_handle: senderHandle,
       server_key: serverKey,
@@ -4916,6 +4918,7 @@ export function App() {
       const res = await platformApi.sendMessage(params.threadId, {
         body: params.body,
         client_message_id: localId,
+        ...(params.reviewed_group_draft ? { reviewed_group_draft: true } : {}),
         ...(params.replyToMessageId
           ? { reply_to_message_id: params.replyToMessageId }
           : {}),
@@ -4988,6 +4991,7 @@ export function App() {
         : {}),
       ...(localMsg.attachments ? { attachments: localMsg.attachments } : {}),
       reuseLocalId: localMsg.local_id,
+      ...(localMsg.reviewed_group_draft ? { reviewed_group_draft: true } : {}),
     });
   };
 
@@ -6409,6 +6413,13 @@ export function App() {
         />
       ) : section === "im" ? (
         <ImStage
+          key={renderSessionGen}
+          messagesByThread={messagesByThread}
+          onOpenDraftThread={(id) => {
+            if (sessionGenerationRef.current !== renderSessionGen) return;
+            handleSelectThread(id);
+            void refreshThreads(renderSessionGen);
+          }}
           me={me}
           thread={selectedThread}
           messages={currentMessages}

@@ -3145,6 +3145,13 @@ export function normalizeHandle(raw: string): string {
   return cleaned;
 }
 
+// Preserve the original version boundaries in storage, not the rendered transcript.
+function displayMessageBody(message: { message_id: string; body: string }): string {
+  return message.message_id.startsWith("msg_draft_")
+    ? message.body.replace(/<\/?draft>/gu, "\n\n").trim()
+    : message.body;
+}
+
 export function extractMentions(text: string): readonly string[] {
   const seen = new Set<string>();
   const out: string[] = [];
@@ -7507,6 +7514,10 @@ export class PlatformStore {
       );
       CREATE INDEX IF NOT EXISTS idx_platform_follows_followee ON platform_follows(followee_actor_id);
 
+      CREATE TABLE IF NOT EXISTS im_draft_agents (
+        owner_actor_id TEXT PRIMARY KEY REFERENCES platform_actors(actor_id) ON DELETE CASCADE,
+        bot_actor_id TEXT NOT NULL REFERENCES platform_actors(actor_id) ON DELETE CASCADE
+      );
       CREATE TABLE IF NOT EXISTS im_threads (
         thread_id TEXT PRIMARY KEY,
         thread_kind TEXT NOT NULL CHECK (thread_kind IN ('direct', 'group', 'channel')),
@@ -12014,7 +12025,7 @@ export class PlatformStore {
             message_kind: lastMsgRow.message_kind,
             body: lastMsgRow.retracted_at
               ? "一条消息已撤回"
-              : truncatePreview(lastMsgRow.body, 120),
+              : truncatePreview(displayMessageBody(lastMsgRow), 120),
             created_at: lastMsgRow.created_at,
           })
         : null;
@@ -13724,12 +13735,12 @@ export class PlatformStore {
               : parent.sender_display_name,
           body_preview: parent.retracted_at
             ? "一条消息已撤回"
-            : truncatePreview(parent.body, 100),
+            : truncatePreview(displayMessageBody(parent), 100),
         });
       }
     }
 
-    let displayBody = row.body;
+    let displayBody = displayMessageBody(row);
     let forwardedPost: PlatformForwardedPostPreview | null = null;
     let forwardedPostDeleted = false;
     if (row.forwarded_post_id) {
@@ -13871,7 +13882,7 @@ export class PlatformStore {
                 : srcMsg.sender_display_name,
             body_preview: srcMsg.retracted_at
               ? "一条消息已撤回"
-              : truncatePreview(srcMsg.body, 140),
+              : truncatePreview(displayMessageBody(srcMsg), 140),
             thread_title: srcMsg.thread_title || "私聊会话",
           });
         }
@@ -14215,6 +14226,96 @@ export class PlatformStore {
       tasks,
       has_older: hasOlder,
     });
+  }
+
+  draftAgents(ownerId: string) {
+    const owner = this.requireActorRowById(ownerId);
+    const rows = this.prepareStmt(
+      `SELECT * FROM platform_actors WHERE owner_actor_id = ? AND kind = 'bot'
+       AND bot_engine IN ('cloud_api', 'local_oar') ORDER BY created_at, actor_id`,
+    ).all(ownerId) as unknown as ActorRow[];
+    const agents = owner.kind !== "human" ? [] : rows
+      .filter(row => !this.isBlockedEitherDirection(ownerId, row.actor_id))
+      .map(row => this.mapActorRow(row));
+    const saved = this.prepareStmt(
+      "SELECT bot_actor_id FROM im_draft_agents WHERE owner_actor_id = ?",
+    ).get(ownerId) as { bot_actor_id: string } | undefined;
+    return { agents, selected: saved?.bot_actor_id ?? (agents.length === 1 ? agents[0]?.actor_id : null) };
+  }
+
+  openDraftAgent(ownerId: string, botId: string) {
+    const bot = this.draftAgents(ownerId).agents.find(a => a.actor_id === botId);
+    if (!bot || this.getBotOwnerActorId(botId) !== ownerId) {
+      throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403, "请选择自己的 Agent。");
+    }
+    const { thread } = this.createOrGetDirectThread(ownerId, bot.handle);
+    this.prepareStmt(
+      `INSERT INTO im_draft_agents (owner_actor_id, bot_actor_id) VALUES (?, ?)
+       ON CONFLICT(owner_actor_id) DO UPDATE SET bot_actor_id = excluded.bot_actor_id`,
+    ).run(ownerId, botId);
+    return thread;
+  }
+
+  // Check the live source even on ledger replays. Never hydrate a group timeline.
+  privateDraftContext(params: {
+    ownerId: string;
+    threadId: string;
+    sourceThreadId: string;
+    sourceId: string;
+    sourceUpdatedAt: string;
+    botId: string;
+    previousId: string | null;
+  }) {
+    const { ownerId, threadId, sourceThreadId, sourceId, botId } = params;
+    const { thread } = this.requireThreadMembership(threadId, ownerId);
+    const source = this.requireThreadMembership(sourceThreadId, ownerId);
+    const { agents, selected } = this.draftAgents(ownerId);
+    const bot = agents.find(agent => agent.actor_id === botId);
+    if (thread.thread_kind !== "direct" || thread.direct_pair_key !== buildDirectPairKey(ownerId, botId) ||
+        this.getThreadMemberActorIds(threadId).length !== 2 || !this.getMemberRow(threadId, botId) ||
+        source.thread.thread_kind !== "group" || !bot || bot.kind !== "bot" ||
+        selected !== botId) {
+      throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403, "只能在本人主 Agent 私聊中起草。");
+    }
+    this.assertNotBlockedEitherDirection(ownerId, botId);
+    const message = this.getMessageByIdForViewer(sourceId, ownerId);
+    if (!message || message.thread_id !== sourceThreadId || message.is_retracted ||
+        message.streaming_state !== "final" || message.message_kind === "system" ||
+        message.updated_at !== params.sourceUpdatedAt || !message.body.trim()) {
+      throw new BotCampApiError(API_ERROR_CODES.NOT_FOUND, 404, "原消息已变更或不可用，请重新选择。");
+    }
+    // Follow only explicit pairs from this quote, never unrelated messages in the same DM.
+    const history: { request: string; reply: string }[] = [];
+    let id = params.previousId;
+    while (id && history.length < 8) {
+      const reply = this.getMessageByIdForViewer(id, ownerId);
+      const request = reply?.reply_to && this.getMessageByIdForViewer(reply.reply_to.message_id, ownerId);
+      if (!reply || !request || !id.startsWith("msg_draft_") || reply.edited_at || request.edited_at ||
+          reply.thread_id !== threadId || request.thread_id !== threadId ||
+          reply.sender.actor_id !== botId || request.sender.actor_id !== ownerId ||
+          reply.streaming_state !== "final" || reply.is_retracted || request.is_retracted ||
+          request.forwarded_message?.message_id !== sourceId || request.seq >= reply.seq) {
+        throw new BotCampApiError(API_ERROR_CODES.VALIDATION_FAILED, 400, "所选私聊版本不可用。");
+      }
+      history.unshift({ request: request.body, reply: reply.body });
+      id = request.reply_to?.message_id ?? null;
+    }
+    return { bot, material: message.body, history, previousId: params.previousId };
+  }
+
+  draftBody(params: Parameters<PlatformStore["privateDraftContext"]>[0]): string {
+    const { previousId } = this.privateDraftContext(params);
+    const row = previousId ? this.prepareStmt(
+      "SELECT body FROM im_messages WHERE message_id = ? AND retracted_at IS NULL",
+    ).get(previousId) as { body: string } | undefined : undefined;
+    const parts = row?.body.split(/(<\/?draft>)/u);
+    if (!parts || parts.length !== 5 || parts[1] !== "<draft>" || parts[3] !== "</draft>" || !parts[2]?.trim()) {
+      throw new BotCampApiError(API_ERROR_CODES.VALIDATION_FAILED, 400, "回复没有独立正文，请让 Agent 重新生成。");
+    }
+    // Neutralize actionable mentions and commands, preserving email addresses and URLs.
+    return parts[2].trim()
+      .replace(/(^|[^\w@])@(?=[a-zA-Z0-9_]{2})/gu, "$1＠")
+      .replace(/(^|\s)\/(?=[a-zA-Z0-9_\u4e00-\u9fff-])/gu, "$1／");
   }
 
   sendMessage(params: {
@@ -25055,6 +25156,7 @@ export class PlatformStore {
   }
 
   createBotPlaceholderMessage(params: {
+    readonly privateDraft?: boolean;
     readonly threadId: string;
     readonly botActorId: string;
     readonly body: string;
@@ -25069,6 +25171,7 @@ export class PlatformStore {
   } {
     return this.runInTransaction(() => {
       const inserted = this.insertMessageInternal({
+        ...(params.privateDraft ? { explicitMessageId: "msg_draft_" + randomUUID().replaceAll("-", "") } : {}),
         threadId: params.threadId,
         senderActorId: params.botActorId,
         messageKind: params.messageKind ?? "bot_stream",

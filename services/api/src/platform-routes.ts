@@ -3834,6 +3834,28 @@ export async function handlePlatformRoute(
     };
   }
 
+  if (pathname === "/v1/platform/im/draft-agent") {
+    if (method === "GET") return { status: 200, body: ctx.store.draftAgents(me.actor_id) };
+    if (method === "POST") {
+      const botId = asOptionalString(asObject(req.body)["bot_actor_id"]) ?? "";
+      return { status: 200, body: { thread: ctx.store.openDraftAgent(me.actor_id, botId) } };
+    }
+  }
+
+  const draftBodyMatch = /^\/v1\/platform\/im\/threads\/([^/]+)\/draft-body$/.exec(pathname);
+  if (draftBodyMatch && method === "POST") {
+    const input = asObject(req.body);
+    const body = ctx.store.draftBody({
+      ownerId: me.actor_id, threadId: decodeSegment(draftBodyMatch[1]),
+      sourceThreadId: asOptionalString(input["source_thread_id"]) ?? "",
+      sourceId: asOptionalString(input["forwarded_message_id"]) ?? "",
+      sourceUpdatedAt: asOptionalString(input["source_updated_at"]) ?? "",
+      botId: asOptionalString(input["bot_actor_id"]) ?? "",
+      previousId: asOptionalString(input["reply_id"]) ?? null,
+    });
+    return { status: 200, body: { body } };
+  }
+
   const threadMessagesMatch =
     /^\/v1\/platform\/im\/threads\/([^/]+)\/messages$/.exec(pathname);
   if (threadMessagesMatch) {
@@ -3896,7 +3918,26 @@ export async function handlePlatformRoute(
         headerIdempotencyKey ?? bodyIdempotencyKey ?? bodyClientMsgId;
       const clientMessageId = bodyClientMsgId ?? effectiveIdempotencyKey;
 
+      const reviewed = payload["reviewed_group_draft"] === true;
+      if (reviewed && (me.kind !== "human" || payload["private_draft"] !== undefined ||
+          ctx.store.getThreadSummaryForActor(threadId, me.actor_id).thread_kind !== "group")) {
+        throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403, "仅本人可确认群消息。");
+      }
+      const draft = payload["private_draft"] === undefined ? null : asObject(payload["private_draft"]);
+      if (draft && (!clientMessageId || !forwardedMessageId || taskId || forwardedPostId ||
+          payload["attachments"] !== undefined || collabExecutionMode !== undefined || !ctx.orchestrator)) {
+        throw new BotCampApiError(API_ERROR_CODES.VALIDATION_FAILED, 400, "私下起草需要独立请求编号和原消息。");
+      }
+      const resolveDraft = () => draft && ctx.store.privateDraftContext({
+        ownerId: me.actor_id, threadId, sourceId: forwardedMessageId ?? "",
+        sourceThreadId: asOptionalString(draft["source_thread_id"]) ?? "",
+        sourceUpdatedAt: asOptionalString(draft["source_updated_at"]) ?? "",
+        botId: asOptionalString(draft["bot_actor_id"]) ?? "",
+        previousId: replyToMessageId,
+      });
+
       const executeSendMessageCore = () => {
+        const privateDraft = resolveDraft();
         const res = ctx.store.sendMessage({
           threadId,
           senderActorId: me.actor_id,
@@ -3968,6 +4009,8 @@ export async function handlePlatformRoute(
           ctx.orchestrator?.onHumanThreadMessage({
             threadId,
             message: res.message,
+            ...(privateDraft ? { privateDraft } : {}),
+            ...(reviewed ? { reviewedGroupDraft: true } : {}),
             ...(collabExecutionMode !== undefined
               ? { collabExecutionMode }
               : {}),
@@ -3993,6 +4036,8 @@ export async function handlePlatformRoute(
           businessParams: {
             thread_id: threadId,
             body: body.trim(),
+            ...(draft ? { private_draft: draft } : {}),
+            ...(reviewed ? { reviewed_group_draft: true } : {}),
             reply_to_message_id: replyToMessageId,
             forwarded_post_id: forwardedPostId,
             forwarded_message_id: forwardedMessageId,
@@ -4030,6 +4075,7 @@ export async function handlePlatformRoute(
           };
         }
 
+        if (draft) resolveDraft();
         ctx.store.requireCanViewThread(threadId, me.actor_id);
         const replayedMessageId =
           idem.body.message_id ?? idem.body.message?.message_id ?? null;
