@@ -6,7 +6,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { parseArgs } from "node:util";
 import {
-  API_ERROR_CODES, BotCampApiError, changeShelf, emptyShelf, shelfScope, collaborationEndpoint,
+  API_ERROR_CODES, BotCampApiError, changeShelf, emptyShelf, shelfScope, collaborationEndpoint, draftComparisonEndpoint,
   type ApiErrorEnvelope, type LocalGoal, type PrivateShelf, type ShelfChange,
   type V55Action, type V55Home, type RegionAction, type RegionHome,
 } from "@botcamp/contracts";
@@ -483,7 +483,8 @@ async function collabCommand(args: readonly string[], stdinFd: number) {
     usage: "collab <action> (--db-path <existing SQLite file> | --api-url <base URL> | --postgres) --token <human session> [--json <object>]",
     main: "collab main --api-url URL --json '{\"main_id\":\"…\",\"client_message_id\":\"…\",\"body\":\"…\"}' (repeat unchanged to read the reply)",
     review: "collab review-consent --api-url URL --json '{\"action\":\"allow\",\"consent_id\":\"…\",\"limit_reads\":3}' (owner only, decline or revoke without limit_reads)",
-    actions: ["home", "review-consent", "main", ...collabActions, "shelf","personal","mobile-notify"],
+    compare: 'collab compare-drafts --api-url URL --json \'{"task_id":"…","from_artifact_id":"…","to_artifact_id":"…"}\'',
+    actions: ["home", "review-consent", "main", "compare-drafts", ...collabActions, "shelf","personal","mobile-notify"],
     privateTask: "For main, add task_title to start a task. To continue, pass the returned thread_id as task_thread_id with a new client_message_id. Pass a prior draft_message_id as reply_to_message_id to refer to that version.",
     regional: "collab region --help",
     circles: "collab circle --help",
@@ -507,7 +508,7 @@ async function collabCommand(args: readonly string[], stdinFd: number) {
   const apiUrl = values["api-url"]?.trim().replace(/\/+$/, "");
   const file = values["shelf-file"]?.trim();
   const token = (values.token ?? process.env["BOTCAMP_SESSION_TOKEN"])?.trim();
-  if (!action || !(regional ? [...regionalReads,...regionActions] : ["home","main","review-consent","shelf","circle","botrank","personal","mobile-notify",...collabActions]).includes(action)) invalidCli("Unknown action. See collab --help.");
+  if (!action || !(regional ? [...regionalReads,...regionActions] : ["home","main","compare-drafts","review-consent","shelf","circle","botrank","personal","mobile-notify",...collabActions]).includes(action)) invalidCli("Unknown action. See collab --help.");
   if ([apiUrl, dbPath, values.postgres].filter(Boolean).length !== 1)
     invalidCli("Choose exactly one of --api-url, --db-path and --postgres.");
   const pg=values.postgres ? postgresFromEnv(process.env) : undefined;
@@ -515,7 +516,7 @@ async function collabCommand(args: readonly string[], stdinFd: number) {
   if (regional && !apiUrl) invalidCli("Regional commands require the home gateway --api-url.");
   if (apiUrl) {
     const url = new URL(apiUrl);
-    if ((regional || ["main","review-consent","botrank","personal","mobile-notify","submit-step"].includes(action)) && url.protocol !== "https:" && !["localhost","127.0.0.1","[::1]"].includes(url.hostname)) {
+    if ((regional || ["main","compare-drafts","review-consent","botrank","personal","mobile-notify","submit-step"].includes(action)) && url.protocol !== "https:" && !["localhost","127.0.0.1","[::1]"].includes(url.hostname)) {
       invalidCli("Regional commands require HTTPS outside loopback.");
     }
     if (!["https:", "http:"].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
@@ -559,6 +560,12 @@ async function collabCommand(args: readonly string[], stdinFd: number) {
     return result;
   }
 
+  if (action === "compare-drafts") {
+    if (!apiUrl) invalidCli("Draft comparison requires --api-url.");
+    const path = draftComparisonEndpoint(input);
+    if (!path) invalidCli("Specify task_id, from_artifact_id and to_artifact_id.");
+    return request(path);
+  }
   if (action === "review-consent") {
     if (!apiUrl) invalidCli("Review decisions require --api-url and a human session.");
     return request("/v1/platform/im/review-consent", input);

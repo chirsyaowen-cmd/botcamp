@@ -3,7 +3,7 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { redactSensitiveDiagnostics } from "@botcamp/agent-adapter";
 import {
-  importMemory, reviewMemory, personalPrompt, parsePersonalSummary, collaborationEndpoint,
+  importMemory, reviewMemory, personalPrompt, parsePersonalSummary, collaborationEndpoint, draftComparisonEndpoint,
   isSyncWriteKey, previewMemorySupplement, previewMemorySync, syncInboxReceipt, syncInboxRequest, syncTemplate,
   personalKinds, memorySyncStatementLimit, memorySyncPacketLimit, memorySyncItemLimit,
   collaborationMcpStatus, regionProjectStatus, type RegionHome, type RegionAction,
@@ -200,6 +200,8 @@ const personalTools: readonly ReverseMcpToolDescriptor[] = Object.freeze([
   {name:"personal.review",description:"Compare a draft to an optional supplied excerpt locally. Returns evidence and questions for the owner. Never grants consent.",
     inputSchema:{type:"object",additionalProperties:false,required:["draft"],
       properties:{draft:{type:"string",maxLength:800},original:{type:"string",maxLength:8000}}}},
+  {name:"personal.compare_drafts",description:"Read and compare only the two draft versions selected by the owner.",
+    inputSchema:{type:"object",additionalProperties:false,properties:{}}},
   {name:"personal.main_turn",description:"Submit or recheck the exact private request delegated by the owner.",
     inputSchema:{type:"object",additionalProperties:false,properties:{}}},
   {name:"personal.pending",description:"Get only the owner's pending project count.",
@@ -815,6 +817,7 @@ class CollaborationTools {
     this.#scope = {
       projectIds: [...scope.projectIds],
       personal: {
+        ...(scope.personal?.compareDrafts ? {compareDrafts: {...scope.personal.compareDrafts}} : {}),
         ...(scope.personal?.mainTurn ? {mainTurn: {...scope.personal.mainTurn}} : {}),
         drafts:scope.personal?.drafts===true,pendingCount:scope.personal?.pendingCount===true,
         ...(isSyncWriteKey(scope.personal?.syncWriteKey) ? {syncWriteKey:scope.personal.syncWriteKey} : {})},
@@ -869,6 +872,7 @@ class CollaborationTools {
     if (this.#scope.circleIds?.length) tools.push(...circleTools);
     const personal = this.#scope.personal;
     tools.push(...personalTools.filter(t => t.name === "personal.main_turn" ? !!personal?.mainTurn :
+      t.name === "personal.compare_drafts" ? !!personal?.compareDrafts :
       t.name === "personal.pending" ? personal?.pendingCount :
       t.name === "personal.sync" ? !!personal?.syncWriteKey : personal?.drafts));
     const rank=this.#scope.botrank;
@@ -1003,6 +1007,12 @@ class CollaborationTools {
     if (tool_name.startsWith("personal.")) {
       checkCollaborationArguments(input);
       const done=(data:Record<string,unknown>):ReverseMcpToolCallResult=>({ok:true,tool_name,trace_id:"trc_"+randomUUID(),data});
+      if (tool_name === "personal.compare_drafts") {
+        const selection = this.#scope.personal?.compareDrafts;
+        const path = selection && draftComparisonEndpoint(selection);
+        if (!path) throw humanOnly();
+        return done(await this.#request(path) as Record<string, unknown>);
+      }
       if (tool_name === "personal.main_turn") {
         const turn = this.#scope.personal?.mainTurn;
         if (!turn) throw humanOnly();
