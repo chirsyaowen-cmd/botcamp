@@ -59,7 +59,7 @@ export function blocked(db:DatabaseSync,a:string,b:string,scope:string) {
   if(table(db,"bc_actor_blocks") && db.prepare(`SELECT 1 FROM bc_actor_blocks WHERE
     (blocker_actor_id=? AND blocked_actor_id=?) OR (blocker_actor_id=? AND blocked_actor_id=?)`).get(a,b,b,a)) return true;
   return table(db,"v55_discovery_feedback") && !!db.prepare(`SELECT 1 FROM v55_discovery_feedback
-    WHERE until_ms>? AND (reason='block' OR (circle_id=? AND reason IN ('busy','direction'))) AND
+    WHERE until_ms>? AND (reason='block' OR (circle_id=? AND reason='busy')) AND
     ((owner=? AND peer=?) OR (owner=? AND peer=?))`).get(Date.now(),scope.startsWith("circle:")?scope.slice(7):"",a,b,b,a);
 }
 export interface IntentRow {

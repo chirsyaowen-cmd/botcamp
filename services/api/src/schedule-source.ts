@@ -2,7 +2,6 @@ import { createHash } from "node:crypto";
 import { setTimeout as wait } from "node:timers/promises";
 import { redactSensitiveDiagnostics } from "@botcamp/agent-adapter";
 import { API_ERROR_CODES, BotCampApiError } from "@botcamp/contracts";
-import { resolveMatch } from "./botrank/recommend.js";
 import { access, table } from "./botrank/store.js";
 import { executeSpecialist, specialistEngine } from "./specialist-execution.js";
 import { CloudLlmDriver } from "./cloud-llm-driver.js";
@@ -178,19 +177,21 @@ async function commits(repo:string,since:number,now:number) {
 
 function opportunities(store:PlatformStore,owner:string,since:number,now:number) {
   const db=store.getDatabaseHandle();
-  const grant=access(db,owner);
-  // Like private reminders, consume only previously authorized local cards.
-  // Resolving them again enforces both parties' current consent and blocks.
-  const items=db.prepare(`SELECT i.source,i.version FROM im_notice_items i
+  const main=store.projectReviews.main(owner)?.actor_id ?? denied("主 Agent 不可用。");
+  const items=db.prepare(`SELECT i.source,i.version,i.created FROM im_notice_items i
     JOIN br_matches m ON i.source='match:'||m.id
-    WHERE i.owner=? AND i.kind='match' AND i.created>? AND i.created<=?
-      AND m.negotiation IS NULL ORDER BY i.created DESC, i.source`).all(owner,since,now);
-  return items.slice(0,reportLimit).map(row=>{
-    const id=String(row["source"]).slice(6);
-    const {mine,peer}=resolveMatch(db,owner,grant,id);
-    if(mine.id!==row["version"])denied("合作意图已发生变化，请重新确认。");
-    return {key:id,text:peer.alias+" · "+peer.summary,done:false};
-  });
+    WHERE i.owner=? AND i.main=? AND i.kind='match' AND i.state IN ('open','sent') AND i.created>? AND i.created<=?
+      AND m.negotiation IS NULL ORDER BY i.created DESC, i.source`).all(owner,main,since,now);
+  const list:{key:string,text:string,done:boolean}[]=[];
+  for(const row of items){
+    const match=store.notices.matchForNotice(owner,{
+      source:String(row["source"]),version:String(row["version"]),created:Number(row["created"]),
+    });
+    if(!match)continue;
+    list.push({key:match.id,text:match.alias+" · "+match.summary,done:false});
+    if(list.length>=reportLimit)break;
+  }
+  return list;
 }
 
 function tasks(store:PlatformStore,owner:string,start:string,end:string) {

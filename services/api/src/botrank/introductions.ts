@@ -12,6 +12,7 @@ import type { PlatformStore } from "../platform-store.js";
 import { rankContext } from "../storage/pg-runtime.js";
 import { isPostgres, pgNative } from "../storage/postgres.js";
 import { invalidateContactQueue, isPaused, takenOver } from "./contact-policy.js";
+import { suppressionFilter } from "./recommendation-rules.js";
 import { prechats } from "./prechat.js";
 import { clearGrant } from "./prechat-grant.js";
 import { evaluatePair } from "./constraints.js";
@@ -207,6 +208,7 @@ export class Introductions {
       if (!!decode(mine).profileIdentity!==!!decode(peer).profileIdentity) return;
       for (const [row,other] of [[mine,peer],[peer,mine]] as const) {
         if (isPaused(this.db,row.owner) || row.expires<=now || !decode(row).confirmed) return;
+        if (rankContext(this.db,row.owner,row.scope,()=>suppressionFilter(this.db,row.owner,now)(other.owner,row))) return;
         const source=sourceFor(this.db,row.owner,row.id);
         if (source) matchingSource(this.db,row.owner,source,undefined,true);
         const target=decode(other);
@@ -333,6 +335,15 @@ export class Introductions {
       WHERE c.owner=? ORDER BY p.created DESC,p.id`).all(owner) as unknown as RecordRow[];
   }
 
+  // Do not remove a transcript, a previous choice or an existing room.
+  // Only the owner sees that a pending introduction is no longer actionable.
+  private withheld(item:RecordRow,now=Date.now()) {
+    if(item.room)return false;
+    const mine=this.db.prepare("SELECT * FROM br_intents WHERE id=? AND owner=?")
+      .get(item.intent,item.owner) as unknown as IntentRow|undefined;
+    return !!mine && suppressionFilter(this.db,item.owner,now)(item.peer,mine);
+  }
+
   private decide(owner:string,action:Extract<IntroductionAction,{op:"decide"}>) {
     const id=clean(action.id,128,"确认记录");
     const {choice,revision}=action;
@@ -343,7 +354,7 @@ export class Introductions {
     if (item.room || item.revision!==revision || item.choice==="decline" ||
         (item.deadline!==null && item.deadline<=Date.now())) stale();
     const grant=this.grants(owner)[item.intent];
-    if (choice==="agree" && (!grant || !allowed(grant,Date.now()) || isPaused(this.db,owner))) denied();
+    if (choice==="agree" && (this.withheld(item) || !grant || !allowed(grant,Date.now()) || isPaused(this.db,owner))) denied();
     if (choice==="withdraw" && !(item.choice==="agree" || (item.choice==="pending" && grant?.autoGroup))) stale();
     if (!this.db.prepare(`UPDATE br_intro_choices SET choice=?,revision=revision+1
       WHERE pair=? AND owner=? AND revision=?`).run(choice,id,owner,revision).changes) stale();
@@ -369,6 +380,7 @@ export class Introductions {
       return this.groupView(owner,matchId);
     }
     const ready=row.choice==="agree" || (row.choice==="pending" && this.grants(owner)[row.intent]?.autoGroup);
+    if (!ready && this.withheld(row)) return {status:"unavailable",version:""};
     return {status:row.choice==="decline"?"declined":ready?"ready":"confirm",version};
   }
 
@@ -501,7 +513,7 @@ export class Introductions {
       }
       messages.sort((a,b)=>a.at.localeCompare(b.at));
       records.push({id:r.id,matchId:r.match_id,intentId:r.intent,revision:r.revision,state,
-        peer,reason:r.reason,messages,
+        peer,reason:r.reason,messages,...(this.withheld(r,now)?{recommendationStopped:true}:{}),
         ...(r.deadline!==null?{expiresAt:r.deadline}:{}),...(r.room?{room:r.room}:{})});
     }
     const unread=this.store.inbox.unreadIntroductions(owner);
@@ -531,7 +543,7 @@ export class Introductions {
       view.grants=grant && Object.hasOwn(view.grants,id)?{[id]:grant}:{};
     }
     if (delegated) return {cards:[],intents:[],introductionPrompts:view.records
-      .filter(r=>r.state==="ask").map(({id,peer,reason})=>({id,peer,reason}))};
+      .filter(r=>r.state==="ask" && !r.recommendationStopped).map(({id,peer,reason})=>({id,peer,reason}))};
     return {cards:[],intents:[],introductions:view};
   }
 }

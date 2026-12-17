@@ -59,11 +59,68 @@ async function network(){
     }
     return {id:actor.actor_id,send,mcp,cli,post,token};
   };
-  return {user,store,db:store.getDatabaseHandle()};
+  return {user,store,db:store.getDatabaseHandle(),apiUrl};
 }
 const request="采购500个保温杯，必须定制包装，正常情况下单价不能超过20元，如果10天以内可以交货，可以接受23元，最晚30天交货。";
 const fast="供应保温杯，单价22元，8天交货，支持定制包装，100个起订";
 const forbid={error:{data:{http_status:403}}};
+
+it("restricts private recommendation feedback to a specific delegation and rechecks its session", async () => {
+  const {user, store, apiUrl} = await network();
+  const owner = user("reader_rank"), supplier = user("maker_rank"), other = user("other_rank");
+  await supplier.post(fast, "保温杯供应");
+  const [card] = (await owner.post(request, "保温杯采购")).cards;
+  if (!card) throw Error("Missing match");
+  const name = "personal.recommendation_feedback";
+  const bridge = (personal: NonNullable<CollaborationMcpScope["personal"]>, sessionToken=owner.token) =>
+    new LocalReverseMcpBridge({apiUrl,collaboration:{projectIds:[],sessionToken,personal,
+      botrank:{members:true,feedback:true}}});
+  const call = (client: LocalReverseMcpBridge, args={}, tool=name) =>
+    client.handleMcpJsonRpcMessage({jsonrpc:"2.0",id:1,method:"tools/call",params:{name:tool,arguments:args}});
+  const list = {kind:"feedbackList"} as const;
+  const action = {kind:"feedbackSet" as const,scope:"pause" as const,recommendationId:card.recommendationId,requestId:randomUUID()};
+  const ordinary = bridge({drafts:true,mainTurn:{
+    main_id:"act_bot_doc_writer",client_message_id:randomUUID(),body:"接下来7天先别推荐maker_rank",
+  }});
+  const available = (client: LocalReverseMcpBridge) =>
+    client.handleMcpJsonRpcMessage({jsonrpc:"2.0",id:1,method:"tools/list"});
+  expect(await available(ordinary)).toMatchObject({result:{tools:expect.not.arrayContaining([expect.objectContaining({name})])}});
+  expect(await call(ordinary)).toMatchObject(forbid);
+  expect(await call(ordinary,{}, "personal.main_turn")).toMatchObject(forbid);
+  expect(await call(ordinary,{recommendationId:card.recommendationId,feedback:"mismatch"}, "botrank.feedback"))
+    .toHaveProperty("result");
+  for (const input of [list,action]) {
+    const response = await fetch(apiUrl+"/v1/platform/botrank/assistant",{method:"POST",
+      headers:{"content-type":"application/json",authorization:"Bearer "+owner.token},body:JSON.stringify(input)});
+    expect(response.status).toBe(403);
+  }
+  const write = bridge({recommendationFeedback:action});
+  expect(await available(write)).toMatchObject({result:{tools:expect.arrayContaining([expect.objectContaining({name})])}});
+  expect(await call(write,{scope:"person"})).toMatchObject(forbid);
+  expect(await call(bridge({recommendationFeedback:action},other.token))).toHaveProperty("error");
+  expect((await owner.send(list)).feedbackRules).toEqual([]);
+  const original = {...action};
+  action.recommendationId = "changed-after-delegation";
+  const read = bridge({recommendationFeedback:list});
+  expect(await call(write)).toMatchObject({result:{structuredContent:{feedbackReceipt:{active:true,scope:"pause"}}}});
+  const {feedbackReceipt} = await owner.send(original);
+  if (!feedbackReceipt) throw Error("Missing receipt");
+  expect((await owner.send({kind:"list"})).cards).toHaveLength(0);
+  expect(await call(write)).toMatchObject({result:{structuredContent:{feedbackReceipt}}});
+  expect(await call(write)).not.toHaveProperty("result.structuredContent.feedbackRules");
+  const feedbackRules = [feedbackReceipt];
+  expect(await call(read)).toMatchObject({result:{structuredContent:{feedbackRules}}});
+  for (const local of [true,false]) expect(await owner.cli(list,local)).toMatchObject({ok:true,data:{feedbackRules}});
+  const restore = {kind:"feedbackRestore",id:feedbackReceipt.id,requestId:randomUUID()} as const;
+  expect(await call(read,restore)).toMatchObject(forbid);
+  expect(await call(bridge({recommendationFeedback:restore},other.token))).toHaveProperty("error");
+  expect(await owner.cli(restore,true)).toMatchObject({ok:true});
+  expect(await call(write)).toMatchObject({result:{structuredContent:{feedbackReceipt:{id:feedbackReceipt.id,active:false}}}});
+  expect(await call(read)).toMatchObject({result:{structuredContent:{feedbackRules:[]}}});
+  store.revokeSessionToken(owner.token);
+  for (const client of [read,write]) expect(await call(client)).toMatchObject({error:{data:{http_status:401}}});
+  for (const local of [true,false]) expect(await owner.cli(list,local)).toMatchObject({ok:false,error:{http_status:401}});
+});
 
 it("uses live account identity only on approved listings and projects the same cards to assistants",async()=>{
   const {user,db,store}=await network();

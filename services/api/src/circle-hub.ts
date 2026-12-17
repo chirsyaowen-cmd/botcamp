@@ -1,6 +1,7 @@
 import { circleDecision } from "./botrank/ranking.js";
 import { contactEvent, scoredLegacy } from "./botrank/bridge.js";
 import { learning, leaveRankScope, pairKey } from "./botrank/store.js";
+import { explicitDirection, suppressionFilter } from "./botrank/recommendation-rules.js";
 import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { CircleRetrieval } from "./botrank/retrieval-circle.js";
@@ -125,7 +126,7 @@ export class CircleHub {
         ((f.owner=mine.owner AND f.peer=peer.owner) OR (f.owner=peer.owner AND f.peer=mine.owner)))` : "";
     const direction=(mine:"a"|"b",peer:"a"|"b")=>`
       SELECT ${inDirectory ? "peer.id AS peer" :
-        "mine.id AS mine,peer.id AS peer,s.score,s.reasons,MAX(mine.created,peer.created) AS created"}
+        "mine.id AS mine,mine.draft AS draft,peer.id AS peer,peer.owner AS author,s.score,s.reasons,MAX(mine.created,peer.created) AS created"}
       FROM circle_cards mine
       CROSS JOIN circle_suggestions s ${mine==="b"?"INDEXED BY circle_suggestions_b":""}
         ON s.circle=mine.circle AND s.${mine}=mine.id
@@ -140,6 +141,22 @@ export class CircleHub {
           OR (b.blocker_actor_id=peer.owner AND b.blocked_actor_id=mine.owner))
         ${filter}`;
     return `(${direction("a","b")} UNION ALL ${direction("b","a")})`;
+  }
+
+  // A contact or a listing is still accessible. Only the recommendation and
+  // its notification count use the viewer's private choices.
+  private eligibleMatches(actor:string,id:string,excluded=suppressionFilter(this.db,actor,Date.now())) {
+    const directions=new Map<string,string|undefined>();
+    return this.db.prepare(`SELECT * FROM ${this.memberMatches()}
+      ORDER BY score DESC,created DESC,mine,peer`).all(id,actor,id,actor).filter(row=>{
+      if(!excluded.active)return true;
+      const mine=String(row.mine);
+      if(!directions.has(mine)){
+        const draft=JSON.parse(String(row.draft)) as CircleDraft;
+        directions.set(mine,explicitDirection(draft.title+" "+draft.body)?.key);
+      }
+      return !excluded(String(row.author),directions.get(mine));
+    });
   }
 
   async request(actor:string,input:unknown):Promise<CircleHubView> {
@@ -218,6 +235,8 @@ export class CircleHub {
       WHERE ${id ? "p.circle_id=?" : "(p.archived=0 OR m.actor_id IS NOT NULL)"} ORDER BY c.created_at DESC,c.circle_id`)
       .all(week(),actor,actor,actor,...(id?[id]:[]));
     const items:CircleDirectoryItem[]=[];
+    // Keep the indexed aggregate fast for members without active settings.
+    const excluded=suppressionFilter(this.db,actor,Date.now());
     for (const r of rows) {
       const policy=JSON.parse(String(r.policy_json)) as CirclePolicy;
       if (filters?.template && filters.template!==policy.template) continue;
@@ -228,7 +247,8 @@ export class CircleHub {
         ...entry,
         ...(localModelSettings()?{localModelAvailable:true}:{}),version:Number(r.version),
         members:Number(r.member_count),role:r.role as CircleDirectoryItem["role"],archived:r.archived===1,activity7d:Number(r.activity),
-        ...(r.recommendations===null?{}:{recommendationCount:Number(r.recommendations)}),
+        ...(r.recommendations===null?{}:{recommendationCount:excluded.active && r.recommendations
+          ? new Set(this.eligibleMatches(actor,entry.id,excluded).map(row=>row.peer)).size : Number(r.recommendations)}),
         status:r.removed ? "removed" : r.role ? "joined" : r.pending==="apply" ? "pending" : r.pending==="invite" ? "invited" : "outside",
       });
     }
@@ -443,8 +463,7 @@ export class CircleHub {
       result.listings.push(listing);
     }
 
-    const matches=this.db.prepare(`SELECT * FROM ${this.memberMatches()}
-      ORDER BY score DESC,created DESC,mine,peer`).all(id,actor,id,actor);
+    const matches=this.eligibleMatches(actor,id);
     const picked=new Set<string>();
     const ordered:{rec:CircleRecommendation;reference:(position:number)=>NonNullable<CircleRecommendation["botrank"]>}[]=[];
     for(const row of matches) {

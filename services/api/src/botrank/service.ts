@@ -30,7 +30,8 @@ import {rankPair} from "./ranking.js";
 import { solveMarket } from "./market.js";
 import { BotRankNegotiations } from "./negotiation.js";
 import { checkedCapability, draftIntent, optionsFor } from "./preview.js";
-import { project, active, recommendations, clarifyPublished, questions, resolveMatch, subjectFor, taskFor, organizationName } from "./recommend.js";
+import { applyFeedback, directionFor, migrateFeedback } from "./recommendation-rules.js";
+import { assertAllowed, project, active, recommendations, clarifyPublished, questions, resolveMatch, subjectFor, taskFor, organizationName } from "./recommend.js";
 import { BotRankIndex } from "./retrieval.js";
 import { stopUnsigned, access, atomic, blocked, decode, denied, digest, enforcePolicy, indexDocument, learning,
   migrate, onWithdrawal, publicFacts, stale, table, unavailable, withdraw, type Access, type IntentRow } from "./store.js";
@@ -90,6 +91,7 @@ export class BotRankService {
     this.store=store;
     this.db=store.getDatabaseHandle();
     migrate(this.db);
+    migrateFeedback(this.db);
     // Create the schema outside any request that might roll back.
     prechats(store);
     onWithdrawal(this.db, id => {
@@ -243,6 +245,13 @@ export class BotRankService {
         result=introducing || a.kind==="prechat" || a.kind==="prechatGrant"
           ? this.store.runAtomicTransaction(work) : atomic(this.db,work);
       }
+      if(delegated){
+        delete result.history;
+        for(const card of result.cards){
+          delete card.direction;
+          delete card.canGiveFeedback;
+        }
+      }
       if(g.circle)result.circleId=g.circle;
       if(result.intents.some(i=>i.managed)||result.paused?.some(i=>i.managed)){
         const {name}=currentIdentity(this.db,owner);
@@ -307,6 +316,11 @@ export class BotRankService {
     row.summary=summary;
     row.disclosed=JSON.stringify([...new Set(a.disclosed)].sort());
     row.expires=expires;row.structured=JSON.stringify(i);
+    const direction=directionFor(row);
+    if(direction){
+      i.collaborationDirection=direction;
+      row.structured=JSON.stringify(i);
+    }
     enforcePolicy(row,g);
     const fingerprint=digest(g.scope,String(g.version),row.summary,i.profileIdentity?owner:row.alias,row.disclosed,row.capability,
       JSON.stringify({...i,expiresAt:a.expiresAt}));
@@ -380,6 +394,10 @@ export class BotRankService {
 
   private execute(owner:string,g:Access,a:Exclude<RankAction,{kind:"preview"}>,delegated:boolean):RankView {
     const db=this.db,scope=g.scope,ledger=learning(db);
+    if(a.kind==="feedbackList" || a.kind==="feedbackSet" || a.kind==="feedbackRestore"){
+      if(delegated)denied();
+      return applyFeedback(db,owner,a);
+    }
     if(a.kind==="prechat"){
       if(a.op!=="list" && a.op!=="status" && (!("confirmed" in a) || a.confirmed!==true))denied("请先由本人确认。");
       return prechats(this.store).request(owner,a,delegated);
@@ -397,6 +415,7 @@ export class BotRankService {
       let intent="";
       for(const id of [...new Set(a.matchIds)].sort()){
         const {mine,peer,decision}=resolveMatch(db,owner,g,clean(id,128,"匹配"));
+        assertAllowed(db,mine,peer);
         if(decision.status!=="SATISFIED" || (intent && intent!==mine.id))stale("只能预排同一需求下已经满足条件的对象。");
         intent=mine.id;
         const score=Math.round(rankPair(decode(mine),decode(peer),g.policy?.botRank?.strategy?{strategy:g.policy.botRank.strategy}:{}).score*100);
@@ -414,7 +433,7 @@ export class BotRankService {
       if(a.kind==="feedback"){
         if(delegated && !["viewed","useful","mismatch"].includes(a.feedback))denied();
         ledger.recordFeedback(owner,a.recommendationId,a.feedback,delegated?"mcp-assistant":undefined);
-        if (scope==="members" && (a.feedback==="mismatch" || a.feedback==="later"))
+        if (!delegated && scope==="members" && (a.feedback==="mismatch" || a.feedback==="later"))
           prechats(this.store).stopMatch(owner,trace.matchId);
         return {...empty(),notice:"已记录反馈。"};
       }
@@ -541,6 +560,8 @@ export class BotRankService {
     if(a.kind==="negotiate"||a.kind==="ask"){
       const matchId=clean(a.matchId,128,"匹配");
       const {mine,peer,decision}=resolveMatch(db,owner,g,matchId);
+      if(a.kind==="ask" || a.action?.op==="open" || a.action?.op==="delegate" ||
+          (delegated && a.action?.op!=="view"))assertAllowed(db,mine,peer);
       const left=decode(mine),right=decode(peer);
       if(left.profileIdentity||right.profileIdentity)denied("请通过已授权的预聊沟通。");
       if((a.kind==="ask" || !["view","stop","takeover","complete"].includes(a.action?.op)) &&
@@ -550,8 +571,8 @@ export class BotRankService {
         if((delegated && left.autonomy==="none") || !contactAllowed(db,mine,peer) || takenOver(db,matchId,owner))denied();
         if(a.contactToken!==contactToken(db,matchId,owner,peer.owner))stale();
         if(decision.status!=="UNKNOWN")stale("没有需要补充的问题。");
-        questions(db,matchId,peer.owner,decision.missing);
-        return {...empty(),notice:"对方会在此匹配下看到待核对事项。"};
+        questions(db,matchId,peer.owner,decision.missing,delegated?{owner,peer}:undefined);
+        return {...empty(),notice:"已收到核对请求，将按双方当前设置处理。"};
       }
       if(!a.action || (delegated&&a.action.op!=="view"&&left.autonomy!=="propose"))denied();
       const op=a.action.op;

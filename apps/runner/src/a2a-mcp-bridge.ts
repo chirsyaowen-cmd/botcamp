@@ -3,7 +3,7 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { redactSensitiveDiagnostics } from "@botcamp/agent-adapter";
 import {
-  introductionCommand, preferencePlan, importMemory, reviewMemory, personalPrompt, parsePersonalSummary, collaborationEndpoint, draftComparisonEndpoint, scheduleRunEndpoint, isConfirmedPost, type ConfirmedPostInput,
+  introductionCommand, isRecommendationFeedbackTurn, preferencePlan, importMemory, reviewMemory, personalPrompt, parsePersonalSummary, collaborationEndpoint, draftComparisonEndpoint, scheduleRunEndpoint, isConfirmedPost, type ConfirmedPostInput,
   isSyncWriteKey, previewMemorySupplement, previewMemorySync, syncInboxReceipt, syncInboxRequest, syncTemplate,
   personalKinds, memorySyncStatementLimit, memorySyncPacketLimit, memorySyncItemLimit,
   collaborationMcpStatus, regionProjectStatus, type RegionHome, type RegionAction,
@@ -208,6 +208,8 @@ const personalTools: readonly ReverseMcpToolDescriptor[] = Object.freeze([
   {name:"personal.specialist_turn",description:"Submit the exact writing request authorized by the owner. Returns only a receipt.",
     inputSchema:{type:"object",additionalProperties:false,properties:{}}},
   {name:"personal.schedule_run",description:"Read the one scheduled result selected by the owner. Cannot schedule or send anything.",
+    inputSchema:{type:"object",additionalProperties:false,properties:{}}},
+  {name:"personal.recommendation_feedback",description:"Read the owner's recommendation rules or apply one exact change delegated by the owner. A change returns only its own receipt.",
     inputSchema:{type:"object",additionalProperties:false,properties:{}}},
   {name:"personal.prechat",description:"Read the shared conversation for the selected match without private guidance or approval requests.",
     inputSchema:{type:"object",additionalProperties:false,properties:{}}},
@@ -832,9 +834,12 @@ class CollaborationTools {
   readonly #timeout: number;
 
   constructor(options: BridgeOptions, scope: CollaborationMcpScope, token: string) {
+    const feedback = structuredClone(scope.personal?.recommendationFeedback);
     this.#scope = {
       projectIds: [...scope.projectIds],
       personal: {
+        ...(feedback && ["feedbackList", "feedbackSet", "feedbackRestore"].includes(feedback.kind)
+          ? {recommendationFeedback: feedback} : {}),
         ...(isConfirmedPost(scope.personal?.confirmedPost) ? {confirmedPost: structuredClone(scope.personal.confirmedPost)} : {}),
         ...(scope.personal?.compareDrafts ? {compareDrafts: {...scope.personal.compareDrafts}} : {}),
         ...(scope.personal?.specialistTurn ? {specialistTurn: {...scope.personal.specialistTurn}} : {}),
@@ -881,7 +886,9 @@ class CollaborationTools {
       result = await response.json();
     } catch {
       throw new ReverseMcpError(
-        message ? "Check project status before resending." : "Unable to read the collaboration API.",
+        message && "kind" in message && (message.kind === "feedbackSet" || message.kind === "feedbackRestore")
+          ? "Check recommendation rules and retry with the same requestId."
+          : message ? "Check project status before resending." : "Unable to read the collaboration API.",
         502, message ? "OUTCOME_UNKNOWN_RECONCILE_REQUIRED" : "NETWORK_ERROR",
       );
     }
@@ -899,6 +906,7 @@ class CollaborationTools {
     if (this.#scope.circleIds?.length) tools.push(...circleTools);
     const personal = this.#scope.personal;
     tools.push(...personalTools.filter(t => t.name === "personal.main_turn" ? !!personal?.mainTurn :
+      t.name === "personal.recommendation_feedback" ? !!personal?.recommendationFeedback :
       t.name === "personal.specialist_turn" ? !!personal?.specialistTurn :
       t.name === "personal.publish_confirmed" ? !!personal?.confirmedPost :
       t.name === "personal.schedule_run" ? !!personal?.scheduleRun :
@@ -1107,12 +1115,24 @@ class CollaborationTools {
         if (!run) throw new ReverseMcpError("Scheduled result unavailable.", 404, "NOT_FOUND");
         return done({schedule_id:selection.schedule_id, run});
       }
+      if (tool_name === "personal.recommendation_feedback") {
+        const action = this.#scope.personal?.recommendationFeedback;
+        if (!action) throw humanOnly();
+        const view = await this.#request("/v1/platform/botrank", action) as RankView;
+        if (action.kind === "feedbackList" && Array.isArray(view.feedbackRules))
+          return done({feedbackRules:view.feedbackRules});
+        // A single change doesn't grant access to the owner's other rules.
+        if (action.kind !== "feedbackList" && view.feedbackReceipt)
+          return done({feedbackReceipt:view.feedbackReceipt});
+        throw new ReverseMcpError("Check recommendation rules before retrying.", 502, "OUTCOME_UNKNOWN_RECONCILE_REQUIRED");
+      }
       if (tool_name === "personal.main_turn") {
         const turn = this.#scope.personal?.mainTurn;
         if (!turn) throw humanOnly();
         const {main_id, client_message_id, body, task_title, task_thread_id} = turn;
         // A delegated message cannot authorize changes to private settings.
-        if (!task_title && !task_thread_id && (preferencePlan(body,[]) || introductionCommand(body))) throw humanOnly();
+        if (!task_title && !task_thread_id &&
+            (preferencePlan(body,[]) || introductionCommand(body) || isRecommendationFeedbackTurn(body))) throw humanOnly();
         const reply = await this.#request("/v1/platform/im/main-agent/turn", {
           main_id, client_message_id, body,
           ...(task_title !== undefined ? { task_title } : {}),
@@ -1120,7 +1140,7 @@ class CollaborationTools {
           ...(turn.reply_to_message_id !== undefined ? {reply_to_message_id: turn.reply_to_message_id} : {}),
           ...(turn.draft_source ? {draft_source: turn.draft_source} : {}),
         });
-        if (reply && typeof reply==="object" && "preference" in reply) throw humanOnly();
+        if (reply && typeof reply==="object" && ("preference" in reply || "recommendationFeedback" in reply)) throw humanOnly();
         return done(reply as Record<string, unknown>);
       }
       if(tool_name==="personal.pending" && this.#scope.personal?.pendingCount){

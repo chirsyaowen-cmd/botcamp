@@ -250,12 +250,26 @@ export class ManagedSchedules {
     this.db.prepare("UPDATE managed_schedule_runs SET stage=?,retry_at=?,notice=? WHERE run_id=?")
       .run(stage,retry,r.trigger_kind==="scheduled"&&["sent","private","attention","uncertain"].includes(stage)?"pending":"",r.run_id);
   }
+  // Match reports are private. They can wait for a retry both before their
+  // private delivery and before its IM notification, across process restarts.
+  private validSnapshot(r:Run,p:SchedulePlan,fingerprint=r.fingerprint_after,since=r.since_ms,until=r.until_ms){
+    try{
+      checkSnapshot(this.store,r.owner,p,fingerprint,since,until);
+      return true;
+    }catch(error){
+      if(p.source!=="matches" || !(error instanceof BotCampApiError))throw error;
+      this.update(r,"skipped","合作机会已变化，跳过本期");
+      return false;
+    }
+  }
   private notify(){
     for(const r of this.db.prepare(runs+" WHERE r.notice='pending' LIMIT 50").all() as unknown as Run[]){
       try{
         this.store.runAtomicTransaction(()=>{
           const row=this.row(r.owner,r.schedule_id);
-          const prefix=planFor(row).title.slice(0,40)+" · "+r.summary_zh;
+          const p=planFor(row);
+          if(r.stage==="private" && p.source==="matches" && !this.validSnapshot(r,p))return;
+          const prefix=p.title.slice(0,40)+" · "+r.summary_zh;
           const summary=[prefix,r.suggestion,r.result?"本期整理了 "+r.facts+" 条更新。":""].filter(Boolean).join("\n");
           const message=notifySchedule(this.store,r.owner,r.schedule_id,r.run_id,summary,r.run_id);
           this.db.prepare("UPDATE managed_schedule_runs SET notice=? WHERE run_id=?").run(message,r.run_id);
@@ -314,6 +328,7 @@ export class ManagedSchedules {
       if(!row)return;
       const p=planFor(row);
       if(!p.target){
+        if(p.source==="matches" && !this.validSnapshot(r,p))return;
         this.update(r,"private","已完成 · 仅本人可见");
         return;
       }
@@ -365,6 +380,7 @@ export class ManagedSchedules {
           if(!trial)this.db.prepare("UPDATE managed_schedules SET cursor=? WHERE schedule_id=?").run(now,row.schedule_id);
           return false;
         }
+        if(p.source==="matches" && !this.validSnapshot(r,p,input.fingerprint,since,now))return false;
         this.quota(row.owner);
         this.db.prepare("UPDATE managed_schedule_runs SET stage='generating',retry_at=? WHERE run_id=?").run(now+180_000,id);
         return true;
@@ -380,7 +396,7 @@ export class ManagedSchedules {
       this.store.runAtomicTransaction(()=>{
         const r=this.run(id);
         if(r.stage!=="generating"||!this.current(r,clock()))return;
-        checkSnapshot(this.store,row.owner,p,input.fingerprint,since,now);
+        if(!this.validSnapshot(r,p,input.fingerprint,since,now))return;
         this.db.prepare(`UPDATE managed_schedule_runs SET result=?,external=?,executor=?,suggestion=?,facts=?,since_ms=?,until_ms=?,attempts=0 WHERE run_id=?`)
           .run(output.result,trial?"":output.external,output.executor,input.suggest??"",input.lines.length,since,now,id);
         this.db.prepare("UPDATE platform_bot_schedule_runs SET tokens_used=?,fingerprint_before=?,fingerprint_after=? WHERE run_id=?")

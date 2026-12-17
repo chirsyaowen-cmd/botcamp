@@ -8,6 +8,7 @@ export interface IntroductionGrant {
   confirmBy?:number;
 }
 export interface IntroductionRecord {
+  recommendationStopped?:true;
   id:string;
   matchId:string;
   intentId:string;

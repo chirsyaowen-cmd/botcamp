@@ -2,10 +2,12 @@ import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import type { BotRankIntent, BotRankPlan, BotRankWeights, RankCard, RankListing, RankView } from "@botcamp/contracts";
 import { matchDrafts } from "../circle-rules.js";
+import { rankContext } from "../storage/pg-runtime.js";
 import { effectiveFacts, evaluatePair } from "./constraints.js";
 import { contactAllowed, contactToken } from "./contact-policy.js";
 import { comparePlans } from "./market.js";
 import { rankPair } from "./ranking.js";
+import { directionFor, explicitDirection, suppressionFilter } from "./recommendation-rules.js";
 import { currentIdentity } from "./privacy-policy.js";
 import type { BotRankIndex } from "./retrieval.js";
 import type { Introduction } from "./exchange.js";
@@ -31,6 +33,24 @@ export function active(db:DatabaseSync,owner:string,g:Access,id:string) {
   if(!row || !validAgent(db,row))unavailable();
   return row;
 }
+
+// Custom listings have no mandatory topic. When two expressly stated activities
+// conflict, a listing for one must not fill a vacancy for the other. Do not infer
+// a conflict from a broad domain or from the other party's undisclosed text.
+function explicitActivity(direction:ReturnType<typeof directionFor>) {
+  return direction && explicitDirection(direction.label)?.key===direction.key ? direction.key : undefined;
+}
+function conflicts(activity:string|undefined,peer:IntentRow) {
+  const other=activity && explicitDirection(peer.summary)?.key;
+  return !!other && other!==activity;
+}
+
+// Starting a new approach requires a fresh check. Reading an existing
+// negotiation only requires resolveMatch's original, bilateral access checks.
+export function assertAllowed(db:DatabaseSync,mine:IntentRow,peer:IntentRow,since?:number,now=Date.now()) {
+  const direction=directionFor(mine,db);
+  if(suppressionFilter(db,mine.owner,now,since)(peer.owner,direction?.key) || conflicts(explicitActivity(direction),peer))unavailable();
+}
 export function resolveMatch(db:DatabaseSync,owner:string,g:Access,id:string) {
   const rows=db.prepare(`SELECT i.* FROM br_matches m JOIN br_intents i ON i.id IN (m.a,m.b)
     WHERE m.id=? AND m.scope=? AND i.scope=m.scope AND i.status='active' AND i.version=? AND i.expires>?`)
@@ -45,7 +65,14 @@ export function resolveMatch(db:DatabaseSync,owner:string,g:Access,id:string) {
   if(right.profileIdentity)peer.alias=currentIdentity(db,peer.owner).name;
   return {mine,peer,decision};
 }
-export function questions(db:DatabaseSync,matchId:string,recipient:string,labels:string[]) {
+// Only evaluate the delivery predicate in the recipient's row-security
+// context. An authorized, active peer listing supplies both actor and scope.
+// The sender's recommendation and response do not reveal that decision.
+function acceptsPrompt(db:DatabaseSync,owner:string,peer:IntentRow) {
+  return rankContext(db,peer.owner,peer.scope,()=>!suppressionFilter(db,peer.owner,Date.now())(owner,peer));
+}
+export function questions(db:DatabaseSync,matchId:string,recipient:string,labels:string[],automated?:{owner:string;peer:IntentRow}) {
+  if(automated && !acceptsPrompt(db,automated.owner,automated.peer))return;
   const insert=db.prepare("INSERT OR IGNORE INTO br_questions(match_id,recipient,label,created) VALUES(?,?,?,?)");
   for(const label of labels.slice(0,6))insert.run(matchId,recipient,label,Date.now());
 }
@@ -108,8 +135,10 @@ function visibleCandidates(db:DatabaseSync, owner:string, grant:Access, ids:stri
     args.push(owner,owner);
   }
   if(table(db,"v55_discovery_feedback")){
+    // A V55 mode is only meaningful on a V55 opportunity. A BotRank
+    // document without a mode cannot match a legacy direction refusal.
     filters.push(`NOT EXISTS (SELECT 1 FROM v55_discovery_feedback f
-      WHERE f.until_ms>? AND (f.reason='block' OR (f.circle_id=? AND f.reason IN ('busy','direction')))
+      WHERE f.until_ms>? AND (f.reason='block' OR (f.circle_id=? AND f.reason='busy'))
         AND ((f.owner=? AND f.peer=i.owner) OR (f.owner=i.owner AND f.peer=?)))`);
     args.push(now,grant.circle??"",owner,owner);
   }
@@ -145,12 +174,13 @@ function saveMatches(db: DatabaseSync, owner:string, id:string, scope:string,
 // Only the initial authorized publication can proactively ask questions.
 // Ranking and refreshes (including delegated calls) never contact a peer.
 export function clarifyPublished(db:DatabaseSync, owner:string, grant:Access, cards:RankCard[]) {
+  const suppressed=suppressionFilter(db,owner,Date.now());
   for(const card of cards){
     if(card.external || card.managed || card.status!=="UNKNOWN")continue;
     const {mine,peer,decision}=resolveMatch(db,owner,grant,card.matchId);
-    if(decision.status==="UNKNOWN" && decode(mine).autonomy!=="none" && contactAllowed(db,mine,peer)
+    if(decision.status==="UNKNOWN" && decode(mine).autonomy!=="none" && !suppressed(peer.owner,mine) && contactAllowed(db,mine,peer)
         && !db.prepare("SELECT 1 FROM br_prechat_grants WHERE intent IN (?,?)").get(mine.id,peer.id))
-      questions(db,card.matchId,peer.owner,decision.missing);
+      questions(db,card.matchId,peer.owner,decision.missing,{owner,peer});
   }
 }
 
@@ -164,6 +194,9 @@ export function recommendations(db:DatabaseSync,index:BotRankIndex,owner:string,
   if(!id || g.policy?.autoMatch===false)return out;
   const me=active(db,owner,g,id);
   const mine=decode(me);
+  const direction=directionFor(me,db);
+  const activity=explicitActivity(direction);
+  const suppressed=suppressionFilter(db,owner,now);
   out.intentId=id;
   const candidates=new Map(index.search(indexDocument(me),160,now).map(h=>[h.id,h.score]));
   const pinned=db.prepare(`SELECT m.id,m.a,m.b,m.negotiation FROM br_matches m WHERE
@@ -180,6 +213,7 @@ export function recommendations(db:DatabaseSync,index:BotRankIndex,owner:string,
   for(const [candidateId,similarity] of candidates){
     const row=selectedRows.get(candidateId);
     if(!row || (filter && !filter(row)))continue;
+    if(!opened.has(row.id) && (suppressed(row.owner,direction?.key) || conflicts(activity,row)))continue;
     if(g.policy){
       const other=decode(row);
       const tolerance=mine.domain==="sport" && other.domain==="sport" ?
@@ -244,13 +278,26 @@ export function recommendations(db:DatabaseSync,index:BotRankIndex,owner:string,
     if(other.organizationName)card.organizationName=other.organizationName;
     if(profile){const safe={...profile};delete safe.projectId;card.capability=safe;}
     if(negotiationId)card.negotiationId=negotiationId;
+    if(!external && ctx.subjectKind==="human"){
+      card.canGiveFeedback=true;
+      if(direction)card.direction=direction.label;
+    }
     if(external)card.external=true;
     return [{row,card,score,status,features,model,ctx,reliability:left.reliabilityLower}];
   });
   scored.sort((a,b)=>Number(!!b.card.negotiationId)-Number(!!a.card.negotiationId)||
     Number(a.status==="UNKNOWN")-Number(b.status==="UNKNOWN")||b.score-a.score||a.card.matchId.localeCompare(b.card.matchId));
+  // Re-read the rules inside this transaction just before selecting the
+  // slate and writing questions. History never competes for a slot, creates
+  // an impression or enqueues another prompt.
+  const excluded=suppressionFilter(db,owner,Date.now());
+  const eligible=scored.filter(({row,card})=>{
+    if(card.external || (!excluded(row.owner,direction?.key) && !conflicts(activity,row)))return true;
+    if(card.negotiationId)(out.history??=[]).push(card);
+    return false;
+  });
   const seen=new Set<string>();
-  const slate=scored.filter(c=>{
+  const slate=eligible.filter(c=>{
     if(seen.has(c.row.owner)&&!c.card.negotiationId)return false;
     seen.add(c.row.owner);return true;
   }).slice(0,24);

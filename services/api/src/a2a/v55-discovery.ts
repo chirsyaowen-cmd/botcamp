@@ -1,4 +1,5 @@
 import { scoredLegacy } from "../botrank/bridge.js";
+import { explicitDirection, suppressionFilter } from "../botrank/recommendation-rules.js";
 import { learning } from "../botrank/store.js";
 import { createHmac, randomBytes, randomUUID } from "node:crypto";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
@@ -516,6 +517,11 @@ export class V55Discovery {
 
   private reserveAndCheck(a: Entry, b: Entry, id: string, now: number, mode: V55Mode): Pair["status"] {
     if (!a.intent.sharing.prechat || !b.intent.sharing.prechat) return "unchecked";
+    // A rules check consumes both participants' prechat quotas. Keep
+    // the pair for independent listing and later review, but do not spend
+    // either quota on a suppressed match, even on a scheduled retry.
+    if (suppressionFilter(this.db, a.owner, now)(b.owner, explicitDirection(a.intent.goal)?.key) ||
+        suppressionFilter(this.db, b.owner, now)(a.owner, explicitDirection(b.intent.goal)?.key)) return "unchecked";
     const day = Math.floor(now / DAY);
     for (const owner of [a.owner, b.owner]) {
       const count = this.sql("SELECT count(*) AS n FROM v55_discovery_quota WHERE day=? AND owner=?")
@@ -756,6 +762,7 @@ export class V55Discovery {
           return item;
         });
       const opportunities: V55Opportunity[] = [];
+      const suppressed = suppressionFilter(this.db, ownerId, now);
       const ranked = new Map<string,NonNullable<ReturnType<typeof scoredLegacy>>>();
       const seen = new Set<string>();
       // Keep a different eligible method in the first three results when available.
@@ -768,6 +775,7 @@ export class V55Discovery {
         const entries = this.current(ownerId, pair, now);
         if (!entries) continue;
         const { mine, peer } = entries;
+        if (suppressed(peer.owner, explicitDirection(mine.intent.goal)?.key)) continue;
         const view = this.opportunity(pair, mine, peer, "recommendation", "recommendation");
         const key = view.peerKey + ":" + view.mode;
         if (seen.has(key)) continue;

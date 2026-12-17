@@ -10,6 +10,7 @@ import { defaultCommunicationBudget, defaultRounds } from "./negotiation.js";
 import { planPrechat, prechatReport, type PrechatDecision, type PrechatInput } from "./prechat-agent.js";
 import { authorizedGrant, getGrant, initGrants } from "./prechat-grant.js";
 import { prechatExpiry } from "./prechat-time.js";
+import { suppressionFilter } from "./recommendation-rules.js";
 import { recommendations, resolveMatch } from "./recommend.js";
 import type { BotRankIndex } from "./retrieval.js";
 import { contactAllowed, isPaused } from "./contact-policy.js";
@@ -34,6 +35,7 @@ interface Session {
   rounds: number;
   bytes: number;
   due: number | null;
+  queuedAt?: number;
   report?: string;
   // Present only for an account-wide hold, never a paused listing. Only
   // the fact a turn was due survives, not the lease or generated answer.
@@ -129,12 +131,28 @@ class Prechats {
     return table(this.db,"br_group_rooms") && !!this.db.prepare("SELECT 1 FROM br_group_rooms WHERE pair=?").get(id);
   }
 
-  private credentials(c: Session) {
+  // Only a delivery decision crosses the participants' private contexts.
+  // A rule that ended after this turn was queued still invalidates that turn.
+  private withheld({mine,peer}:ReturnType<typeof resolveMatch>, now:number, since?:number) {
+    const suppressed=(a:typeof mine,b:typeof mine)=>rankContext(this.db,a.owner,a.scope,
+      ()=>suppressionFilter(this.db,a.owner,now,since)(b.owner,a));
+    return suppressed(mine,peer) || suppressed(peer,mine);
+  }
+
+  private credentials(c: Session, automaticAt?:number) {
     const [first,second] = c.parties;
     const match = resolveMatch(this.db,first.owner,access(this.db,first.owner,undefined,true),c.id);
     if (this.grouped(c.id) || !hasSharedSubject(this.db,match)) denied();
     const {mine,peer}=match;
     if (mine.id!==first.intent || peer.id!==second.intent || second.owner!==peer.owner) denied();
+    if (automaticAt!==undefined && this.withheld(match,automaticAt,c.queuedAt??(c.due??automaticAt)-nextTurn)) {
+      // Cancel internal work without moving either inbox or invalidating
+      // the version held by someone writing a manual reply.
+      c.due=null;
+      this.db.prepare(`UPDATE br_prechats SET due=NULL,lease=NULL,session_json=?
+        WHERE id=? AND version=?`).run(JSON.stringify(c),c.id,c.version);
+      return;
+    }
     const grants = c.parties.map(p=>{
       const g = authorizedGrant(this.store,p.intent,p.owner);
       if (!g) denied();
@@ -201,6 +219,7 @@ class Prechats {
       }
       const remote = authorizedGrant(this.store,peer.id,peer.owner);
       if (!remote || mine.id!==result.intentId) continue;
+      if (this.withheld(match,now)) continue;
       const expires=Math.min(prechatExpiry(now,mine.summary+" "+(local.prechat.facts.schedule??""),mine.expires),
         prechatExpiry(now,peer.summary+" "+(remote.prechat.facts.schedule??""),peer.expires));
       if (expires<=now) continue;
@@ -220,7 +239,7 @@ class Prechats {
       }
       const rows = decode(peer).role==="demand" ? [peer,mine] : [mine,peer];
       const parties = rows.map(r=>({intent:r.id,owner:r.owner,alias:r.alias,summary:r.summary,human:false})) as Pair<Party>;
-      const c: Session={id,parties,version:1,expires,state:"open",turn:0,rounds:0,bytes:0,due:now+5_000};
+      const c: Session={id,parties,version:1,expires,state:"open",turn:0,rounds:0,bytes:0,queuedAt:now,due:now+5_000};
       this.db.prepare(`INSERT INTO br_prechats(id,first_intent,second_intent,first_owner,second_owner,
         version,due,expires,state,updated,session_json) VALUES(?,?,?,?,?,1,?,?,'open',?,?) ON CONFLICT(id) DO NOTHING`)
         .run(id,parties[0].intent,parties[1].intent,parties[0].owner,parties[1].owner,c.due,expires,now,JSON.stringify(c));
@@ -350,6 +369,7 @@ class Prechats {
       .run(c.id,c.version,side,source,text,now);
     c.turn=other(side);
     c.due=c.state==="open" && !c.parties[c.turn].human ? now+nextTurn : null;
+    c.queuedAt=now;
   }
 
   private expire(c: Session) {
@@ -413,7 +433,10 @@ class Prechats {
     } else if (a.op==="handback" || /^这段(?:预聊)?(?:请)?你(?:接着|继续)(?:帮我)?聊[吧。！!]?$/u.test(text)) {
       if (!me.human || c.rounds>=defaultRounds) denied();
       me.human=false;
-      if (c.turn===side) c.due=now+nextTurn;
+      if (c.turn===side) {
+        c.queuedAt=now;
+        c.due=now+nextTurn;
+      }
     } else {
       if (me.human && !/不要|不许|不能|别|不交还/u.test(text) && /交还|接着聊|继续聊|继续代聊|接手/u.test(text))
         invalid("如要恢复这段预聊，请明确说「这段你接着帮我聊」或点「交还给 Agent」。");
@@ -463,13 +486,14 @@ class Prechats {
       if (c.state!=="open") return;
       if (c.due===null || c.due>now || c.parties[c.turn].human) return;
       let grants;
-      try { grants=this.credentials(c); }
+      try { grants=this.credentials(c,Math.max(now,Date.now())); }
       catch(error) {
         if (!(error instanceof BotCampApiError)) throw error;
         c.state="unavailable"; c.due=null;
         this.save(c);
         return;
       }
+      if (!grants) return;
       // A crash before commit cannot deliver a message. Reclaim only after
       // the bounded planning window, fencing the former worker by its lease.
       const locked=this.db.prepare(`UPDATE br_prechats SET lease=?,due=?
@@ -491,14 +515,14 @@ class Prechats {
       if (c.state!=="open" || c.expires<=Math.max(Date.now(),now) || c.parties[c.turn].human ||
           c.rounds>=defaultRounds || c.parties[c.turn].owner!==pending.input.owner) return;
       let fresh;
-      try { fresh=this.credentials(c); }
+      try { fresh=this.credentials(c,Math.max(now,Date.now())); }
       catch (error) {
         if (!(error instanceof BotCampApiError)) throw error;
         c.state="unavailable"; c.due=null;
         this.save(c);
         return;
       }
-      if (fresh.every((g,i)=>g.version===pending.versions[i])) return c;
+      if (fresh?.every((g,i)=>g.version===pending.versions[i])) return c;
     };
     const allowed=()=>{
       try { return !!this.scoped(owner,current); }

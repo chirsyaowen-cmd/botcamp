@@ -4,6 +4,7 @@ import { BotCampApiError } from "@botcamp/contracts";
 import { clean, invalid } from "./circle-rules.js";
 import type { PlatformStore } from "./platform-store.js";
 import { contactAllowed, contactToken } from "./botrank/contact-policy.js";
+import { suppressionFilter } from "./botrank/recommendation-rules.js";
 import { active, resolveMatch } from "./botrank/recommend.js";
 import { currentIdentity, validatePrivacy } from "./botrank/privacy-policy.js";
 import { access, atomic, denied, digest, stale, unavailable } from "./botrank/store.js";
@@ -143,6 +144,7 @@ function respond(store:PlatformStore,matchId:string,m:Pair,question:string) {
   if(m.peerTaken)return;
   const db=store.getDatabaseHandle();
   const sender=m.peer.owner;
+  if(suppressionFilter(db,sender,Date.now())(m.mine.owner,m.peer))return;
   const send=(text:string)=>append(db,matchId,sender,true,text);
   const main=mainId(store,sender);
   if(!/项目(?:名|叫|冲突|名称)|什么项目|项目是/u.test(question)){
@@ -182,11 +184,12 @@ function speak(store:PlatformStore,owner:string,input:Input) {
   if(input.contactToken!==contactToken(db,matchId,owner,m.peer.owner))stale();
   db.prepare("INSERT INTO prechat_receipts VALUES(?,?,?)").run(owner,key,hash);
   if(input.op==="ask"){
-    if(m.takeover)denied();
+    if(m.takeover || suppressionFilter(db,owner,Date.now())(m.peer.owner,m.mine))denied();
     mainId(store,owner);
     const question=input.topic==="project"?"想核对是否有项目冲突，方便说项目名吗？":
       input.topic==="other"?"平时有什么个人喜好？":input.topic==="terms"?"能核对一下档期和预算要求吗？":"";
     if(!question)invalid("请核对沟通范围。");
+    if(suppressionFilter(db,m.peer.owner,Date.now())(owner,m.peer))return {ok:true};
     append(db,matchId,owner,true,question);
     respond(store,matchId,m,question);
   }else{
@@ -232,7 +235,9 @@ function view(store:PlatformStore,owner:string,matchId:string,agent:boolean) {
     }
     return {...item,text};
   });
+  const stopped=suppressionFilter(db,owner,Date.now())(m.peer.owner,m.mine);
   return {messages,peer,contactToken:contactToken(db,matchId,owner,m.peer.owner),...(m.automatic?{automatic:true}:{}),summary:m.peer.summary,mine:m.mine.summary,active:m.enabled,
+    ...(!agent && stopped?{recommendationStopped:true}:{}),
     ...(agent?{}:{takeover:m.takeover,guidance:m.guidance,group:privacyGroup(store,owner,matchId)})};
 }
 

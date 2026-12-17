@@ -4,6 +4,7 @@ import { memberProfile } from "../member-profile.js";
 import type { PlatformStore } from "../platform-store.js";
 import { rankContext } from "../storage/pg-runtime.js";
 import { personalRequest } from "./personal.js";
+import { explicitDirection, suppressionFilter } from "./recommendation-rules.js";
 import type { BotRankIndex } from "./retrieval.js";
 import { atomic, denied, digest, lockPersonalOwner, stale } from "./store.js";
 
@@ -16,7 +17,10 @@ function candidates(store:PlatformStore, owner:string, criteria:string) {
   const terms = ["创业","设计师","开发者","工程师","产品经理"].filter(t=>criteria.includes(t));
   if (!terms.length) return "";
   const names:string[]=[];
+  const suppressed = suppressionFilter(store.getDatabaseHandle(), owner, Date.now());
+  const direction = explicitDirection(criteria)?.key;
   for (const id of store.inbox.friendIds(owner)) {
+    if (suppressed(id,direction)) continue;
     const actor=store.getActorById(id);
     if (actor?.kind!=="human") continue;
     const profile=memberProfile(store,owner,id);

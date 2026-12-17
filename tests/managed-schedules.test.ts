@@ -466,6 +466,37 @@ it("revoking a queued retry keeps the generated receipt and suppresses delivery 
   expect(await history(active)).toMatchObject([{ stage: "private", result: expect.stringContaining("校验已完成") }]);
 });
 
+it("does not deliver an old match report when feedback arrives before a notice retry", async () => {
+  const { owner, peer, api, ok, draft, confirm, restart, history, summaries } = setup();
+  gateway.platformStore.notices.settings(owner,{timezone:"Asia/Shanghai"});
+  const text = "杭州周六上午网球3.5级，只打单打，水平差0.5以内";
+  for (const [alias, token] of [["player_a",undefined],["player_b",peer.session_token]] as const) {
+    const preview=await api("POST","botrank",{kind:"preview",text,domain:"sport",role:"buddy"},token);
+    const {draftId}=preview.body as {draftId:string};
+    expect((await api("POST","botrank",{
+      kind:"publish",draftId,summary:text,alias,disclosed:[],confirmed:true,
+    },token)).status).toBe(200);
+  }
+  const { cards }=await ok<{cards:{recommendationId:string}[]}>("POST","botrank",{kind:"list"});
+  expect(cards).toHaveLength(1);
+  const schedule=await confirm(await draft({source:"matches",target:"",source_id:""}));
+  const fail=vi.spyOn(delivery,"notifySchedule").mockImplementation(()=>{throw new Error("offline");});
+  vi.setSystemTime(at(12));
+  await tick();
+  expect(fail).toHaveBeenCalled();
+  expect(await history(schedule)).toMatchObject([{stage:"private",result:expect.stringContaining("player_b")}]);
+  fail.mockRestore();
+  await ok("POST","botrank",{kind:"feedbackSet",recommendationId:cards[0]?.recommendationId,scope:"pause",requestId:randomUUID()});
+  restart();
+  vi.setSystemTime(at(12,"17:02"));
+  await tick();
+  expect(summaries()).toEqual([]);
+  expect(await history(schedule)).toMatchObject([{stage:"skipped"}]);
+  vi.setSystemTime(at(19));
+  await tick();
+  expect(summaries()).toEqual([]);
+});
+
 it("drops a late response after the owner issues an emergency stop", async () => {
   const { draft, confirm, send, history, reports, owner, other } = setup();
   const active = await confirm(await draft());

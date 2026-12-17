@@ -2628,7 +2628,12 @@ export class BotCampApiGateway {
     collaborationFor(this.platformStore).advanceDue();
     tickMobileNotifications(this.platformStore);
     sweepMemorySync(this.platformStore.getDatabaseHandle(),nowMs);
-    void sweepPrechats(this.platformStore,nowMs,this.cloudLlmDriver)?.catch(()=>{
+    // The host enables its inbox immediately after constructing the gateway.
+    // Resolve the selected main agent only after that synchronous setup. A
+    // lone, unselected runner would otherwise invalidate the built-in grant.
+    void Promise.resolve().then(()=>{
+      if (!this.gatewayClosed) return sweepPrechats(this.platformStore,nowMs,this.cloudLlmDriver);
+    }).catch(()=>{
       if (!this.gatewayClosed) process.emitWarning("BotRank pending conversation sweep failed");
     });
 

@@ -39,7 +39,7 @@ async function pair(authorize = true, natural?: { demand: string; supply: string
     gateway.platformStore.inbox.enable();
   };
   open();
-  const restart = () => { gateway.close(); open(); };
+  const restart = (offlineMs = 0) => { gateway.close(); now+=offlineMs; open(); };
   const tick = (ms = 16_000) => {
     now += ms;
     return prechats(gateway.platformStore).tick(now);
@@ -200,7 +200,47 @@ it("commits a takeover once, survives reconnect, and only resumes on the owner's
   expect((await b.view()).messages.at(-1)).toMatchObject({ source: "agent", mine: false });
 });
 
-it.each(["takeover", "pause", "narrow", "block", "block then unblock", "revoke", "withdraw", "expire"])(
+it.each(["pause","person","direction"] as const)("drops a queued turn across a %s and restore without changing manual access", async scope => {
+  const {a,b,tick,restart}=await pair();
+  const card=(await a.send({kind:"list"})).cards[0];
+  const before=await b.view();
+  const {feedbackReceipt}=await a.send({kind:"feedbackSet",scope,recommendationId:card?.recommendationId,requestId:randomUUID()});
+  expect(feedbackReceipt?.active).toBe(true);
+  expect((await a.send({kind:"list"})).cards).toEqual([]);
+  expect((await b.send({kind:"list"})).cards).toHaveLength(1);
+  await a.send({kind:"feedbackRestore",id:feedbackReceipt?.id,requestId:randomUUID()});
+  restart();
+  const plan=vi.spyOn(agent,"planPrechat");
+  await tick();
+  await a.send({kind:"list"});
+  await tick();
+  expect(plan).not.toHaveBeenCalled();
+  expect(await a.view()).toMatchObject({state:"open",rounds:0,messages:[]});
+  expect(await b.view()).toEqual(before);
+  const row=gateway.platformStore.getDatabaseHandle().prepare(
+    "SELECT lease,due,json_extract(session_json,'$.due') AS queued FROM br_prechats WHERE id=?").get(before.matchId);
+  expect(row).toMatchObject({lease:null,due:null,queued:null});
+  expect(b.notices()).toEqual([]);
+  await a.send(action(await a.view(),"say","先确认一下档期"));
+  await tick();
+  expect((await b.view()).messages.map(m=>m.source)).toEqual(["human","agent"]);
+  expect((await a.view()).mineHuman).toBe(true);
+});
+
+it("does not start an automated session from the other participant's results while suppressed", async()=>{
+  const {a,b,tick}=await pair(false);
+  const {cards}=await a.send({kind:"list"});
+  await a.send({kind:"feedbackSet",scope:"person",recommendationId:cards[0]?.recommendationId,requestId:randomUUID()});
+  await a.send(a.update(0,grant));
+  await b.send({kind:"list"});
+  await tick();
+  expect((await b.send(list)).preChats).toEqual([]);
+  expect((await a.send(list)).preChats).toEqual([]);
+  expect(b.notices()).toEqual([]);
+});
+
+it.each(["takeover", "pause", "narrow", "block", "block then unblock", "revoke", "withdraw", "expire",
+  "sender feedback", "recipient feedback then restore"])(
   "discards an in-flight agent reply after %s", async change => {
     const { a, b, tick } = await pair();
     await tick();
@@ -223,6 +263,16 @@ it.each(["takeover", "pause", "narrow", "block", "block then unblock", "revoke",
         case "takeover": await writer.send(action(before, "say", "由我来沟通。")); break;
         case "pause": await peer.send({ kind: "pause", intentId: peer.intentId, confirmed: true }); break;
         case "narrow": await writer.send(writer.update(1, { topics: ["scope"], facts: {} })); break;
+        case "sender feedback":
+        case "recipient feedback then restore": {
+          const party=change==="sender feedback"?writer:peer;
+          const {cards}=await party.send({kind:"list"});
+          const {feedbackReceipt}=await party.send({kind:"feedbackSet",scope:"pause",
+            recommendationId:cards[0]?.recommendationId,requestId:randomUUID()});
+          if(change==="recipient feedback then restore")
+            await party.send({kind:"feedbackRestore",id:feedbackReceipt?.id,requestId:randomUUID()});
+          break;
+        }
         case "block":
         case "block then unblock":
           gateway.platformStore.governance.blockActor(block);
@@ -241,6 +291,13 @@ it.each(["takeover", "pause", "narrow", "block", "block then unblock", "revoke",
     const after = await peer.view();
     expect(after.messages.filter(m => m.source === "agent")).toHaveLength(1);
     expect(JSON.stringify([after, peer.notices()])).not.toContain(stale);
+    if (change.includes("feedback")) {
+      await tick(91_000);
+      expect((await peer.view()).messages).toEqual(after.messages);
+      expect(after.state).toBe("open");
+      await writer.send(action(await writer.view(),"say","我来沟通"));
+      expect((await peer.view()).messages.at(-1)).toMatchObject({source:"human",text:"我来沟通"});
+    }
     if (change.startsWith("block")) {
       expect(after.state).toBe("unavailable");
       await tick(91_000);
@@ -342,4 +399,15 @@ it("rolls back a failed takeover notice and retries the exact same client comman
   await a.send(command);
   expect(await b.view()).toMatchObject({ peerHuman: true, messages: [{ source: "human", text: command.text }] });
   expect(b.notices().filter(body => body.includes("已由本人接管"))).toHaveLength(1);
+});
+
+it("resolves the inbox main agent before checking pending prechats on cold start",async()=>{
+  const {a,b,restart}=await pair();
+  const store=gateway.platformStore;
+  store.createBotActor({ownerActorId:a.id,displayName:"standby",botEngine:"local_oar",oarRuntimeFamily:"codex",
+    a2aCardVisibility:"private"});
+  expect(store.projectReviews.main(a.id)?.actor_id).toBe("act_bot_doc_writer");
+  restart(16_000);
+  await new Promise<void>(resolve=>setImmediate(resolve));
+  expect(await b.view()).toMatchObject({state:"open",rounds:1,messages:[{source:"agent",mine:false}]});
 });

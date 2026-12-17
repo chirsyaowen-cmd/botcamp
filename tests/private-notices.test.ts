@@ -1,7 +1,9 @@
+import {randomUUID} from "node:crypto";
 import {mkdtempSync,rmSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {afterEach,expect,it,vi} from "vitest";
+import type {RankView} from "../packages/contracts/src/index.js";
 import {BotCampApiGateway,type PlatformMessageView} from "../services/api/src/index.js";
 import {classify,deadline,wallTime} from "../services/api/src/notice-time.js";
 
@@ -161,6 +163,48 @@ it("combines two existing opportunities and one progress update, hiding withdraw
   expect(notices()).toHaveLength(1);
 });
 
+it("rechecks each queued match on restart and never backfills a withheld direction after restoration",async()=>{
+  const {api,b,tick,notices,start,owner}=setup();
+  const c=gateway.platformStore.registerHumanAccount({handle:"notice_c",display_name:"artist",password:randomUUID()});
+  const rank=async(body:unknown,token?:string)=>{
+    const response=await api("botrank",body,token);
+    expect(response.status,JSON.stringify(response.body)).toBe(200);
+    return response.body as RankView;
+  };
+  const matches=async(text:string)=>{
+    let intentId:string|undefined;
+    for(const [alias,token] of [["producer",undefined],["editor",b.session_token],["artist",c.session_token]] as const){
+      const {draftId}=await rank({kind:"preview",text,domain:"custom",role:"buddy"},token);
+      await rank({kind:"publish",draftId,summary:text,alias,disclosed:[],confirmed:true},token);
+      if(!token)intentId=draftId;
+    }
+    const {cards}=await rank({kind:"list",intentId});
+    expect(cards.map(c=>c.alias).sort()).toEqual(["artist","editor"]);
+    return cards;
+  };
+  const video=await matches("一起拍视频");
+  const community=await matches("交流社区运营");
+  const target=video.find(c=>c.alias==="editor");
+  const queue=()=>gateway.platformStore.getDatabaseHandle().prepare(
+    "SELECT source,state FROM im_notice_items WHERE owner=? AND kind='match'").all(owner);
+  expect(queue()).toHaveLength(4);
+  await tick("08:15");
+  const {feedbackReceipt}=await rank({kind:"feedbackSet",scope:"direction",
+    recommendationId:target?.recommendationId,requestId:"owner-direction"});
+  gateway.close();start();
+  await tick("08:30");
+  await rank({kind:"feedbackRestore",id:feedbackReceipt?.id,requestId:"restore-direction"});
+  await tick("09:00");
+  expect(notices()).toHaveLength(1);
+  const wanted=[...community,...video.filter(c=>c!==target)].map(c=>c.matchId).sort();
+  expect(notices()[0]?.notice?.links.map(l=>l.match_id).sort()).toEqual(wanted);
+  expect(queue()).toContainEqual({source:"match:"+target?.matchId,state:"unavailable"});
+  await rank({kind:"feedbackSet",scope:"person",recommendationId:target?.recommendationId,requestId:"person-after-delivery"});
+  expect(notices()[0]?.notice?.links.map(l=>l.match_id).sort()).toEqual(wanted);
+  await tick("09:00",11);
+  expect(notices()).toHaveLength(1);
+});
+
 it("updates an edited appointment without reviving a finished one and keeps peers private",async()=>{
   const {send,room,owner,other,notices,tick,api,b}=setup();
   const source=send("我今天10点开会","edit");
@@ -174,6 +218,23 @@ it("updates an edited appointment without reviving a finished one and keeps peer
   expect((await api("im/notice-settings",undefined,"invalid")).status).toBe(401);
   await api("im/notice-settings",{lead_minutes:45},b.session_token);
   expect((await api("im/notice-settings")).body).toMatchObject({lead_minutes:15});
+});
+
+it("drops a stale queue entry when the scheduler sleeps through the entire pause",async()=>{
+  const {api,b,tick,notices}=setup();
+  const text="一起拍视频";
+  for(const [alias,token] of [["maker_a",undefined],["maker_b",b.session_token]] as const){
+    const {draftId}=(await api("botrank",{kind:"preview",text,domain:"custom",role:"buddy"},token)).body as RankView;
+    expect((await api("botrank",{kind:"publish",draftId,summary:text,alias,disclosed:[],confirmed:true},token)).status).toBe(200);
+  }
+  const list=async()=>((await api("botrank",{kind:"list"})).body as RankView).cards;
+  const [card]=await list();
+  expect((await api("botrank",{
+    kind:"feedbackSet",scope:"pause",recommendationId:card?.recommendationId,requestId:"pause-before-sleep",
+  })).status).toBe(200);
+  await tick("09:00",17);
+  expect(notices()).toHaveLength(0);
+  expect(await list()).toMatchObject([{matchId:card?.matchId}]);
 });
 
 it("accepts the same private turn through the shared agent route and never creates work",async()=>{

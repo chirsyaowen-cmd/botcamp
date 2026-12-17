@@ -203,3 +203,14 @@ it("stops before using an endpoint changed since the owner authorized the same a
   expect(calls).toBe(0);
   expect((await b.rank({kind:"prechat",op:"list"})).preChats).toMatchObject([{state:"unavailable",messages:[]}]);
 });
+
+it("does not let an assistant rating cancel an owner's pending conversation",async()=>{
+  const {a,b}=setup();
+  await a.publish(demand,grant);
+  const result=await b.publish(supply,grant);
+  const card=result.cards[0];
+  if(!card?.prechatId)throw Error("Missing authorized conversation");
+  await b.rank({kind:"feedback",feedback:"mismatch",recommendationId:card.recommendationId},200,true);
+  expect((await b.rank({kind:"feedbackList"})).feedbackRules).toEqual([]);
+  expect((await a.rank({kind:"prechat",op:"list"})).preChats).toMatchObject([{state:"open",messages:[]}]);
+});

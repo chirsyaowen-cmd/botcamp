@@ -1,3 +1,4 @@
+import { suppressionFilter } from "./botrank/recommendation-rules.js";
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { resolveMatch } from "./botrank/recommend.js";
@@ -112,15 +113,18 @@ export function privacyGroup(store: PlatformStore, owner: string, matchId: strin
     // availability, expiry or a withdrawal through the older group endpoint.
     const service=botRankFor(store).introductions;
     if (service.usesGrants(mine.id,peer.id)) return service.groupView(owner,matchId,input);
+    const stopped=suppressionFilter(db,owner,Date.now())(peer.owner,mine);
     const scope = digest(matchId,...[mine.id + ":" + String(self.revision),peer.id + ":" + String(other.revision)].sort());
     const mineNow = choice(db,matchId,owner,scope);
     const version = digest(scope,owner,String(mineNow?.nonce ?? ""));
     const allow = self.auto_group ? "ready" : "agree";
     if (!input) {
+      if(stopped && mineNow?.answer!==allow)return {status:"unavailable",version:""};
       const status = mineNow?.answer === "decline" ? "declined" : mineNow?.answer === allow ? "ready" :
         self.auto_group ? "idle" : "confirm";
       return {status,version};
     }
+    if (stopped && input.decision===allow)denied();
     if (input.version !== version) stale();
     const answer = input.decision;
     if (typeof answer !== "string" || (answer !== allow && answer !== "decline" && answer !== "withdraw")) denied();
@@ -130,7 +134,8 @@ export function privacyGroup(store: PlatformStore, owner: string, matchId: strin
     db.prepare(`INSERT INTO br_group_choices(pair,owner,scope,answer,nonce) VALUES(?,?,?,?,?)
       ON CONFLICT(pair,owner) DO UPDATE SET scope=excluded.scope,answer=excluded.answer,nonce=excluded.nonce`)
       .run(matchId,owner,scope,answer,nonce);
-    if (answer === allow &&
+    // A peer's settings must not change the caller's view of their own choice.
+    if (answer === allow && !suppressionFilter(db,peer.owner,Date.now())(owner,peer) &&
         choice(db,matchId,peer.owner,scope)?.answer === (other.auto_group ? "ready" : "agree")) {
       return {status:"joined",version:"",room:createMatchedRoom(store,matchId,owner,peer.owner)};
     }

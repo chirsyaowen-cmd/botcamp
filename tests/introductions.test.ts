@@ -288,3 +288,25 @@ it("rejects a queued profile question across pause and recovery until freshly au
   expect(send({...queued,contactToken:current.contactToken})).toEqual({ok:true});
   expect(read().messages.length).toBeGreaterThan(before.messages.length);
 });
+
+it("does not turn a withdrawn recommendation into a prompt or a group, keeping the owner's history",async()=>{
+  const {a,b}=setup();
+  const first=await a.publish(grant);
+  await b.publish(grant);
+  const old=await a.first();
+  const other=await b.first();
+  const [card]=(await a.send({kind:"list",intentId:first})).cards;
+  expect(card?.direction).toBe("交流"+grant.topic);
+  const {feedbackReceipt}=await a.send({kind:"feedbackSet",recommendationId:card?.recommendationId,
+    scope:"direction",requestId:randomUUID()});
+  expect((await a.send({kind:"introductions",op:"list"},true)).introductionPrompts).toEqual([]);
+  expect(await a.first()).toMatchObject({recommendationStopped:true,messages:old.messages});
+  await expect(a.decide(old,"agree")).rejects.toMatchObject({httpStatus:403});
+  expect(await b.first()).toEqual(other);
+  await b.decide(other,"agree");
+  expect((await b.first()).room).toBeUndefined();
+  await a.edit(first,{...grant,available:false});
+  await a.send({kind:"feedbackRestore",id:feedbackReceipt?.id,requestId:randomUUID()});
+  expect((await a.first()).room).toBeUndefined();
+  expect((await a.act()).grants[first]?.available).toBe(false);
+});

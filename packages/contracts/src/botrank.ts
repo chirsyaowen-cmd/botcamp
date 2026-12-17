@@ -7,6 +7,23 @@ import type { RankFeedback, RankTrace } from "./botrank-learning.js";
 import type { PersonalRef } from "./personal-agent.js";
 import type { CapabilityProfile } from "./botrank-capability.js";
 
+/** The authenticated viewer is implicit. Only the server resolves a card to a person. */
+export type RecommendationScope = "pause" | "direction" | "person";
+export type RecommendationFeedbackAction =
+  | {kind:"feedbackList"}
+  | {kind:"feedbackSet";scope:RecommendationScope;recommendationId:string;requestId:string}
+  | {kind:"feedbackRestore";id:string;requestId:string};
+export interface RecommendationRule {
+  id: string;
+  name: string;
+  scope: RecommendationScope;
+  direction?: string;
+  startedAt: number;
+  until?: number;
+  active: boolean;
+  source: "card" | "agent";
+}
+
 export interface RankReference { recommendationId: string; matchId: string }
 /** Explicit, owner-only approval. None of these values belong in a RankView. */
 export interface RankPrivacy {
@@ -17,6 +34,8 @@ export interface RankPrivacy {
   notes: string;
 }
 export interface RankCard extends RankReference {
+  canGiveFeedback?: true;
+  direction?: string;
   /** At least one side uses separate grants, so legacy negotiation is unavailable. */
   managed?: true;
   /** A profile link requires both participants to opt into current identity. */
@@ -65,6 +84,9 @@ export interface RankView {
   intents: RankListing[];
   paused?: RankListing[];
   cards: RankCard[];
+  history?: RankCard[];
+  feedbackRules?: RecommendationRule[];
+  feedbackReceipt?: RecommendationRule;
   learning?: boolean;
   draft?: BotRankIntent;
   draftCapability?: CapabilityProfile;
@@ -85,6 +107,7 @@ export interface RankView {
 }
 
 export type RankAction = {circleId?:string} & (
+  | RecommendationFeedbackAction
   | PrechatAction
   | {kind:"prechatGrant";intentId:string;version:number;previousRevision?:number;privacy?:RankPrivacy;autonomy:BotRankIntent["autonomy"];prechat?:PrechatGrant;confirmed:true}
   | IntroductionAction

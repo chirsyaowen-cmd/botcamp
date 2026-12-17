@@ -2,7 +2,7 @@ import { activeItem, timingDefaults, reminderPlan, briefingMinute, hhmm, observe
 import { timingAdvice, timingPrompt, type TimingInference, readTiming,saveTiming,applySettings } from "./agent-timing.js";
 import { randomUUID } from "node:crypto";
 import { API_ERROR_CODES, BotCampApiError, type RankView } from "@botcamp/contracts";
-import { resolveMatch } from "./botrank/recommend.js";
+import { assertAllowed, resolveMatch } from "./botrank/recommend.js";
 import { access } from "./botrank/store.js";
 import { classify, deadline, noticeDefaults, wallTime } from "./notice-time.js";
 import { isValidIanaTimeZone, type PlatformMessageView, type PlatformStore } from "./platform-store.js";
@@ -315,17 +315,28 @@ export class PrivateNotices {
     }
   }
 
+  // Briefings and scheduled reports consume the same queue. Once withheld,
+  // an old card must not be delivered on expiry or after an undo.
+  matchForNotice(owner:string,item:Pick<Item,"source"|"version"|"created">,history=false) {
+    const id=item.source.slice(6);
+    try {
+      const {mine,peer,decision}=resolveMatch(this.db,owner,access(this.db,owner),id);
+      if(mine.id!==item.version || this.db.prepare("SELECT negotiation FROM br_matches WHERE id=?").get(id)?.["negotiation"])return;
+      // Previously delivered messages keep their history under the same
+      // intent, membership and block checks as before.
+      if(!history)assertAllowed(this.db,mine,peer,Number(item.created));
+      const reason=decision.satisfied[0]??("与你的「"+short(mine.summary)+"」方向相符");
+      return {id,intentId:mine.id,alias:peer.alias,summary:peer.summary,reason};
+    }catch(error){if(error instanceof BotCampApiError)return;throw error;}
+  }
+
   private resolve(i:Item):Link|undefined {
     const {owner,main,room,source}=i;
     if(this.store.projectReviews.main(owner)?.actor_id!==main)return;
     if(i.kind==="match"){
-      const id=source.slice(6);
-      try {
-        const {mine,peer,decision}=resolveMatch(this.db,owner,access(this.db,owner),id);
-        if(mine.id!==i.version || this.db.prepare("SELECT negotiation FROM br_matches WHERE id=?").get(id)?.["negotiation"])return;
-        const reason=decision.satisfied[0]??("与你的「"+short(mine.summary)+"」方向相符");
-        return {match_id:id,intent_id:mine.id,label:peer.alias+" · "+short(peer.summary)+"。"+reason};
-      }catch(error){if(error instanceof BotCampApiError)return;throw error;}
+      const match=this.matchForNotice(owner,i,i.state==="sent");
+      if(!match)return;
+      return {match_id:match.id,intent_id:match.intentId,label:match.alias+" · "+short(match.summary)+"。"+match.reason};
     }
     if(!this.members(room,owner,main))return;
     if(i.kind==="task"){

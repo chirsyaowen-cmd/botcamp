@@ -1,3 +1,4 @@
+import type { RecommendationFeedbackAction } from "./botrank.js";
 import type { ConfirmedPostInput } from "./confirmed-post.js";
 import type { DraftSource } from "./draft-activity.js";
 import type { RegionCode } from "./region.js";
@@ -357,6 +358,7 @@ export type ReverseMcpToolName =
   | "personal.share_public_work"
   | "personal.compare_drafts"
   | "personal.publish_confirmed"
+  | "personal.recommendation_feedback"
   | "personal.sync"
   | "personal.sync_prompt"
   | "personal.sync_preview"
@@ -408,6 +410,8 @@ export interface CollaborationMcpScope {
     readonly compareDrafts?: DraftComparisonInput;
     /** The trusted host supplies only the exact post already confirmed by the owner. */
     readonly confirmedPost?: ConfirmedPostInput;
+    /** A single owner-authorized operation. The caller cannot supply or alter its parameters. */
+    readonly recommendationFeedback?: Readonly<RecommendationFeedbackAction>;
     readonly drafts?: boolean;
     readonly pendingCount?: boolean;
     readonly syncWriteKey?: string;

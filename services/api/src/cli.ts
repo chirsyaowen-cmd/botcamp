@@ -488,8 +488,14 @@ async function collabCommand(args: readonly string[], stdinFd: number) {
   };
   if (args[0] === "botrank" && ["--help","-h"].includes(args[1]??"")) return {
     usage:"collab botrank (--db-path FILE | --api-url URL | --postgres) [--json RankAction] (BOTCAMP_SESSION_TOKEN)",
+    recommendationFeedback: {
+      feedbackList: "Read your active rules. Use the returned id to restore one rule.",
+      feedbackSet: "Supply recommendationId, scope (pause for 7 days, direction for this type of collaboration, person for all recommendations about this person), and a new requestId.",
+      feedbackRestore: "Supply id and a new requestId. Other active rules still apply.",
+      retry: "Pass JSON on stdin with --json -. If a reply is lost, check feedbackList and retry the identical request with its original requestId.",
+    },
     privacy:"For current identity and separate permissions see collab privacy --help.",
-    actions:["list","preview","suggestion","publish","prechatGrant","prechat","pause","resume","withdraw","consent","introductions","ask","negotiate","feedback","trace","allocate","arrange","sample","agreements","agreement","attest","credentials","revokeAttestation","identity","export","import","revokeExport"],
+    actions:["list","preview","suggestion","publish","prechatGrant","prechat","pause","resume","withdraw","consent","introductions","ask","negotiate","feedback","feedbackList","feedbackSet","feedbackRestore","trace","allocate","arrange","sample","agreements","agreement","attest","credentials","revokeAttestation","identity","export","import","revokeExport"],
     prechat:"Read with op=list or op=status and matchId. Owner-only guide, say and handback require matchId, version, stable clientId and confirmed=true. Reuse the same request if the outcome is unknown.",
     prechatGrant:"Provide intentId, current grant version as version, confirmed=true and autonomy=none to revoke or clarify/propose with prechat.topics and prechat.facts to grant. To change profile-based privacy in the same action include privacy and previousRevision.",
     introductions:{
@@ -523,7 +529,7 @@ async function collabCommand(args: readonly string[], stdinFd: number) {
     privacy: "collab privacy --help",
     compare: 'collab compare-drafts --api-url URL --json \'{"task_id":"…","from_artifact_id":"…","to_artifact_id":"…"}\'',
     publish: "collab publish-confirmed --api-url URL --json - (human-approved author_actor_id, client_post_id, body, confirmed:true and draft_source:null or {task_id,artifact_id,revision,content}; retry unchanged)",
-    actions: ["home", "review-consent", "main", "specialists","schedules","privacy", "compare-drafts", "publish-confirmed", ...collabActions, "shelf","personal","mobile-notify"],
+    actions: ["home", "review-consent", "main", "specialists","schedules","privacy", "compare-drafts", "publish-confirmed", ...collabActions, "shelf","botrank","personal","mobile-notify"],
     privateTask: "For main, add task_title to start a task. To continue, pass the returned thread_id as task_thread_id with a new client_message_id. Pass a prior draft_message_id as reply_to_message_id to refer to that version. For a selected passage add draft_source {task_id,revision,expected_revision,artifact_id,selection:{start,text}} (UTF-16 offset).",
     regional: "collab region --help",
     circles: "collab circle --help",
@@ -592,6 +598,8 @@ async function collabCommand(args: readonly string[], stdinFd: number) {
       throw new BotCampApiError(API_ERROR_CODES.OUTCOME_UNKNOWN_RECONCILE_REQUIRED, 502,
         action === "privacy" ? "Check collab privacy and the selected conversation before retrying." :
         action === "schedules" && method !== "GET" ? "Check the schedule and its history before retrying." :
+        action === "botrank" && (payload?.kind === "feedbackSet" || payload?.kind === "feedbackRestore")
+          ? "Check feedbackList and retry the same request with its original requestId." :
         action === "botrank" && payload?.kind === "introductions" ? "Read introductions with op=list before retrying." :
         payload ? (regional ? "Check collab region home before retrying." : "Check collab home before repeating this action.") : "Unable to read the collaboration API.", method === "GET");
     }
