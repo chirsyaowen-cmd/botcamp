@@ -1,7 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { maskMemoryText, type PrechatGrant, type PrechatTopic, type RankListing } from "@botcamp/contracts";
 import type { PlatformStore } from "../platform-store.js";
-import { introductionPause } from "../privacy-group.js";
+import { isPaused } from "./contact-policy.js";
 import { specialistEngine } from "../specialist-execution.js";
 import { invalid, keys, label } from "./market-validation.js";
 import { denied, publicFacts, stale, type IntentRow } from "./store.js";
@@ -41,7 +41,7 @@ export function authorizedGrant(store: PlatformStore, intentId: string, owner: s
   const db = store.getDatabaseHandle();
   const grant = getGrant(db,intentId);
   if (!grant || store.projectReviews.main(owner)?.actor_id !== grant.agentId) return;
-  if (introductionPause(store,owner).paused || store.isBlockedEitherDirection(owner,grant.agentId)) return;
+  if (isPaused(db,owner) || store.isBlockedEitherDirection(owner,grant.agentId)) return;
   const consent=db.prepare(`SELECT json_extract(i.structured,'$.profileIdentity') AS managed,p.chat
     FROM br_intents i LEFT JOIN br_privacy p ON p.intent=i.id WHERE i.id=? AND i.owner=?`).get(intentId,owner);
   if (!consent || (consent.managed && !consent.chat)) return;

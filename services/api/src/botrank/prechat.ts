@@ -10,8 +10,10 @@ import { defaultCommunicationBudget, defaultRounds } from "./negotiation.js";
 import { planPrechat, prechatReport, type PrechatDecision, type PrechatInput } from "./prechat-agent.js";
 import { authorizedGrant, getGrant, initGrants } from "./prechat-grant.js";
 import { prechatExpiry } from "./prechat-time.js";
-import { resolveMatch } from "./recommend.js";
-import { access, blocked, decode, denied, digest, stale, table, unavailable } from "./store.js";
+import { recommendations, resolveMatch } from "./recommend.js";
+import type { BotRankIndex } from "./retrieval.js";
+import { contactAllowed, isPaused } from "./contact-policy.js";
+import { access, blocked, decode, denied, digest, pairKey, stale, table, unavailable } from "./store.js";
 
 type Side = 0 | 1;
 type Pair<T> = [T,T];
@@ -33,6 +35,9 @@ interface Session {
   bytes: number;
   due: number | null;
   report?: string;
+  // Present only for an account-wide hold, never a paused listing. Only
+  // the fact a turn was due survives, not the lease or generated answer.
+  held?: { awaitingTurn: boolean };
 }
 const other = (side: Side) => side === 0 ? 1 : 0;
 const nextTurn = 15_000;
@@ -40,10 +45,13 @@ const nextTurn = 15_000;
 // contacting one, require evidence of the actual subject, even if timing,
 // location or price happens to match. Other details may still be UNKNOWN.
 const subjects = ["skill","activity","product","industry","capability"].map(fieldLabel);
-function hasSharedSubject({mine,peer,decision}:ReturnType<typeof resolveMatch>) {
+function hasSharedSubject(db:DatabaseSync, {mine,peer,decision}:ReturnType<typeof resolveMatch>) {
+  if (!contactAllowed(db,mine,peer)) return false;
   const a=decode(mine), b=decode(peer);
   if (!!a.profileIdentity!==!!b.profileIdentity || a.domain!==b.domain || !decision.satisfied.includes(fieldLabel("role"))) return false;
-  return subjects.some(label=>decision.satisfied.includes(label)) ||
+  // contactAllowed already verifies the two versioned policies agree.
+  const topic=db.prepare("SELECT json_extract(policy,'$.topic') AS topic FROM br_intro_grants WHERE intent=?").get(mine.id);
+  return !!topic?.topic || subjects.some(label=>decision.satisfied.includes(label)) ||
     a.needs.some(need=>b.offers.includes(need)) || b.needs.some(need=>a.offers.includes(need));
 }
 
@@ -70,6 +78,8 @@ export function sweepPrechats(store: PlatformStore, now: number, driver: CloudLl
 function schema(db: DatabaseSync) {
   initGrants(db);
   db.exec(`
+    CREATE TABLE IF NOT EXISTS br_prechat_resumes(
+      owner TEXT PRIMARY KEY REFERENCES platform_actors(actor_id) ON DELETE CASCADE, cutoff INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS br_prechat_revisions(intent TEXT PRIMARY KEY, root TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS br_prechats(
       id TEXT PRIMARY KEY, first_intent TEXT NOT NULL, second_intent TEXT NOT NULL,
@@ -115,10 +125,14 @@ class Prechats {
     if (!saved.changes) stale();
   }
 
+  private grouped(id:string) {
+    return table(this.db,"br_group_rooms") && !!this.db.prepare("SELECT 1 FROM br_group_rooms WHERE pair=?").get(id);
+  }
+
   private credentials(c: Session) {
     const [first,second] = c.parties;
     const match = resolveMatch(this.db,first.owner,access(this.db,first.owner,undefined,true),c.id);
-    if (!hasSharedSubject(match)) denied();
+    if (this.grouped(c.id) || !hasSharedSubject(this.db,match)) denied();
     const {mine,peer}=match;
     if (mine.id!==first.intent || peer.id!==second.intent || second.owner!==peer.owner) denied();
     const grants = c.parties.map(p=>{
@@ -149,19 +163,26 @@ class Prechats {
       .get(first,second,first,second)?.id;
   }
 
-  discover(owner: string, result: RankView) {
-    if (!result.intentId || !result.cards.length) return;
+  discover(owner: string, result: RankView, selected?:string, now=Date.now()) {
+    if (!result.intentId || !result.cards.length) return false;
     const local = authorizedGrant(this.store,result.intentId,owner);
     for (const card of result.cards) {
-      if (card.external) continue;
+      if (card.external || this.grouped(card.matchId)) continue;
       if (card.negotiationId && !this.db.prepare(`SELECT 1 FROM botrank_negotiations
         WHERE match_id=? AND json_extract(session_json,'$.state') IN ('stopped','expired')`).get(card.matchId)) continue;
       const id = card.matchId;
-      if (this.db.prepare("SELECT 1 FROM br_prechats WHERE id=?").get(id)) {
+      const existing=this.db.prepare("SELECT 1 FROM br_prechats WHERE id=?").get(id);
+      if (existing) {
         card.prechatId=id;
-        continue;
+        if (selected!==id) continue;
       }
       if (!local) continue;
+      // Refreshes from either account must not restart the remaining backlog.
+      // A newly published listing belongs to a new selection.
+      if (!selected && this.db.prepare(`SELECT 1 FROM br_matches m
+        JOIN br_intents a ON m.a=a.id JOIN br_intents b ON m.b=b.id
+        JOIN br_prechat_resumes r ON r.owner IN (a.owner,b.owner)
+        WHERE m.id=? AND a.created<=r.cutoff AND b.created<=r.cutoff`).get(id)) continue;
       // Never take over an existing manually initiated privacy exchange or
       // reset its speaker, history, disclosure prompts or delivery count.
       if (table(this.db,"prechat_messages") && this.db.prepare(
@@ -169,9 +190,9 @@ class Prechats {
       if (table(this.db,"prechat_controls") && this.db.prepare(
         "SELECT 1 FROM prechat_controls WHERE match_id=? LIMIT 1").get(id)) continue;
       const match = resolveMatch(this.db,owner,access(this.db,owner),id);
-      if (!hasSharedSubject(match)) continue;
+      if (!hasSharedSubject(this.db,match)) continue;
       const {mine,peer}=match;
-      if (mine.previous || peer.previous) {
+      if (!existing && (mine.previous || peer.previous)) {
         const history=this.prior(mine.id,peer.id);
         if (history) {
           card.prechatId=String(history);
@@ -180,10 +201,23 @@ class Prechats {
       }
       const remote = authorizedGrant(this.store,peer.id,peer.owner);
       if (!remote || mine.id!==result.intentId) continue;
-      const now=Date.now();
       const expires=Math.min(prechatExpiry(now,mine.summary+" "+(local.prechat.facts.schedule??""),mine.expires),
         prechatExpiry(now,peer.summary+" "+(remote.prechat.facts.schedule??""),peer.expires));
       if (expires<=now) continue;
+      if (existing) {
+        const c=this.read(id);
+        if (c.state!=="paused" || !c.held) continue;
+        c.expires=Math.min(c.expires,expires);
+        if (c.expires<=now) {
+          this.expire(c);
+          continue;
+        }
+        c.state="open";
+        c.due=c.held.awaitingTurn && !c.parties[c.turn].human ? now+nextTurn : null;
+        delete c.held;
+        this.save(c);
+        return true;
+      }
       const rows = decode(peer).role==="demand" ? [peer,mine] : [mine,peer];
       const parties = rows.map(r=>({intent:r.id,owner:r.owner,alias:r.alias,summary:r.summary,human:false})) as Pair<Party>;
       const c: Session={id,parties,version:1,expires,state:"open",turn:0,rounds:0,bytes:0,due:now+5_000};
@@ -191,7 +225,9 @@ class Prechats {
         version,due,expires,state,updated,session_json) VALUES(?,?,?,?,?,1,?,?,'open',?,?) ON CONFLICT(id) DO NOTHING`)
         .run(id,parties[0].intent,parties[1].intent,parties[0].owner,parties[1].owner,c.due,expires,now,JSON.stringify(c));
       card.prechatId=id;
+      if (selected) return true;
     }
+    return false;
   }
 
   // A changed grant cancels any in-flight decision. Never reset the original
@@ -201,7 +237,7 @@ class Prechats {
       AND state IN ('open','review','stalled','limit','paused')`).all(intentId,intentId);
     for (const row of rows) {
       const c=this.read(String(row.id));
-      if (c.state==="paused" && reason!=="revoked") continue;
+      if (c.state==="paused" && !c.held && reason!=="revoked") continue;
       if (reason==="grant") {
         const g=getGrant(this.db,intentId);
         if (g?.prechat.facts.schedule) c.expires=prechatExpiry(Date.now(),g.prechat.facts.schedule,c.expires);
@@ -209,37 +245,67 @@ class Prechats {
       } else {
         c.state=reason;
         c.due=null;
+        delete c.held;
       }
       this.save(c);
     }
   }
 
   stopMatch(owner: string, id: string) {
-    if (!this.db.prepare("SELECT 1 FROM br_prechats WHERE id=? AND state='open' AND (first_owner=? OR second_owner=?)")
+    if (!this.db.prepare("SELECT 1 FROM br_prechats WHERE id=? AND state IN ('open','paused') AND (first_owner=? OR second_owner=?)")
       .get(id,owner,owner)) return;
     const c=this.read(id);
     c.state="unavailable";
+    delete c.held;
     c.due=null;
     this.save(c);
   }
 
   pauseOwner(owner: string) {
-    const rows=this.db.prepare(`SELECT id FROM br_prechats WHERE state='open'
+    const rows=this.db.prepare(`SELECT id FROM br_prechats WHERE state IN ('open','review','stalled','limit')
       AND (first_owner=? OR second_owner=?)`).all(owner,owner);
     for (const row of rows) {
       const c=this.read(String(row.id));
-      c.state="paused";
-      c.due=null;
+      if (c.state==="open") {
+        c.held={awaitingTurn:c.due!==null};
+        c.state="paused";
+        c.due=null;
+      }
       this.save(c);
     }
   }
 
+  // Service caller owns the pause transaction. A selection already made by
+  // introductions also consumes this turn, even if the group was just joined.
+  resumeOwner(owner:string, now:number, allowContact:boolean, index:BotRankIndex, chosen?:string) {
+    if (isPaused(this.db,owner)) return;
+    this.db.prepare(`INSERT INTO br_prechat_resumes(owner,cutoff) VALUES(?,?)
+      ON CONFLICT(owner) DO UPDATE SET cutoff=excluded.cutoff`).run(owner,now);
+    if ((!allowContact && !chosen) || (chosen && this.grouped(chosen))) return;
+    const scope=access(this.db,owner,undefined,true);
+    const rows=this.db.prepare(`SELECT i.id FROM br_intents i JOIN br_prechat_grants g ON g.intent=i.id
+      WHERE i.scope='members' AND i.owner=? AND i.status='active' AND i.version=? AND i.expires>?
+        AND g.autonomy<>'none'`).all(owner,scope.version,now);
+    const ranked=rows.flatMap(row=>{
+      const intentId=String(row.id);
+      if (!authorizedGrant(this.store,intentId,owner)) return [];
+      // Filter before the recommender coalesces multiple listings by owner.
+      return recommendations(this.db,index,owner,scope,intentId,undefined,
+        peer=>(!chosen || pairKey(scope.scope,intentId,peer.id)===chosen) &&
+          !!authorizedGrant(this.store,peer.id,peer.owner)).cards.map(card=>({intentId,card}));
+    });
+    for (const {intentId,card} of ranked.sort((a,b)=>b.card.score-a.card.score || a.card.matchId.localeCompare(b.card.matchId))) {
+      if (this.discover(owner,{intentId,intents:[],cards:[card]},card.matchId,now)) break;
+    }
+  }
+
   stopPair(a: string, b: string) {
-    const rows=this.db.prepare(`SELECT id FROM br_prechats WHERE state IN ('open','stalled','limit','review')
+    const rows=this.db.prepare(`SELECT id FROM br_prechats WHERE state IN ('open','stalled','limit','review','paused')
       AND ((first_owner=? AND second_owner=?) OR (first_owner=? AND second_owner=?))`).all(a,b,b,a);
     for (const row of rows) {
       const c=this.read(String(row.id));
       c.state="unavailable";
+      delete c.held;
       c.due=null;
       this.save(c);
     }
@@ -287,6 +353,7 @@ class Prechats {
   }
 
   private expire(c: Session) {
+    delete c.held;
     const last=this.db.prepare("SELECT 1 FROM br_prechat_messages WHERE session=? LIMIT 1").get(c.id);
     c.state=last ? "expired_unanswered" : "expired";
     c.report=last ? "到期未回复，预聊已结束。这不表示拒绝。" : "预聊已到期，未发送消息。";
@@ -304,7 +371,7 @@ class Prechats {
         const c=JSON.parse(String(r.session_json)) as Session;
         const side=c.parties[0].owner===owner ? 0 : 1;
         if (blocked(this.db,owner,c.parties[other(side)].owner,"members")) return [];
-        if (c.state==="open" && c.expires<=Date.now()) this.expire(c);
+        if ((c.state==="open" || c.held) && c.expires<=Date.now()) this.expire(c);
         return [this.view(c,side)];
       });
       return out;
@@ -315,7 +382,7 @@ class Prechats {
     if (me.owner!==owner || blocked(this.db,owner,c.parties[other(side)].owner,"members")) denied();
     const now=Date.now();
     if (a.op==="status") {
-      if (c.state==="open" && c.expires<=now) this.expire(c);
+      if ((c.state==="open" || c.held) && c.expires<=now) this.expire(c);
       if (delegated) {
         if (c.expires<=now || !["open","stalled","limit","review"].includes(c.state)) denied();
         this.credentials(c);
@@ -392,8 +459,8 @@ class Prechats {
     const lease=randomUUID();
     const pending=this.scoped(owner,()=>{
       const c=this.read(id);
+      if ((c.state==="open" || c.held) && c.expires<=now) return this.expire(c);
       if (c.state!=="open") return;
-      if (c.expires<=now) return this.expire(c);
       if (c.due===null || c.due>now || c.parties[c.turn].human) return;
       let grants;
       try { grants=this.credentials(c); }
@@ -446,8 +513,10 @@ class Prechats {
   }
 
   async tick(now=Date.now(), driver?:CloudLlmDriver):Promise<void> {
-    const due=this.db.prepare(`SELECT id,first_owner FROM br_prechats WHERE state='open'
-      AND (expires<=? OR due<=?) ORDER BY expires,due LIMIT 64`).all(now,now);
+    const due=this.db.prepare(`SELECT id,first_owner FROM br_prechats
+      WHERE (state='open' AND (expires<=? OR due<=?)) OR
+        (state='paused' AND expires<=? AND json_extract(session_json,'$.held') IS NOT NULL)
+      ORDER BY expires,due LIMIT 64`).all(now,now,now);
     await Promise.all(due.map(row=>this.advance(String(row.id),String(row.first_owner),now,driver)));
   }
 }

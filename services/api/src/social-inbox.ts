@@ -14,7 +14,15 @@ export class SocialInbox {
   get enabled() { return this.active; }
   private readonly store: PlatformStore;
   private readonly db: DatabaseSync;
-  constructor(store: PlatformStore, db: DatabaseSync) { this.store=store; this.db=db; }
+  constructor(store: PlatformStore, db: DatabaseSync) {
+    this.store = store;
+    this.db = db;
+    // Reopening an opted-in database from the CLI must keep its membership
+    // restrictions, even when no browser or integrated server is running.
+    if (db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'im_room_policy'").get()) {
+      this.enable();
+    }
+  }
 
   enable() {
     this.db.exec(`
@@ -25,6 +33,9 @@ export class SocialInbox {
         room TEXT NOT NULL, sender TEXT NOT NULL, recipient TEXT NOT NULL, PRIMARY KEY(room,recipient));
       CREATE TABLE IF NOT EXISTS im_room_policy (
         room TEXT PRIMARY KEY, restricted INTEGER NOT NULL DEFAULT 0, pin TEXT, token TEXT UNIQUE, issuer TEXT);
+      CREATE TABLE IF NOT EXISTS im_introduction_rooms (
+        opportunity TEXT PRIMARY KEY, room TEXT NOT NULL UNIQUE REFERENCES im_threads(thread_id) ON DELETE CASCADE,
+        first_actor TEXT NOT NULL, second_actor TEXT NOT NULL, first_human_message TEXT);
       CREATE TABLE IF NOT EXISTS im_room_preferences (
         room TEXT NOT NULL, actor TEXT NOT NULL, alerts TEXT NOT NULL DEFAULT 'all', hidden TEXT,
         PRIMARY KEY(room,actor));
@@ -40,7 +51,34 @@ export class SocialInbox {
       UPDATE im_stars SET star_id=lower(hex(randomblob(16))) WHERE star_id IS NULL;
       CREATE UNIQUE INDEX IF NOT EXISTS im_stars_id ON im_stars(star_id);
     `);
+    this.restoreIntroductions();
     this.active = true;
+  }
+
+  // Older installations linked a room to its match, without recording the
+  // first human reply. Never infer membership from the room title, invitations
+  // or current participants. A retracted first reply still counts.
+  private restoreIntroductions() {
+    const tables = this.db.prepare(`SELECT name FROM sqlite_master WHERE type='table'
+      AND name IN ('br_group_rooms','br_group_choices')`).all();
+    if (tables.length !== 2) return;
+    this.db.exec(`INSERT INTO im_introduction_rooms(opportunity,room,first_actor,second_actor,first_human_message)
+      SELECT 'legacy:' || g.pair, g.room, a.owner, b.owner, (
+        SELECT msg.message_id FROM im_messages msg WHERE msg.thread_id=g.room
+          AND msg.sender_actor_id IN (a.owner,b.owner) AND msg.message_kind IN ('text','forward')
+          AND msg.streaming_state='final' ORDER BY msg.seq LIMIT 1
+      ) FROM br_group_rooms g
+      JOIN im_room_policy p ON p.room=g.room
+      JOIN im_threads t ON t.thread_id=g.room AND t.thread_kind='group' AND t.is_public=0
+      JOIN br_group_choices a ON a.pair=g.pair AND a.answer IN ('agree','ready')
+      JOIN br_group_choices b ON b.pair=g.pair AND b.answer IN ('agree','ready')
+        AND a.owner<b.owner AND a.scope=b.scope
+      JOIN platform_actors x ON x.actor_id=a.owner AND x.kind='human'
+      JOIN platform_actors y ON y.actor_id=b.owner AND y.kind='human'
+      WHERE t.created_by_actor_id IN (a.owner,b.owner)
+        AND NOT EXISTS (SELECT 1 FROM im_introduction_rooms i WHERE i.room=g.room)
+        AND NOT EXISTS (SELECT 1 FROM br_group_choices c WHERE c.pair=g.pair AND c.owner NOT IN (a.owner,b.owner))
+      ON CONFLICT DO NOTHING`);
   }
 
   friendIds(owner:string) {
@@ -97,6 +135,63 @@ export class SocialInbox {
     this.db.prepare("DELETE FROM im_invitations WHERE room=? AND recipient=?").run(room,id);
   }
 
+  // Internal only. The opportunity service checks both consents and calls
+  // this in that same write transaction. Never accept it as an inbox action.
+  createIntroduction(opportunityId: string, a: string, b: string): string {
+    if (!this.active || !this.db.isTransaction || !opportunityId.trim()) denied();
+    const first = this.human(b, a);
+    const second = this.human(a, b);
+    const prior = this.db.prepare(
+      "SELECT room, first_actor, second_actor FROM im_introduction_rooms WHERE opportunity=?",
+    ).get(opportunityId);
+    if (prior) {
+      if (![prior.first_actor, prior.second_actor].includes(a) || ![prior.first_actor, prior.second_actor].includes(b)) denied();
+      const room = String(prior.room);
+      this.group(a, room);
+      this.group(b, room);
+      return room;
+    }
+    const main = this.store.projectReviews.main(a);
+    const peerMain = this.store.projectReviews.main(b);
+    if (!main || !peerMain || this.store.isBlockedEitherDirection(main.actor_id, b) ||
+        this.store.isBlockedEitherDirection(peerMain.actor_id, a) ||
+        this.store.isBlockedEitherDirection(main.actor_id, peerMain.actor_id)) denied();
+
+    const name = (text: string) => Array.from(text).slice(0, 18).join("");
+    const result = this.store.createGroupThread({
+      creatorActorId: a, consent: this, introduction: true,
+      title: name(first.display_name) + " · " + name(second.display_name),
+      memberHandles: [main.handle, second.handle, peerMain.handle],
+    });
+    if (!result.created) denied();
+    const room = result.thread.thread_id;
+    this.db.prepare("INSERT INTO im_room_policy(room) VALUES(?)").run(room);
+    this.db.prepare(`INSERT INTO im_introduction_rooms(opportunity,room,first_actor,second_actor)
+      VALUES(?,?,?,?)`).run(opportunityId, room, a, b);
+    return room;
+  }
+
+  // Updating the marker in the send transaction makes it independent of
+  // edits, retractions, read receipts and later changes in membership.
+  recordIntroductionReply(room: string, sender: string, message: string) {
+    this.db.prepare(`UPDATE im_introduction_rooms SET first_human_message=?
+      WHERE room=? AND first_human_message IS NULL AND ? IN (first_actor, second_actor)`).run(message, room, sender);
+  }
+
+  unreadIntroductions(owner: string): number {
+    if (!this.active) return 0;
+    const row = this.db.prepare(`SELECT COUNT(*) AS n FROM im_introduction_rooms i
+      JOIN im_members m ON m.thread_id=i.room
+      WHERE m.actor_id=? AND m.actor_id IN (i.first_actor, i.second_actor) AND i.first_human_message IS NULL
+      AND EXISTS (SELECT 1 FROM im_messages msg
+        WHERE msg.thread_id=m.thread_id AND msg.seq>m.last_read_seq
+        AND msg.sender_actor_id<>m.actor_id AND msg.retracted_at IS NULL
+        AND NOT EXISTS (SELECT 1 FROM bc_actor_blocks blk
+          WHERE (blk.blocker_actor_id=m.actor_id AND blk.blocked_actor_id=msg.sender_actor_id)
+             OR (blk.blocker_actor_id=msg.sender_actor_id AND blk.blocked_actor_id=m.actor_id)))`).get(owner);
+    return Number(row?.n ?? 0);
+  }
+
   private starRows(me:string, filter:{starId?:string;messageId?:string}={}) {
     const {starId,messageId}=filter;
     const rows=this.db.prepare(`SELECT s.star_id,s.room,s.message,m.actor_id,i.sender_actor_id,i.retracted_at,t.title
@@ -147,11 +242,13 @@ export class SocialInbox {
       .filter(r=>!this.store.isBlockedEitherDirection(me,r.id));
     const invites=this.db.prepare(`SELECT i.*,t.title FROM im_invitations i JOIN im_threads t ON t.thread_id=i.room
       WHERE i.recipient=? OR i.sender=?`).all(me,me).filter(i=>!this.store.isBlockedEitherDirection(String(i["sender"]),String(i["recipient"])));
-    const settings=this.db.prepare(`SELECT p.room,p.restricted,p.pin,s.hidden,s.alerts FROM im_room_policy p
+    const settings=this.db.prepare(`SELECT p.room,p.restricted,p.pin,s.hidden,s.alerts,
+      (i.room IS NOT NULL AND i.first_human_message IS NULL) AS new_match FROM im_room_policy p
       JOIN im_members m ON m.thread_id=p.room LEFT JOIN im_room_preferences s ON s.room=p.room AND s.actor=m.actor_id
+      LEFT JOIN im_introduction_rooms i ON i.room=p.room AND m.actor_id IN (i.first_actor,i.second_actor)
       WHERE m.actor_id=?`).all(me).map(r=>{
         const pin=r["pin"] && this.store.getMessageByIdForViewer(String(r["pin"]),me);
-        return {...r,pin:pin && !pin.is_retracted ? pin:null};
+        return {...r,room:String(r.room),new_match:!!r.new_match,pin:pin && !pin.is_retracted ? pin:null};
       });
     const stars=this.visibleStars(me).map(row=>row.message);
     const pending:Record<string,string>={};

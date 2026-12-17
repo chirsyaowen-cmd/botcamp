@@ -15,6 +15,8 @@ export interface NegotiationPrincipal {
   readonly peerId: string;
   readonly matchId: string;
   readonly human: boolean;
+  /** Trusted social exchange. Relay approved wording without inferring a price negotiation. */
+  readonly socialExchange?: boolean;
   readonly checkTerms?: (terms: BotRankTerms) => BotRankStatus;
 }
 
@@ -50,6 +52,10 @@ function conflict(message: string): never {
 }
 function lostUpdate(): never {
   throw new BotCampApiError(API_ERROR_CODES.STALE_EXECUTION_GENERATION, 409, "协商已有变更，请刷新后重新核对。");
+}
+
+export function takenOver(db: DatabaseSync, matchId: string, owner: string): boolean {
+  return !!db.prepare("SELECT 1 FROM botrank_takeovers WHERE match_id=? AND actor_id=?").get(matchId, owner);
 }
 
 function project(session: Session, side: Side, privatePolicy?: BotRankPrivatePolicy): BotRankNegotiationView {
@@ -115,6 +121,11 @@ export class BotRankNegotiations {
       );
       CREATE INDEX IF NOT EXISTS botrank_first_owner ON botrank_negotiations(first_owner);
       CREATE INDEX IF NOT EXISTS botrank_second_owner ON botrank_negotiations(second_owner);
+      CREATE TABLE IF NOT EXISTS botrank_takeovers (
+        match_id TEXT NOT NULL REFERENCES botrank_negotiations(match_id) ON DELETE CASCADE,
+        actor_id TEXT NOT NULL,
+        PRIMARY KEY(match_id, actor_id)
+      );
       CREATE TABLE IF NOT EXISTS botrank_private_policies (
         negotiation_id TEXT NOT NULL REFERENCES botrank_negotiations(negotiation_id) ON DELETE CASCADE,
         actor_id TEXT NOT NULL, policy_json TEXT NOT NULL,
@@ -180,16 +191,24 @@ export class BotRankNegotiations {
     }
     if (session.state !== "open") conflict("协商已结束，不能继续修改。");
     const policy = this.policy(sid, actorId) ?? {};
+    const takeOver = () => {
+      this.db.prepare("INSERT OR IGNORE INTO botrank_takeovers(match_id, actor_id) VALUES (?,?)")
+        .run(session.matchId, actorId);
+      const { alternatives: _revoked, ...bounds } = policy;
+      this.setPolicy(sid, actorId, bounds);
+    };
     switch (action.op) {
       case "stop":
         clearApprovals(session);
         session.state = "stopped";
         return;
-      case "takeover": {
-        const { alternatives: _revoked, ...bounds } = policy;
-        this.setPolicy(sid, actorId, bounds);
+      case "takeover":
+        takeOver();
         return;
-      }
+      case "handback":
+        if (!this.db.prepare("DELETE FROM botrank_takeovers WHERE match_id=? AND actor_id=?")
+          .run(session.matchId, actorId).changes) forbidden();
+        return;
       case "policy":
         validatePolicy(action.policy);
         this.setPolicy(sid, actorId, action.policy);
@@ -197,9 +216,10 @@ export class BotRankNegotiations {
         return;
       case "offer":
         send(session, side, "human", action.formal, action.proposals, policy, at);
+        takeOver();
         return;
       case "delegate": {
-        if (!policy.alternatives?.length) forbidden();
+        if (!policy.alternatives?.length || takenOver(this.db, session.matchId, actorId)) forbidden();
         const latest = session.rounds.at(-1);
         if (latest?.side === side || session.approvals.some(Boolean)) conflict("请等待对方回复或由本人接管。");
         const sent = new Set(session.rounds.filter(r => r.side === side).flatMap(r =>
@@ -209,7 +229,7 @@ export class BotRankNegotiations {
         const alternatives = policy.alternatives.filter(t =>
           !principal.checkTerms || principal.checkTerms(t) === "SATISFIED");
         const terms = delegatedCounteroffer({ ...policy, alternatives },
-          latest?.proposals.map(p => p.terms) ?? [], sent);
+          principal.socialExchange ? [] : latest?.proposals.map(p => p.terms) ?? [], sent);
         if (!terms) conflict("没有可继续发送的已授权备选方案。");
         send(session, side, "agent", false, [terms], policy, at);
         return;
@@ -277,7 +297,8 @@ export class BotRankNegotiations {
         WHERE match_id=? AND version=?`).run(session.version, canonicalJson(session), matchId, action.version);
       if (result.changes !== 1) lostUpdate();
     }
-    return project(session, side, human ? this.policy(session.negotiationId, actorId) : undefined);
+    const view = project(session, side, human ? this.policy(session.negotiationId, actorId) : undefined);
+    return human && takenOver(this.db, matchId, actorId) ? { ...view, takenOver: true } : view;
   }
 
   /** Revocation terminates drafts, not a separate, already binding agreement. */

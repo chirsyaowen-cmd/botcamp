@@ -3,6 +3,7 @@ import type { DatabaseSync } from "node:sqlite";
 import type { BotRankIntent, BotRankPlan, BotRankWeights, RankCard, RankListing, RankView } from "@botcamp/contracts";
 import { matchDrafts } from "../circle-rules.js";
 import { effectiveFacts, evaluatePair } from "./constraints.js";
+import { contactAllowed, contactToken } from "./contact-policy.js";
 import { comparePlans } from "./market.js";
 import { rankPair } from "./ranking.js";
 import { currentIdentity } from "./privacy-policy.js";
@@ -120,19 +121,15 @@ function visibleCandidates(db:DatabaseSync, owner:string, grant:Access, ids:stri
 // One insert per relation and one inbox read for the final page. Preserve
 // existing negotiations and deduplicate questions using their primary keys.
 function saveMatches(db: DatabaseSync, owner:string, id:string, scope:string,
-  clarify:boolean, slate: {row:IntentRow;card:RankCard}[], now:number) {
+  slate: {row:IntentRow;card:RankCard}[]) {
   const local=slate.filter(item=>!item.card.external);
   if(!local.length)return;
   db.prepare("INSERT OR IGNORE INTO br_matches(id,scope,a,b) VALUES "+
     local.map(()=>"(?,?,?,?)").join(",")).run(...local.flatMap(({row,card})=>[card.matchId,scope,...[id,row.id].sort()]));
-  if(clarify){
-    // Legacy missing-field questions must not bypass reviewed topics or revocation.
-    const managed = new Set(db.prepare("SELECT intent FROM br_prechat_grants WHERE intent IN ("+
-      [id,...local].map(()=>"?").join(",")+")").all(id,...local.map(c=>c.row.id)).map(r=>r.intent));
-    const prompts=local.flatMap(({row,card})=>!card.managed && card.status==="UNKNOWN"&&!managed.has(id)&&!managed.has(row.id)?
-      card.missing.slice(0,6).map(label=>[card.matchId,row.owner,label,now]):[]);
-    if(prompts.length)db.prepare("INSERT OR IGNORE INTO br_questions(match_id,recipient,label,created) VALUES "+
-      prompts.map(()=>"(?,?,?,?)").join(",")).run(...prompts.flat());
+  for(const {row,card} of local){
+    if(card.status!=="UNKNOWN")continue;
+    const token=contactToken(db,card.matchId,owner,row.owner);
+    if(token)card.contactToken=token;
   }
   const inbox=new Map<string,string[]>();
   for(const {card} of local){
@@ -145,7 +142,20 @@ function saveMatches(db: DatabaseSync, owner:string, id:string, scope:string,
   }
 }
 
-export function recommendations(db:DatabaseSync,index:BotRankIndex,owner:string,g:Access,selected?:string,weights?:BotRankWeights):RankView {
+// Only the initial authorized publication can proactively ask questions.
+// Ranking and refreshes (including delegated calls) never contact a peer.
+export function clarifyPublished(db:DatabaseSync, owner:string, grant:Access, cards:RankCard[]) {
+  for(const card of cards){
+    if(card.external || card.managed || card.status!=="UNKNOWN")continue;
+    const {mine,peer,decision}=resolveMatch(db,owner,grant,card.matchId);
+    if(decision.status==="UNKNOWN" && decode(mine).autonomy!=="none" && contactAllowed(db,mine,peer)
+        && !db.prepare("SELECT 1 FROM br_prechat_grants WHERE intent IN (?,?)").get(mine.id,peer.id))
+      questions(db,card.matchId,peer.owner,decision.missing);
+  }
+}
+
+export function recommendations(db:DatabaseSync,index:BotRankIndex,owner:string,g:Access,
+  selected?:string,weights?:BotRankWeights,filter?:(row:IntentRow)=>boolean):RankView {
   const now=Date.now(),ledger=learning(db),scope=g.scope,requestId=randomUUID();
   const intents=(db.prepare(`SELECT * FROM br_intents WHERE owner=? AND scope=? AND version=? AND status='active'
     AND expires>? ORDER BY created DESC,rowid DESC LIMIT 100`).all(owner,scope,g.version,now) as unknown as IntentRow[]).map(project);
@@ -169,7 +179,7 @@ export function recommendations(db:DatabaseSync,index:BotRankIndex,owner:string,
   const peers:{row:IntentRow;similarity:number;external:boolean}[]=[];
   for(const [candidateId,similarity] of candidates){
     const row=selectedRows.get(candidateId);
-    if(!row)continue;
+    if(!row || (filter && !filter(row)))continue;
     if(g.policy){
       const other=decode(row);
       const tolerance=mine.domain==="sport" && other.domain==="sport" ?
@@ -178,7 +188,7 @@ export function recommendations(db:DatabaseSync,index:BotRankIndex,owner:string,
     }
     peers.push({row,similarity,external:false});
   }
-  if(g.policy?.botRank?.allowExchange!==false)for(const r of db.prepare("SELECT doc FROM br_exchange WHERE owner=? AND scope=? AND revoked=0 AND expires>? ORDER BY rowid DESC LIMIT 50").all(owner,scope,now)){
+  if(!filter && g.policy?.botRank?.allowExchange!==false)for(const r of db.prepare("SELECT doc FROM br_exchange WHERE owner=? AND scope=? AND revoked=0 AND expires>? ORDER BY rowid DESC LIMIT 50").all(owner,scope,now)){
     const doc=JSON.parse(String(r.doc)) as Introduction;
     if(doc.domain!==mine.domain)continue;
     const external:BotRankIntent={...mine,goal:doc.summary,role:doc.role,facts:doc.facts,disclosure:"scope",actorId:digest(doc.issuer),
@@ -245,7 +255,7 @@ export function recommendations(db:DatabaseSync,index:BotRankIndex,owner:string,
     seen.add(c.row.owner);return true;
   }).slice(0,24);
   const ordered=ledger.explore(owner,scope,requestId,slate,r=>r.score,r=>r.status);
-  saveMatches(db,owner,id,scope,mine.autonomy!=="none",ordered.map(item=>item.row),now);
+  saveMatches(db,owner,id,scope,ordered.map(item=>item.row));
   const references=ledger.recordRecommendations(ordered.map(({row:item,propensity},position)=>{
     const {row,card,ctx,features,model}=item;
     return {...model,...ctx,peerOwnerId:row.owner,candidateId:row.id,requestId,features,propensity,position:position+1,

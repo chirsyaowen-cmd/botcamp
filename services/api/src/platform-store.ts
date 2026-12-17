@@ -12692,6 +12692,7 @@ export class PlatformStore {
 
   createGroupThread(params: {
     readonly consent?: SocialInbox;
+    readonly introduction?: true;
     readonly creatorActorId: string;
     readonly clientThreadId?: string;
     readonly title: string;
@@ -12714,6 +12715,14 @@ export class PlatformStore {
       throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,403,"请通过邀请加入群聊。");
     }
     const creator = this.requireActorRowById(params.creatorActorId);
+    // Both people need the normal unread receipt. Attribute the system
+    // notice to the bound assistant instead of implicitly marking one
+    // person as having read it merely because they own the group.
+    const announcer = params.introduction ? this.projectReviews.main(creator.actor_id) : null;
+    if (params.introduction && (!this.inbox.enabled || params.consent !== this.inbox || !this.inTransaction ||
+        !announcer || !params.memberHandles?.includes(announcer.handle))) {
+      throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403, "无法建立联系。");
+    }
     const clientId = params.clientThreadId;
     if (clientId !== undefined && !/^[A-Za-z0-9_.:-]{1,128}$/u.test(clientId)) {
       throw new BotCampApiError(API_ERROR_CODES.VALIDATION_FAILED, 400, "Invalid client_thread_id.");
@@ -12826,14 +12835,15 @@ export class PlatformStore {
         ).run(creator.actor_id, clientId, fingerprint, threadId);
       }
       const inviteList = memberRows.map((m) => `@${m.handle}`).join("、");
-      const systemBody =
-        memberRows.length > 0
+      const systemBody = announcer
+        ? "你们已建立联系，现在可以在群里聊天了。"
+        : memberRows.length > 0
           ? `${creator.display_name} 创建了群聊「${title}」，并邀请了 ${inviteList} 加入协作`
           : `${creator.display_name} 创建了群聊「${title}」`;
 
       const { message: systemMessage } = this.insertMessageInternal({
         threadId,
-        senderActorId: creator.actor_id,
+        senderActorId: announcer?.actor_id ?? creator.actor_id,
         messageKind: "system",
         body: systemBody,
         createdAt: nowIso,
@@ -14765,6 +14775,10 @@ export class PlatformStore {
 
       if (this.inbox.enabled && !inserted.deduplicated && thread.thread_kind==="direct" && thread.is_saved_messages!==1) {
         this.inbox.checkDirect(thread.thread_id,params.senderActorId);
+      }
+      if (this.inbox.enabled && !inserted.deduplicated && thread.thread_kind === "group" &&
+          inserted.message.sender.kind === "human" && (messageKind === "text" || messageKind === "forward")) {
+        this.inbox.recordIntroductionReply(thread.thread_id, params.senderActorId, inserted.message.message_id);
       }
       if (!inserted.deduplicated && uploadsToBind.length > 0) {
         const bindStmt = this.db.prepare(

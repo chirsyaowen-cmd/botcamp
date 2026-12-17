@@ -1,4 +1,5 @@
 import type { PrechatAction, PrechatGrant, PrechatStatus, PrechatView } from "./botrank-prechat.js";
+import type { IntroductionAction, IntroductionGrant, IntroductionView } from "./introductions.js";
 import type { CollaborationFields } from "./collaboration-suggestion.js";
 import type { BotRankConstraint, BotRankFacts, BotRankIntent, BotRankPreference, BotRankDomain, BotRankRole } from "./botrank-intent.js";
 import type { BotRankAllocation, BotRankComparison, BotRankMarketInput, BotRankNegotiationAction, BotRankNegotiationView, BotRankWeights } from "./botrank-market.js";
@@ -20,6 +21,7 @@ export interface RankCard extends RankReference {
   managed?: true;
   /** A profile link requires both participants to opt into current identity. */
   peer?: {id:string;name:string;hue:number};
+  contactToken?:string;
   organizationName?: string;
   alias: string;
   summary: string;
@@ -57,6 +59,8 @@ export interface RankView {
   preChats?: PrechatView[];
   preChat?: PrechatView;
   prechatStatus?: PrechatStatus;
+  introductions?: IntroductionView;
+  introductionPrompts?: {id:string;peer:{id:string;name:string};reason:string}[];
   circleId?: string;
   intents: RankListing[];
   paused?: RankListing[];
@@ -83,20 +87,21 @@ export interface RankView {
 export type RankAction = {circleId?:string} & (
   | PrechatAction
   | {kind:"prechatGrant";intentId:string;version:number;previousRevision?:number;privacy?:RankPrivacy;autonomy:BotRankIntent["autonomy"];prechat?:PrechatGrant;confirmed:true}
+  | IntroductionAction
   | {kind:"list";intentId?:string;weights?:BotRankWeights}
   | {kind:"preview";text:string;personalRef?:PersonalRef;agentId?:string;organization?:true;domain?:BotRankDomain;role?:BotRankRole;previousId?:string;fields?:Record<string,string>;
       constraints?:BotRankConstraint[];preferences?:BotRankPreference[];model?:"local"|"cloud";confirmed?:true;capability?:CapabilityProfile}
-  | {kind:"publish";prechat?:PrechatGrant;previousGrantVersion?:number;draftId:string;summary:string;alias?:string;privacy?:RankPrivacy;
+  | {kind:"publish";introduction?:IntroductionGrant;prechat?:PrechatGrant;previousGrantVersion?:number;draftId:string;summary:string;alias?:string;privacy?:RankPrivacy;
       /** Required when replacing a profile-based listing. Use the revision shown to the approving owner. */
       previousRevision?:number;disclosed:string[];expiresAt?:number;autonomy?:BotRankIntent["autonomy"];confirmed:true}
-  | {kind:"suggestion";prechat?:PrechatGrant;autonomy?:BotRankIntent["autonomy"];id:string;confirmed:true;decision:"dismiss"|"confirm";fields?:Omit<CollaborationFields,"alias"> & {alias?:string};privacy?:RankPrivacy}
+  | {kind:"suggestion";introduction?:IntroductionGrant;prechat?:PrechatGrant;autonomy?:BotRankIntent["autonomy"];id:string;confirmed:true;decision:"dismiss"|"confirm";fields?:Omit<CollaborationFields,"alias"> & {alias?:string};privacy?:RankPrivacy}
   | {kind:"pause"|"resume";intentId:string;confirmed:true}
   | {kind:"withdraw";intentId:string;confirmed:true}
   | {kind:"consent";enabled:boolean;confirmed:true}
   | {kind:"feedback";recommendationId:string;feedback:RankFeedback}
   | {kind:"trace";recommendationId:string}
   | {kind:"negotiate";matchId:string;action:BotRankNegotiationAction;confirmed?:true}
-  | {kind:"ask";matchId:string;confirmed:true}
+  | {kind:"ask";contactToken?:string;matchId:string;confirmed:true}
   | {kind:"arrange";matchIds:string[];capacity:number}
   | {kind:"sample";matchId:string;op:"view"|"sent"|"received";confirmed?:true}
   | {kind:"agreements"}

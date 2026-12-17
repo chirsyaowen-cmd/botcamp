@@ -95,7 +95,7 @@ export type BotRankNegotiationAction =
   | { readonly op: "open"; readonly maxRounds?: number; readonly tokenBudget?: number; readonly ttlSeconds?: number }
   | { readonly op: "policy"; readonly version: number; readonly policy: BotRankPrivatePolicy }
   | { readonly op: "offer"; readonly version: number; readonly formal: boolean; readonly proposals: readonly BotRankTerms[] }
-  | { readonly op: "delegate" | "stop" | "takeover"; readonly version: number }
+  | { readonly op: "delegate" | "stop" | "takeover" | "handback"; readonly version: number }
   | { readonly op: "confirm" | "complete"; readonly version: number; readonly hash: string };
 
 export interface BotRankNegotiationView {
@@ -124,4 +124,5 @@ export interface BotRankNegotiationView {
   readonly receiptHash?: string;
   /** Visible to the owning human only. */
   readonly myPolicy?: BotRankPrivatePolicy;
+  readonly takenOver?: true;
 }

@@ -3,6 +3,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { resolveMatch } from "./botrank/recommend.js";
 import { access, denied, digest, stale, table, unavailable } from "./botrank/store.js";
 import { invalid } from "./circle-rules.js";
+import { botRankFor } from "./botrank/service.js";
 import type { PlatformStore } from "./platform-store.js";
 import { isPostgres, pgNative } from "./storage/postgres.js";
 
@@ -36,25 +37,19 @@ export function introductionPause(store: PlatformStore, owner: string, input?: I
     const ends = input.until;
     if (ends != null && (!pause || typeof ends !== "string" || !(Date.parse(ends) > Date.now())))
       invalid("请指定未来的恢复时间，或留空等待手动恢复。");
-    db.exec(`CREATE TABLE IF NOT EXISTS br_introduction_pause (
-      owner TEXT PRIMARY KEY REFERENCES platform_actors(actor_id) ON DELETE CASCADE,
-      paused INTEGER NOT NULL, ends INTEGER, revision INTEGER NOT NULL)`);
-    const current = pauseState(db, owner);
-    if (current.revision !== input.revision) stale();
-    const updated = db.prepare(`INSERT INTO br_introduction_pause(owner,paused,ends,revision)
-      VALUES(?,?,?,?) ON CONFLICT(owner) DO UPDATE SET paused=excluded.paused,ends=excluded.ends,
-        revision=excluded.revision WHERE br_introduction_pause.revision=?`)
-      .run(owner, Number(pause), typeof ends === "string" ? Date.parse(ends) : null,
-        current.revision + 1, current.revision);
-    if (!updated.changes) stale();
-    if (pause) db.prepare(`UPDATE br_privacy SET revision=revision+1 WHERE intent IN
-      (SELECT id FROM br_intents WHERE owner=? AND status='active')`).run(owner);
+    const service=botRankFor(store).introductions;
+    const current=pauseState(db,owner);
+    if(current.revision!==input.revision) stale();
+    service.changePause(owner,pause,typeof ends==="string"?Date.parse(ends):undefined,current.revision);
     return pauseState(db, owner);
   });
 }
 
-function initialize(db: DatabaseSync) {
-  db.exec(`CREATE TABLE IF NOT EXISTS br_group_choices (
+export function initializeGroups(db: DatabaseSync) {
+  db.exec(`CREATE TABLE IF NOT EXISTS br_introduction_pause (
+      owner TEXT PRIMARY KEY REFERENCES platform_actors(actor_id) ON DELETE CASCADE,
+      paused INTEGER NOT NULL, ends INTEGER, revision INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS br_group_choices (
       pair TEXT NOT NULL REFERENCES br_matches(id) ON DELETE CASCADE,
       owner TEXT NOT NULL, scope TEXT NOT NULL, answer TEXT NOT NULL,
       nonce TEXT NOT NULL, PRIMARY KEY(pair,owner));
@@ -69,24 +64,14 @@ function matchedRoom(db: DatabaseSync, matchId: string) {
   return row ? String(row.room) : undefined;
 }
 
-// Keep all group membership, invitations and assistant selection in SocialInbox.
-// A fresh server-generated creation key cannot be preclaimed by a client.
-function createRoom(store: PlatformStore, matchId: string, owner: string, peer: string) {
-  const db = store.getDatabaseHandle();
-  const a = store.getActorById(owner), b = store.getActorById(peer);
-  if (!a || !b || a.kind !== "human" || b.kind !== "human") unavailable();
-  const title = Array.from(a.display_name).slice(0,16).join("") + " · " +
-    Array.from(b.display_name).slice(0,16).join("");
-  const result = store.inboxAction(owner, {
-    action:"create", title, members:[peer], client_thread_id:randomUUID()
-  });
-  if (!("room" in result) || !result.room) unavailable();
-  const room = result.room;
-  // Existing friends have already joined. Others accept only the invitation
-  // created inside this transaction, after both people have consented.
-  if (db.prepare("SELECT 1 FROM im_invitations WHERE room=? AND sender=? AND recipient=?").get(room,owner,peer))
-    store.inboxAction(peer,{action:"agree",thread_id:room});
-  store.getThreadSummaryForActor(room,peer);
+// Both the compatibility endpoint and the matching service create the same
+// ordinary IM group. The unique key belongs to the pair, never to a caller.
+export function createMatchedRoom(store: PlatformStore, matchId: string, owner: string, peer: string, opportunity="legacy:"+matchId) {
+  const db=store.getDatabaseHandle();
+  const previous=matchedRoom(db,matchId);
+  if(previous) return previous;
+  const room=owner<peer ? store.inbox.createIntroduction(opportunity,owner,peer)
+    : store.inbox.createIntroduction(opportunity,peer,owner);
   db.prepare("INSERT INTO br_group_rooms(pair,room) VALUES(?,?)").run(matchId,room);
   return room;
 }
@@ -123,6 +108,10 @@ export function privacyGroup(store: PlatformStore, owner: string, matchId: strin
       if (input) denied();
       return {status:"unavailable",version:""};
     }
+    // Once a versioned grant participates, legacy "ready" cannot bypass
+    // availability, expiry or a withdrawal through the older group endpoint.
+    const service=botRankFor(store).introductions;
+    if (service.usesGrants(mine.id,peer.id)) return service.groupView(owner,matchId,input);
     const scope = digest(matchId,...[mine.id + ":" + String(self.revision),peer.id + ":" + String(other.revision)].sort());
     const mineNow = choice(db,matchId,owner,scope);
     const version = digest(scope,owner,String(mineNow?.nonce ?? ""));
@@ -136,14 +125,14 @@ export function privacyGroup(store: PlatformStore, owner: string, matchId: strin
     const answer = input.decision;
     if (typeof answer !== "string" || (answer !== allow && answer !== "decline" && answer !== "withdraw")) denied();
     if (answer === "withdraw" && mineNow?.answer !== allow) denied();
-    initialize(db);
+    initializeGroups(db);
     const nonce = randomUUID();
     db.prepare(`INSERT INTO br_group_choices(pair,owner,scope,answer,nonce) VALUES(?,?,?,?,?)
       ON CONFLICT(pair,owner) DO UPDATE SET scope=excluded.scope,answer=excluded.answer,nonce=excluded.nonce`)
       .run(matchId,owner,scope,answer,nonce);
     if (answer === allow &&
         choice(db,matchId,peer.owner,scope)?.answer === (other.auto_group ? "ready" : "agree")) {
-      return {status:"joined",version:"",room:createRoom(store,matchId,owner,peer.owner)};
+      return {status:"joined",version:"",room:createMatchedRoom(store,matchId,owner,peer.owner)};
     }
     return privacyGroup(store,owner,matchId);
   };
@@ -156,8 +145,7 @@ export function matchedGroups(store: PlatformStore, owner: string) {
   return db.prepare(`SELECT g.room,t.title FROM br_group_rooms g
     JOIN im_threads t ON t.thread_id=g.room
     JOIN im_members m ON m.thread_id=g.room AND m.actor_id=?
-    JOIN br_group_choices c ON c.pair=g.pair AND c.owner=m.actor_id
-    WHERE NOT EXISTS (SELECT 1 FROM im_messages i JOIN platform_actors a ON a.actor_id=i.sender_actor_id
-      WHERE i.thread_id=g.room AND i.message_kind<>'system' AND a.kind='human')
+    JOIN im_introduction_rooms i ON i.room=g.room AND m.actor_id IN (i.first_actor,i.second_actor)
+    WHERE i.first_human_message IS NULL
     ORDER BY t.created_at DESC`).all(owner).map(r=>({room:String(r.room),title:String(r.title)}));
 }

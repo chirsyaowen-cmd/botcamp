@@ -366,6 +366,7 @@ export type ReverseMcpToolName =
   | "botrank.feedback"
   | "botrank.ask"
   | "botrank.prechat_status"
+  | "botrank.introductions"
   | "botrank.negotiate"
   | "botrank.arrange"
   | "botrank.allocate"
@@ -422,6 +423,8 @@ export interface CollaborationMcpScope {
     readonly circleIds?: readonly string[];
     readonly feedback?: boolean;
     readonly clarify?: boolean;
+    /** Relay private prompts or progress an authorized match, never grant or decide. */
+    readonly introductions?: boolean;
     readonly counteroffer?: boolean;
     /** Read status only on these member matches. Never includes transcripts or private instructions. */
     readonly prechatMatchIds?: readonly string[];

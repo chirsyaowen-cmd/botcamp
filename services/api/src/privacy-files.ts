@@ -172,7 +172,7 @@ function share(store: PlatformStore, actor: string, input: Input, host: Host) {
   const match = id(input["matchId"]), client = id(input["clientId"]), reader = id(input["peerId"]);
   if (reader === actor || host.check(match) !== reader || !available(store,actor,reader)) denied();
   const key = input["workId"] === undefined ? null : id(input["workId"]);
-  const common = ["matchId","peerId","clientId","confirmed"];
+  const common = ["matchId","peerId","clientId","confirmed","contactToken"];
   let work: Work | undefined;
   if (key) {
     if (!Number.isInteger(input["revision"])) invalid();

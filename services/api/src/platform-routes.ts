@@ -1,6 +1,6 @@
 import { specialistIntent, specialistService } from "./specialists.js";
 import type { TimingInference } from "./agent-timing.js";
-import { preferencePlan } from "@botcamp/contracts";
+import { introductionCommand, preferencePlan } from "@botcamp/contracts";
 import { lookupArtifacts } from "./artifact-lookup.js";
 import { mobileRemoteEnabled } from "./mobile-remote.js";
 import { mobileNotifyFor } from "./mobile-notify.js";
@@ -4005,7 +4005,7 @@ export async function handlePlatformRoute(
       }
       if (!("task_thread_id" in input) && !("task_title" in input)) {
         const text = String(input["body"]);
-        const lookup = preferencePlan(text,[]) ? null : lookupArtifacts(ctx.store, me.actor_id, text);
+        const lookup = introductionCommand(text) || preferencePlan(text,[]) ? null : lookupArtifacts(ctx.store, me.actor_id, text);
         if (lookup) return { status: 200, body: lookup };
       }
       if (searchParams.has("lookup_only")) {
@@ -4102,12 +4102,18 @@ export async function handlePlatformRoute(
           const preferenceIntent=preferencePlan(body,[]);
           const adjustMeeting=preferenceIntent?.status==="ignored" &&
             (/提醒|提前.+(?:分钟|小时|天)/u.test(body) || ctx.store.notices.hasMeeting(me.actor_id));
-          if (preferenceIntent && !adjustMeeting) {
+          const introduction=introductionCommand(body);
+          if (introduction || (preferenceIntent && !adjustMeeting)) {
             const token=resolvePlatformSessionToken({method,headers,bearerToken,searchParams});
             if (searchParams.size || !token || ctx.store.resolveActorBySessionToken(token)?.actor_id!==me.actor_id)
               throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,403,"需要本人登录会话。");
             assertJsonContentTypeForAuth(headers,req.rawBody);
             // Private answers must not enter IM history, events, jobs or the next model prompt.
+            if (introduction) {
+              const answer = botRankFor(ctx.store).introductions.turn(me.actor_id,body,clientMessageId??"");
+              return {status:200,headers:{"cache-control":"private, no-store"},
+                body:{status:"final",thread_id:threadId,body:answer,introduction:true}};
+            }
             const preference=botRankFor(ctx.store).preference(me.actor_id,current.actor_id,body,clientMessageId??"");
             return {status:200,headers:{"cache-control":"private, no-store"},
               body:{status:"final",thread_id:threadId,body:preference.body,preference}};

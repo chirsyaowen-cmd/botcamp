@@ -3,6 +3,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { BotCampApiError } from "@botcamp/contracts";
 import { clean, invalid } from "./circle-rules.js";
 import type { PlatformStore } from "./platform-store.js";
+import { contactAllowed, contactToken } from "./botrank/contact-policy.js";
 import { active, resolveMatch } from "./botrank/recommend.js";
 import { currentIdentity, validatePrivacy } from "./botrank/privacy-policy.js";
 import { access, atomic, denied, digest, stale, unavailable } from "./botrank/store.js";
@@ -59,7 +60,7 @@ function pair(store:PlatformStore,owner:string,matchId:string) {
   const horizon=/今天|今晚|尽快|急需/u.test(text)?day:/本周|周[一二三四五六日天]|这周/u.test(text)?7*day:30*day;
   const expires=Math.min(session?.expires??Infinity,mine.expires,peer.expires,Number(started?.created??Date.now())+horizon);
   const enabled=!!(self.chat && other.chat && expires>Date.now() && (!session || session.state==="open") &&
-    !introductionPause(store,owner).paused && !introductionPause(store,peer.owner).paused);
+    contactAllowed(db,mine,peer));
   return {mine,peer,self,other,expires,enabled,automatic:!!session,
     takeover:session?.parties.find(p=>p.owner===owner)?.human??!!ours?.takeover,
     peerTaken:session?.parties.find(p=>p.owner===peer.owner)?.human??!!theirs?.takeover,
@@ -71,6 +72,20 @@ function append(db:DatabaseSync,match:string,sender:string,agent:boolean,body:st
   db.prepare(`INSERT INTO prechat_messages(id,match_id,seq,sender,agent,body,permission,token,created)
     SELECT ?,?,COALESCE(MAX(seq),0)+1,?,?,?,?,?,? FROM prechat_messages WHERE match_id=?`)
     .run(randomUUID(),match,sender,Number(agent),body,permission??null,token??null,Date.now(),match);
+}
+
+// Share exactly the two reviewed public summaries. Preserve takeover and
+// already delivered turns. There is no automatic follow-up to a silent peer.
+export function introduceProfiles(store:PlatformStore,owner:string,matchId:string) {
+  const db=store.getDatabaseHandle();
+  migrate(db);
+  const m=pair(store,owner,matchId);
+  if (m.automatic || !m.enabled || m.takeover || m.peerTaken ||
+      db.prepare("SELECT 1 FROM prechat_messages WHERE match_id=?").get(matchId)) return;
+  for (const side of [m.mine,m.peer]) {
+    mainId(store,side.owner);
+    append(db,matchId,side.owner,true,side.summary);
+  }
 }
 
 function mainId(store:PlatformStore,owner:string) {
@@ -162,6 +177,9 @@ function speak(store:PlatformStore,owner:string,input:Input) {
     if(receipt.fingerprint!==hash)stale();
     return {ok:true};
   }
+  // An already delivered request may be retried, but a first delivery must
+  // still belong to the current contact generation on both sides.
+  if(input.contactToken!==contactToken(db,matchId,owner,m.peer.owner))stale();
   db.prepare("INSERT INTO prechat_receipts VALUES(?,?,?)").run(owner,key,hash);
   if(input.op==="ask"){
     if(m.takeover)denied();
@@ -214,7 +232,7 @@ function view(store:PlatformStore,owner:string,matchId:string,agent:boolean) {
     }
     return {...item,text};
   });
-  return {messages,peer,...(m.automatic?{automatic:true}:{}),summary:m.peer.summary,mine:m.mine.summary,active:m.enabled,
+  return {messages,peer,contactToken:contactToken(db,matchId,owner,m.peer.owner),...(m.automatic?{automatic:true}:{}),summary:m.peer.summary,mine:m.mine.summary,active:m.enabled,
     ...(agent?{}:{takeover:m.takeover,guidance:m.guidance,group:privacyGroup(store,owner,matchId)})};
 }
 
@@ -258,20 +276,17 @@ export function privacyRequest(store:PlatformStore,owner:string,input:Input,agen
   access(db,owner);
   migrate(db);
   if(op==="group")return privacyGroup(store,owner,clean(input.matchId,128,"匹配"),input);
-  if(op==="pauseIntroductions"||op==="resumeIntroductions")return store.runAtomicTransaction(()=>{
-    const state=introductionPause(store,owner,input);
-    if(op==="pauseIntroductions")prechats(store).pauseOwner(owner);
-    return state;
-  });
+  if(op==="pauseIntroductions"||op==="resumeIntroductions")return introductionPause(store,owner,input);
   if(["share","request","access","download","approve","deny","revoke","extend"].includes(op)){
     return privacyFiles(store,owner,input,{agent,check(matchId){
       const m=pair(store,owner,matchId);
       if(!m.enabled || m.takeover)denied();
+      if(input.contactToken!==contactToken(db,matchId,owner,m.peer.owner))stale();
       mainId(store,owner);
       return m.peer.owner;
     },deliver(matchId,token){append(db,matchId,owner,true,"",undefined,token);}});
   }
-  return atomic(db,()=>{
+  const perform=()=>{
     if(op==="state")return state(store,owner);
     if(op==="view")return view(store,owner,clean(input.matchId,128,"匹配"),agent);
     if(op!=="deliver" && input.confirmed!==true)denied("请由本人确认。");
@@ -287,10 +302,12 @@ export function privacyRequest(store:PlatformStore,owner:string,input:Input,agen
       // This older editor never reviews the automatic topics or public
       // conditions. It cannot silently carry them to a new privacy revision.
       if(clearGrant(db,intent))prechats(store).changed(intent,"revoked");
+      botRankFor(store).introductions.privacyChanged(owner,intent,p);
       return {ok:true};
     }
     if(["decide","deliver","cancel"].includes(op))return decision(store,owner,input);
     if(["ask","say","guide","resume"].includes(op))return speak(store,owner,input);
     invalid("未知的授权操作。");
-  });
+  };
+  return op==="configure" ? store.runAtomicTransaction(perform) : atomic(db,perform);
 }

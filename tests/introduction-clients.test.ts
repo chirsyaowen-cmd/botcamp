@@ -1,0 +1,184 @@
+import { randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, expect, it, vi } from "vitest";
+import { LocalReverseMcpBridge } from "../apps/runner/src/a2a-mcp-bridge.js";
+import {
+  collaborationTurn, introductionCommand, type CollaborationSuggestion, type RankView,
+} from "../packages/contracts/src/index.js";
+import { runCollabCli } from "../services/api/src/cli.js";
+import { BotCampApiGateway } from "../services/api/src/index.js";
+
+const cleanup:(()=>void)[]=[];
+afterEach(()=>{
+  vi.useRealTimers();
+  for (const close of cleanup.splice(0).reverse()) close();
+});
+
+async function network() {
+  const dir=mkdtempSync(join(tmpdir(),"introductions-"));
+  cleanup.push(()=>rmSync(dir,{recursive:true,force:true}));
+  const platformDbPath=join(dir,"private.sqlite");
+  const api=new BotCampApiGateway({platformDbPath,autoSeedPlatform:false,allowDevImpersonation:true,
+    defaultBrowserPrincipalId:null,cleanWorkspaceBootstrap:false});
+  cleanup.push(()=>api.close());
+  const store=api.platformStore;
+  store.inbox.enable();
+  const server=api.createNodeHttpServer();
+  server.listen(0,"127.0.0.1");
+  await once(server,"listening");
+  cleanup.push(()=>{server.closeAllConnections();server.close();});
+  const addr=server.address();
+  if (!addr || typeof addr==="string") throw Error("Missing port");
+  const apiUrl="http://127.0.0.1:"+addr.port;
+  function account(handle:string) {
+    const {actor,session_token:token}=store.registerHumanAccount({handle,display_name:handle,password:randomUUID()+"a!"});
+    const id=actor.actor_id;
+    const main=store.projectReviews.main(id);
+    if (!main) throw Error("Missing assistant");
+    const turn=(body:string)=>({main_id:main.actor_id,client_message_id:randomUUID(),body});
+    const cli=(body:object,local=false,command="botrank")=>runCollabCli([
+      command,...(local?["--db-path",platformDbPath]:["--api-url",apiUrl]),"--token",token,"--json",JSON.stringify(body),
+    ]);
+    const mcp=(introductions=true)=>{
+      const client=new LocalReverseMcpBridge({apiUrl,collaboration:{
+        sessionToken:token,projectIds:[],botrank:{members:true,introductions,clarify:true},personal:{mainTurn:turn("暂停认识新人")},
+      }});
+      return (args:object,name="botrank.introductions")=>client.handleMcpJsonRpcMessage({
+        jsonrpc:"2.0",id:1,method:"tools/call",params:{name,arguments:args},
+      });
+    };
+    async function post<T=RankView>(body:object,path="botrank",status=200) {
+      const result=await api.dispatch({method:"POST",path:"/v1/platform/"+path,body,headers:{authorization:"Bearer "+token}});
+      expect(result.status,JSON.stringify(result.body)).toBe(status);
+      return result.body as T;
+    }
+    return {id,token,turn,cli,mcp,post};
+  }
+  return {api,store,account};
+}
+
+const list={kind:"introductions",op:"list"};
+it("distinguishes social introductions from commands and ignores hypothetical or quoted decisions",()=>{
+  const text="最近想认识几个做过社区冷启动的创业者。私下备注。";
+  expect(collaborationTurn(text)?.fields).toEqual({
+    who:"做过社区冷启动的创业者",goal:"交流经验",alias:"交流伙伴",requirements:"",
+  });
+  expect(collaborationTurn("我想认识有海外社区运营经验的人")?.fields?.who).toBe("有海外社区运营经验的人");
+  for (const message of [text,"可以继续介绍了吗？","如果这周先别介绍","她说：暂停认识新人","「可以继续介绍了」"])
+    expect(introductionCommand(message)).toBeUndefined();
+});
+
+it("limits Agent access to delegated prompts and requires an authenticated owner on every surface",async()=>{
+  const {api,store,account}=await network();
+  const a=account("first_intro"), b=account("next_intro"), c=account("other_intro");
+  const tool=a.mcp();
+  const message=a.turn("我想认识做过社区冷启动的创业者。私人指导。");
+  const {suggestion}=await a.post<{suggestion:CollaborationSuggestion}>(message,"im/main-agent/turn");
+  expect(suggestion.status).toBe("pending");
+  expect((await a.post({kind:"list"})).intents).toEqual([]);
+  const introduction={topic:"社区冷启动",available:true,willing:true,prechat:true,autoGroup:false};
+  const confirm={kind:"suggestion",id:suggestion.id,decision:"confirm",confirmed:true,fields:suggestion,introduction};
+  await a.post(confirm,"botrank/assistant",403);
+  const {intentId}=await a.post(confirm);
+  const summary="分享摄影社区冷启动经验";
+  const {draftId}=await b.post({kind:"preview",text:summary,role:"buddy",domain:"custom"});
+  const published=await b.cli({kind:"publish",draftId,summary,alias:"摄影伙伴",confirmed:true,disclosed:[],introduction});
+  expect(published,published.ok?undefined:JSON.stringify(published.error)).toMatchObject({ok:true});
+  const current=await a.post(list);
+  for (const local of [false,true]) expect(await a.cli(list,local)).toEqual({ok:true,data:current});
+  const row=current.introductions?.records[0];
+  if (!row) throw Error("Missing opportunity");
+  expect(row.state).toBe("ask");
+  const expected={introductionPrompts:[{id:row.id,peer:row.peer,reason:row.reason}]};
+  for (const op of ["list","advance"]) {
+    const response=await tool({op,intentId});
+    expect(response).toMatchObject({result:{structuredContent:expected}});
+    expect(JSON.stringify(response)).not.toMatch(/私人指导|revision|grants|paused|choice|autoGroup/);
+  }
+  const decide={...list,op:"decide",id:row.id,revision:row.revision,confirmed:true,choice:"agree"};
+  for (const payload of [decide,{...list,op:"pause",confirmed:true,clientId:randomUUID()},
+    {...list,op:"grant",intentId,grant:{...introduction,autoGroup:true},revision:1,confirmed:true}]) {
+    const {kind,...args}=payload;
+    await a.post({...args,kind},"botrank/assistant",403);
+    expect(await tool(args)).toHaveProperty("error");
+  }
+  expect(await tool({op:"list",confirmed:true})).toHaveProperty("error");
+  expect(await a.mcp(false)({op:"list"})).toHaveProperty("error");
+  expect(await tool({},"personal.main_turn")).toHaveProperty("error");
+  expect(await c.cli(decide)).toMatchObject({ok:false});
+  expect((await api.dispatch({method:"POST",path:"/v1/platform/botrank",
+    headers:{"x-actor-handle":"first_intro"},body:decide})).status).toBe(403);
+  expect((await api.dispatch({method:"POST",path:"/v1/platform/botrank?token="+a.token,
+    headers:{},body:decide})).status).toBe(403);
+  expect(await a.post(list)).toEqual(current);
+  const other=await b.post(list);
+  expect(await a.cli(decide,true)).toMatchObject({ok:true});
+  expect(await b.post(list)).toEqual(other);
+  const peer=other.introductions?.records[0];
+  const accepted=await b.post({...decide,revision:peer?.revision});
+  const room=accepted.introductions?.records[0]?.room;
+  expect(room).toBeTruthy();
+  expect((await a.post(list)).introductions?.records[0]?.room).toBe(room);
+  store.revokeSessionToken(a.token);
+  expect(await a.cli(list)).toMatchObject({ok:false});
+  expect(await a.cli(list,true)).toMatchObject({ok:false});
+  expect(await tool({op:"list"})).toHaveProperty("error");
+});
+
+it("applies private owner commands once and resumes on the owner's Monday across a DST change",async()=>{
+  vi.useFakeTimers({toFake:["Date"]});
+  vi.setSystemTime(new Date("2027-03-13T23:00:00Z"));
+  const {account,api,store}=await network();
+  const a=account("week_intro");
+  store.notices.settings(a.id,{timezone:"America/New_York"});
+  const {thread}=await a.post<{thread:{thread_id:string}}>({},"im/main-agent");
+  const path="im/threads/"+thread.thread_id+"/messages";
+  const cmd=a.turn("这周先别介绍新人");
+  const receipt=await a.post({body:cmd.body,client_message_id:cmd.client_message_id,main_agent:true},path);
+  expect(receipt).toMatchObject({introduction:true,body:expect.any(String)});
+  expect(await a.cli(cmd,false,"main")).toMatchObject({ok:true,data:receipt});
+  const monday=Date.parse("2027-03-15T04:00:00Z");
+  expect((await a.post(list)).introductions).toMatchObject({paused:true,resumeAt:monday});
+  vi.setSystemTime(monday);
+  await api.tickDueBotSchedules(monday);
+  expect((await a.post(list)).introductions?.paused).toBe(false);
+  await a.cli(cmd,false,"main");
+  expect((await a.post(list)).introductions?.paused).toBe(false);
+  await a.post(a.turn("最近别给我介绍人"),"im/main-agent/turn");
+  await api.tickDueBotSchedules(monday+14*86400000);
+  expect((await a.post(list)).introductions?.paused).toBe(true);
+  await a.post(a.turn("可以继续介绍了"),"im/main-agent/turn");
+  expect((await a.post(list)).introductions?.paused).toBe(false);
+  expect(store.listThreadMessages({threadId:thread.thread_id,viewerActorId:a.id}).messages
+    .filter(m=>m.message_kind!=="system")).toHaveLength(0);
+});
+
+it("keeps candidate discovery active but rejects queued MCP questions across a pause and resume",async()=>{
+  const {account}=await network();
+  const a=account("question_owner"), b=account("question_peer");
+  const paused=await a.post({...list,op:"pause",confirmed:true,clientId:randomUUID()});
+  expect(paused.introductions?.paused).toBe(true);
+  for (const [person,text,autonomy] of [
+    [b,"保温杯工厂供应，8天交货，单价19元，100个起订","none"],
+    [a,"采购500个保温杯，必须定制包装，交期30天以内。","clarify"],
+  ] as const) {
+    const {draftId}=await person.post({kind:"preview",text});
+    await person.post({kind:"publish",draftId,summary:"保温杯",alias:"测试",confirmed:true,disclosed:[],autonomy});
+  }
+  const stale=(await a.post({kind:"list"})).cards[0];
+  if (!stale?.contactToken) throw Error("Missing queue token");
+  const tool=a.mcp();
+  const ask=(contactToken=stale.contactToken)=>tool({matchId:stale.matchId,contactToken},"botrank.ask");
+  expect(await ask()).toHaveProperty("error");
+  await a.post({...list,op:"resume",confirmed:true,clientId:randomUUID()});
+  expect(await ask()).toHaveProperty("error");
+  const current=(await a.post({kind:"list"})).cards[0]?.contactToken;
+  expect(current).toBeTruthy();
+  expect(current).not.toBe(stale.contactToken);
+  expect((await b.post({kind:"list"})).cards[0]?.questions).toEqual([]);
+  expect(await ask(current)).toHaveProperty("result");
+  expect((await b.post({kind:"list"})).cards[0]?.questions).toContain("定制包装");
+});

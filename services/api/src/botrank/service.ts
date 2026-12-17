@@ -1,3 +1,5 @@
+import { Introductions } from "./introductions.js";
+import { contactAllowed, contactToken, grantedPrechat, initContactPolicy, isPaused, takenOver } from "./contact-policy.js";
 import { decideSuggestion } from "./suggestions.js";
 import { currentIdentity, savePrivacy, validatePrivacy } from "./privacy-policy.js";
 import { prechats } from "./prechat.js";
@@ -17,7 +19,7 @@ import { normalizeTradeUnit } from "./intent-trade.js";
 import { collaborationFor } from "../a2a/v55-projects.js";
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
-import { API_ERROR_CODES, BotCampApiError, type BotRankIntent, type BotRankTerms,
+import { API_ERROR_CODES, BotCampApiError, collaborationTurn, type BotRankIntent, type BotRankTerms,
   type RankAction, type RankView, type RankTrace, type RankOutcome } from "@botcamp/contracts";
 import type { PlatformStore } from "../platform-store.js";
 import { clean, invalid } from "../circle-rules.js";
@@ -28,7 +30,7 @@ import {rankPair} from "./ranking.js";
 import { solveMarket } from "./market.js";
 import { BotRankNegotiations } from "./negotiation.js";
 import { checkedCapability, draftIntent, optionsFor } from "./preview.js";
-import { project, active, recommendations, questions, resolveMatch, subjectFor, taskFor, organizationName } from "./recommend.js";
+import { project, active, recommendations, clarifyPublished, questions, resolveMatch, subjectFor, taskFor, organizationName } from "./recommend.js";
 import { BotRankIndex } from "./retrieval.js";
 import { stopUnsigned, access, atomic, blocked, decode, denied, digest, enforcePolicy, indexDocument, learning,
   migrate, onWithdrawal, publicFacts, stale, table, unavailable, withdraw, type Access, type IntentRow } from "./store.js";
@@ -83,6 +85,7 @@ export class BotRankService {
   private readonly store:PlatformStore;
   private readonly index:BotRankIndex;
   private readonly talks:BotRankNegotiations;
+  readonly introductions:Introductions;
   constructor(store:PlatformStore) {
     this.store=store;
     this.db=store.getDatabaseHandle();
@@ -96,6 +99,8 @@ export class BotRankService {
     learning(this.db);
     this.index=new BotRankIndex(this.db);
     this.talks=new BotRankNegotiations(this.db);
+    initContactPolicy(this.db);
+    this.introductions=new Introductions(store,this.index,this.talks);
   }
 
   preference(owner:string,main:string,input:string,clientId:string) {
@@ -137,7 +142,7 @@ export class BotRankService {
     if(!input || typeof input!=="object" || Array.isArray(input) || JSON.stringify(input).length>256_000)invalid("无效的匹配请求。");
     const a=input as RankAction;
     const write=!["list","feedback","trace","identity","withdraw","consent","revokeExport","allocate","arrange"].includes(a.kind);
-    if(delegated && !["list","preview","ask","feedback","negotiate","allocate","arrange"].includes(a.kind)
+    if(delegated && !["introductions","list","preview","ask","feedback","negotiate","allocate","arrange"].includes(a.kind)
       && !(a.kind==="prechat" && a.op==="status"))denied();
     if((a.kind==="prechat" || a.kind==="prechatGrant" || ("prechat" in a && a.prechat!==undefined))
       && a.circleId!==undefined)denied();
@@ -174,7 +179,17 @@ export class BotRankService {
         const fromChat = a.previousId && this.db.prepare(
           "SELECT 1 FROM im_match_suggestions WHERE owner=? AND intent=?").get(owner,a.previousId);
         const options=optionsFor(owner,a,fromChat || previous?.profileIdentity ? undefined : previous,cap);
-        if(fromChat)options.role="demand";
+        // A social request is still a peer exchange when the owner only
+        // authorizes discovery now, or later revises the reviewed wording.
+        if(fromChat && previous?.role==="buddy" && previous.domain==="custom"){
+          options.role="buddy";
+          options.domain="custom";
+        }else if(fromChat)options.role="demand";
+        else if(!previous && !a.role && !a.domain && typeof a.text==="string" &&
+          collaborationTurn(a.text)?.fields?.goal==="交流经验"){
+          options.role="buddy";
+          options.domain="custom";
+        }
         if(a.agentId!==undefined)options.agentId=this.agent(owner,a.agentId);
         const draft=await draftIntent(this.store,owner,a,options);
         if(!sessionCheck())denied();
@@ -222,7 +237,11 @@ export class BotRankService {
             return view;
           });
         };
-        result=a.kind==="prechat" ? this.store.runAtomicTransaction(work) : atomic(this.db,work);
+        const introducing=a.kind==="introductions" ||
+          ((a.kind==="publish" || a.kind==="suggestion") && a.introduction!==undefined);
+        if(introducing && g.circle)denied();
+        result=introducing || a.kind==="prechat" || a.kind==="prechatGrant"
+          ? this.store.runAtomicTransaction(work) : atomic(this.db,work);
       }
       if(g.circle)result.circleId=g.circle;
       if(result.intents.some(i=>i.managed)||result.paused?.some(i=>i.managed)){
@@ -328,7 +347,10 @@ export class BotRankService {
     if(row.previous)db.prepare("UPDATE im_match_suggestions SET intent=? WHERE owner=? AND intent=?")
       .run(row.id,owner,row.previous);
     this.index.put(indexDocument(row));
-    return recommendations(db,this.index,owner,g,row.id);
+    if(a.introduction!==undefined)this.introductions.start(owner,row.id,a.introduction);
+    const view=recommendations(db,this.index,owner,g,row.id);
+    if(a.introduction===undefined && i.autonomy!=="none")clarifyPublished(db,owner,g,view.cards);
+    return view;
   }
 
   private authorizeTrace(owner:string,g:Access,trace:RankTrace) {
@@ -362,6 +384,7 @@ export class BotRankService {
       if(a.op!=="list" && a.op!=="status" && (!("confirmed" in a) || a.confirmed!==true))denied("请先由本人确认。");
       return prechats(this.store).request(owner,a,delegated);
     }
+    if(a.kind==="introductions")return this.introductions.request(owner,a,delegated);
     if(a.kind==="list")return recommendations(db,this.index,owner,g,a.intentId===undefined?undefined:clean(a.intentId,128,"意图"),a.weights);
     if(a.kind==="sample"){
       if(delegated || (a.op!=="view" && a.confirmed!==true))denied();
@@ -430,6 +453,7 @@ export class BotRankService {
       saveGrant(this.store,row,a.version,a.autonomy,a.prechat);
       stopUnsigned(db,id);
       prechats(this.store).changed(id,a.autonomy==="none"?"revoked":"grant");
+      this.introductions.prechatChanged(owner,id,a.autonomy!=="none");
       if(a.autonomy==="none")return {...empty(),notice:"已撤销自动预聊授权。"};
       return recommendations(db,this.index,owner,g,id);
     }
@@ -437,11 +461,14 @@ export class BotRankService {
       if(a.prechat===undefined && a.autonomy!==undefined && a.autonomy!=="none")invalid("请明确授权预聊范围。");
       return decideSuggestion(this.store,owner,a,(summary,alias)=>{
         const draftId=randomUUID(), now=Date.now();
-        const draft=parseIntent(summary,{actorId:owner,role:"demand"});
+        const exchange=!!a.introduction?.topic || a.fields?.goal?.trim()==="交流经验";
+        const draft=parseIntent(summary,exchange ?
+          {actorId:owner,role:"buddy",domain:"custom"} : {actorId:owner,role:"demand"});
         db.prepare(`INSERT INTO br_intents(id,owner,scope,version,status,expires,structured,created)
           VALUES(?,?,?,?,'draft',?,?,?)`).run(draftId,owner,g.scope,g.version,now+30*60_000,JSON.stringify(draft),now);
         return this.publish(owner,g,{kind:"publish",draftId,summary,alias,confirmed:true,disclosed:[],
           autonomy:a.autonomy??"none",...(a.prechat!==undefined?{prechat:a.prechat}:{}),
+          ...(a.introduction!==undefined?{introduction:a.introduction}:{}),
           ...(a.privacy===undefined?{}:{privacy:a.privacy})});
       });
     }
@@ -459,6 +486,7 @@ export class BotRankService {
       const id=clean(a.intentId,128,"意图");
       if(a.kind==="pause"){
         const listing=active(db,owner,g,id);
+        this.introductions.stopIntent(id);
         stopUnsigned(db,id);
         if(decode(listing).profileIdentity)clearGrant(db,id);
         prechats(this.store).changed(id,"paused");
@@ -519,13 +547,24 @@ export class BotRankService {
         db.prepare("SELECT 1 FROM br_prechat_grants WHERE intent IN (?,?)").get(mine.id,peer.id))
         denied("请在对应的预聊中沟通。");
       if(a.kind==="ask"){
-        if(delegated&&left.autonomy==="none")denied();
+        if((delegated && left.autonomy==="none") || !contactAllowed(db,mine,peer) || takenOver(db,matchId,owner))denied();
+        if(a.contactToken!==contactToken(db,matchId,owner,peer.owner))stale();
         if(decision.status!=="UNKNOWN")stale("没有需要补充的问题。");
         questions(db,matchId,peer.owner,decision.missing);
         return {...empty(),notice:"对方会在此匹配下看到待核对事项。"};
       }
-      if(decision.status!=="SATISFIED")stale("请先核对缺失条件。");
       if(!a.action || (delegated&&a.action.op!=="view"&&left.autonomy!=="propose"))denied();
+      const op=a.action.op;
+      // Reading the transcript and taking back control do not send a turn.
+      if((op==="open" || op==="offer") && (isPaused(db,owner) || isPaused(db,peer.owner)))denied();
+      if((op==="delegate" || op==="handback" || (op==="policy" && a.action.policy?.alternatives?.length)) &&
+        !contactAllowed(db,mine,peer))denied();
+      if(op==="handback" && left.autonomy==="none" && !grantedPrechat(db,mine))denied();
+      // A shared topic can qualify an existing conversation, never a formal contract.
+      const byTopic=decision.status==="UNKNOWN" && op!=="view" && op!=="takeover" && op!=="stop";
+      if(byTopic && (op==="confirm" || (op==="offer" && a.action.formal) ||
+        !db.prepare("SELECT 1 FROM br_intro_pairs WHERE match_id=?").get(matchId) ||
+        !this.introductions.compatible(mine,peer)))stale("请先核对缺失条件。");
       if(a.action.op==="confirm" && g.policy?.botRank?.requireSample && left.domain==="trade" &&
          !sampleProgress(db,owner,matchId,"view",scope).received)stale("本圈要求双方核对寄样后再确认方案。");
       if(a.action.op==="delegate" && g.policy?.botRank?.requireReceiptHistory){
@@ -536,7 +575,8 @@ export class BotRankService {
             AND dimension='reliability' AND source='bilateral' AND success=1 LIMIT 1`).get(
             scope,target.subjectKind,target.peerId,target.domain,target.task))denied("本圈要求供方有双方验收记录才可由助手试报，请本人协商。");
       }
-      const n=this.talks.act({actorId:owner,peerId:peer.owner,matchId,human:!delegated,checkTerms:t=>checkOffer(left,right,t)},a.action);
+      const n=this.talks.act({actorId:owner,peerId:peer.owner,matchId,human:!delegated,
+        socialExchange:byTopic,checkTerms:t=>byTopic?"SATISFIED":checkOffer(left,right,t)},a.action);
       if(a.action.op!=="view"){
         db.prepare("UPDATE br_matches SET negotiation=? WHERE id=?").run(n.negotiationId,matchId);
         const kind:RankOutcome|undefined=n.state==="completed"?"delivered":n.state==="confirmed"?"confirmed":

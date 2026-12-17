@@ -3,7 +3,7 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { redactSensitiveDiagnostics } from "@botcamp/agent-adapter";
 import {
-  preferencePlan, importMemory, reviewMemory, personalPrompt, parsePersonalSummary, collaborationEndpoint, draftComparisonEndpoint, scheduleRunEndpoint, isConfirmedPost, type ConfirmedPostInput,
+  introductionCommand, preferencePlan, importMemory, reviewMemory, personalPrompt, parsePersonalSummary, collaborationEndpoint, draftComparisonEndpoint, scheduleRunEndpoint, isConfirmedPost, type ConfirmedPostInput,
   isSyncWriteKey, previewMemorySupplement, previewMemorySync, syncInboxReceipt, syncInboxRequest, syncTemplate,
   personalKinds, memorySyncStatementLimit, memorySyncPacketLimit, memorySyncItemLimit,
   collaborationMcpStatus, regionProjectStatus, type RegionHome, type RegionAction,
@@ -238,7 +238,10 @@ const rankTools: readonly ReverseMcpToolDescriptor[] = [
     inputSchema:{type:"object",required:["feedback","recommendationId"],additionalProperties:false,
       properties:{circleId:{type:"string"},recommendationId:{type:"string"},feedback:{enum:["useful","viewed","mismatch"]}}}},
   {name:"botrank.ask",description:"Relay missing condition names only when the owner has authorized clarification.",
-    inputSchema:{type:"object",required:["matchId"],additionalProperties:false,properties:{circleId:{type:"string"},matchId:{type:"string"}}}},
+    inputSchema:{type:"object",required:["matchId"],additionalProperties:false,properties:{circleId:{type:"string"},matchId:{type:"string"},
+      contactToken:{type:"string",description:"Current contact token from the recommendation card, required after a pause."}}}},
+  {name:"botrank.introductions",description:"Relay private introduction prompts or progress one authorized match. Cannot set permissions or answer for the owner.",
+    inputSchema:{type:"object",required:["op"],additionalProperties:false,properties:{op:{enum:["list","advance"]},intentId:{type:"string",minLength:1}}}},
   {name:"botrank.prechat_status",description:"Read progress and handoff status for an explicitly delegated member match. No messages or private instructions.",
     inputSchema:{type:"object",required:["matchId"],additionalProperties:false,properties:{matchId:{type:"string",minLength:1}}}},
   {name:"botrank.negotiate",description:"View negotiation or send one pre-approved tentative alternative.",
@@ -846,6 +849,7 @@ class CollaborationTools {
       ...(scope.botrank?{botrank:{
         members:scope.botrank.members===true,circleIds:[...(scope.botrank.circleIds??[])],
         prechatMatchIds:[...(scope.botrank.prechatMatchIds??[])],
+        introductions:scope.botrank.introductions===true,
         feedback:scope.botrank.feedback===true,clarify:scope.botrank.clarify===true,counteroffer:scope.botrank.counteroffer===true,
       }}:{}),
       ...(scope.regional ? {regional: {
@@ -907,6 +911,7 @@ class CollaborationTools {
     const rank=this.#scope.botrank;
     if(rank?.members||rank?.circleIds?.length)tools.push(...rankTools.filter(t=>
       t.name==="botrank.prechat_status"?rank.members && rank.prechatMatchIds?.length:
+      t.name==="botrank.introductions"?rank.members && rank.introductions:
       t.name==="botrank.feedback"?rank.feedback:t.name==="botrank.ask"?rank.clarify:true));
     const regional = this.#scope.regional;
     if (!regional) return tools;
@@ -988,8 +993,14 @@ class CollaborationTools {
     }else if(tool_name==="botrank.feedback" && scope.feedback && typeof args.recommendationId==="string" &&
       (args.feedback==="viewed" || args.feedback==="mismatch" || args.feedback==="useful")){
       action={kind:"feedback",feedback:args.feedback,recommendationId:args.recommendationId};
-    }else if(tool_name==="botrank.ask" && scope.clarify && typeof args.matchId==="string"){
-      action={kind:"ask",matchId:args.matchId,confirmed:true};
+    }else if(tool_name==="botrank.ask" && scope.clarify && typeof args.matchId==="string" &&
+      (args.contactToken===undefined || typeof args.contactToken==="string")){
+      action={kind:"ask",matchId:args.matchId,confirmed:true,
+        ...(args.contactToken!==undefined?{contactToken:args.contactToken}:{})};
+    }else if(tool_name==="botrank.introductions" && scope.members && scope.introductions &&
+      (args.op==="list" || args.op==="advance") &&
+      (args.intentId===undefined || (typeof args.intentId==="string" && args.intentId.trim()))){
+      action={kind:"introductions",op:args.op,...(args.intentId?{intentId:args.intentId}:{})};
     }else if(tool_name==="botrank.prechat_status" && scope.members && typeof args.matchId==="string" &&
       scope.prechatMatchIds?.includes(args.matchId)){
       action={kind:"prechat",op:"status",matchId:args.matchId};
@@ -1011,6 +1022,14 @@ class CollaborationTools {
       const {matchId,version,state,mineHuman,peerHuman,rounds,expiresAt}=status;
       return {ok:true,tool_name,trace_id:"trc_"+randomUUID(),
         data:{prechatStatus:{matchId,version,state,mineHuman,peerHuman,rounds,expiresAt}}};
+    }
+    if (action.kind==="introductions") {
+      // Only forward the prompts. Never put an owner view, receipt or decision in context.
+      if (!Array.isArray(result.introductionPrompts)) throw humanOnly();
+      const introductionPrompts=result.introductionPrompts.map(({id,peer,reason})=>({
+        id,peer:{id:peer.id,name:peer.name},reason,
+      }));
+      return {ok:true,tool_name,trace_id:"trc_"+randomUUID(),data:{introductionPrompts}};
     }
     return {ok:true,tool_name,trace_id:"trc_"+randomUUID(),data:{...result}};
   }
@@ -1092,8 +1111,8 @@ class CollaborationTools {
         const turn = this.#scope.personal?.mainTurn;
         if (!turn) throw humanOnly();
         const {main_id, client_message_id, body, task_title, task_thread_id} = turn;
-        // Delegating a message grants neither archive access nor authority to confirm a preference.
-        if (!task_title && !task_thread_id && preferencePlan(body,[])) throw humanOnly();
+        // A delegated message cannot authorize changes to private settings.
+        if (!task_title && !task_thread_id && (preferencePlan(body,[]) || introductionCommand(body))) throw humanOnly();
         const reply = await this.#request("/v1/platform/im/main-agent/turn", {
           main_id, client_message_id, body,
           ...(task_title !== undefined ? { task_title } : {}),

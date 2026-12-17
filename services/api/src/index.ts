@@ -2650,6 +2650,10 @@ export class BotCampApiGateway {
       const now = nowMs ?? Date.now();
       // Deliver due reminders before waiting for a model or a paired device.
       const notices = this.deliverDueNotices(now, failures);
+      if (this.platformStore.inbox.enabled) {
+        try { botRankFor(this.platformStore).introductions.tick(now); }
+        catch (error) { failures.push(error); }
+      }
       const managed = await this.platformStore.managedSchedules.tick(now);
       if (failures.length) throw new AggregateError(failures, "Private delivery failed");
       return legacy.scheduleRuns.length + legacy.memoryPulsesEnqueued + notices + managed;

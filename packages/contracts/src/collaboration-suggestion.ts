@@ -36,6 +36,16 @@ export function collaborationTurn(input: string): {reply: string; fields?: Colla
       return {reply:"好，等你确定要找人时再聊。"};
     return;
   }
+  // A request to meet someone can start a draft without a joint project.
+  // Keep qualifications in the subject so distinct audiences do not collide.
+  const meet = /^(?:我)?(?:最近|现在|目前|这周)?(?:我)?(?:想要?|希望|打算)认识(?:一下)?(?:一?[个位名]|几[个位名])?([^，,。；;！!\n]{1,32})(?=[，,。；;！!\n]|$)/u.exec(text);
+  const who = meet?.[1]?.trim();
+  if (who && /(?:师|员|者|家|人|伙伴|搭档|同学|朋友|团队|顾问|专家|运营)$/u.test(who)) {
+    return {
+      reply:"要按这些条件帮你找人吗？预聊和自动拉群可以分别选择。",
+      fields:{who,goal:"交流经验",requirements:"",alias:"交流伙伴"},
+    };
+  }
   const request = /^(?:我(?:们)?)?(?:最近|现在|目前|这段时间|这周|正在|准备)?(?:我(?:们)?)?(?:想要?|需要|打算|希望|正在|请帮我|帮我|要|在)?(?:寻找|找|招募|招|需要(?=一?[位名个]))(?:一?[个位名]|几[个位名])?\s*/u.exec(text);
   if (!request) return;
   const match = /^([^，,。；;！!\n]{1,32}?)\s*[，,]?\s*(?:来|跟我|和我)?(?:一起|共同|合作|一块儿?)\s*([^，,。；;！!\n]{1,64})(?:[，,]\s*([^，,。；;！!\n]{1,56}))?(?=[，,。；;！!\n]|$)/u.exec(text.slice(request[0].length));

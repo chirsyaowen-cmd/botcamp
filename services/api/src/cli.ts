@@ -489,9 +489,14 @@ async function collabCommand(args: readonly string[], stdinFd: number) {
   if (args[0] === "botrank" && ["--help","-h"].includes(args[1]??"")) return {
     usage:"collab botrank (--db-path FILE | --api-url URL | --postgres) [--json RankAction] (BOTCAMP_SESSION_TOKEN)",
     privacy:"For current identity and separate permissions see collab privacy --help.",
-    actions:["list","preview","suggestion","publish","prechatGrant","prechat","pause","resume","withdraw","consent","ask","negotiate","feedback","trace","allocate","arrange","sample","agreements","agreement","attest","credentials","revokeAttestation","identity","export","import","revokeExport"],
+    actions:["list","preview","suggestion","publish","prechatGrant","prechat","pause","resume","withdraw","consent","introductions","ask","negotiate","feedback","trace","allocate","arrange","sample","agreements","agreement","attest","credentials","revokeAttestation","identity","export","import","revokeExport"],
     prechat:"Read with op=list or op=status and matchId. Owner-only guide, say and handback require matchId, version, stable clientId and confirmed=true. Reuse the same request if the outcome is unknown.",
     prechatGrant:"Provide intentId, current grant version as version, confirmed=true and autonomy=none to revoke or clarify/propose with prechat.topics and prechat.facts to grant. To change profile-based privacy in the same action include privacy and previousRevision.",
+    introductions:{
+      read:{kind:"introductions",op:"list"},
+      operations:["list","advance","grant","decide","pause","resume"],
+      decisions:"Only the owner may confirm. Use the current id and revision. Check list before retrying.",
+    },
     example:{kind:"preview",text:"周六上午在杭州找网球搭子，只打单打，水平3.5"},
   };
   if (args[0] === "circle" && ["--help", "-h"].includes(args[1] ?? "")) return {
@@ -587,6 +592,7 @@ async function collabCommand(args: readonly string[], stdinFd: number) {
       throw new BotCampApiError(API_ERROR_CODES.OUTCOME_UNKNOWN_RECONCILE_REQUIRED, 502,
         action === "privacy" ? "Check collab privacy and the selected conversation before retrying." :
         action === "schedules" && method !== "GET" ? "Check the schedule and its history before retrying." :
+        action === "botrank" && payload?.kind === "introductions" ? "Read introductions with op=list before retrying." :
         payload ? (regional ? "Check collab region home before retrying." : "Check collab home before repeating this action.") : "Unable to read the collaboration API.", method === "GET");
     }
     if (!response.ok) {
