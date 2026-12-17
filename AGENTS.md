@@ -1,5 +1,9 @@
 # BotCamp 项目长期记忆
 
+## 从默认分支开始开发
+
+在 `chirsyaowen-cmd/botcamp` 从 `main` 开始本地或云端开发时，先查 `git status -sb`，核对 `origin` 后执行 `git fetch origin`。工作区干净且没有待处理的本地提交时，切换到 `codex/product-v2`。若本地缺少该分支，从 `origin/codex/product-v2` 建立跟踪。只允许快进更新，随后重读开发分支的 `AGENTS.md` 并按其规则同步交接。发现冲突或无法确认远端时保留现场并说明。开发成果不推送到 `main`。用户指定其他分支、只读或限制 Git 操作时，遵从用户指示。
+
 ## 核心能力开发准则（强制）
 
 BotCamp 的所有核心能力必须具备独立于图形界面的可调用性。GUI、CLI、MCP 共享统一的业务逻辑、数据契约和授权体系。任何新增核心能力都必须考虑人类与 Agent 两类使用者。
