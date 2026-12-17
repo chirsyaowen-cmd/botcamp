@@ -14661,7 +14661,7 @@ export class PlatformStore {
             );
           }
           uploadsToBind.push(uploadRow.upload_id);
-        } else if (uploadRow.thread_id !== params.threadId) {
+        } else if (uploadRow.thread_id !== params.threadId || uploadRow.uploader_actor_id !== params.senderActorId) {
           this.assertActorCanAccessUpload(uploadRow, params.senderActorId);
         }
         const resolvedKind: PlatformMessageAttachment["kind"] =
@@ -15483,25 +15483,22 @@ export class PlatformStore {
     });
   }
 
-  private getSentMessageThreadIdsForUpload(uploadId: string): readonly string[] {
+  private sentMessagesForUpload(uploadId: string) {
     const candidates = this.prepareStmt(
-      `SELECT thread_id, attachments_json FROM im_messages
+      `SELECT thread_id, sender_actor_id, attachments_json FROM im_messages
        WHERE retracted_at IS NULL AND attachments_json LIKE ?`,
     ).all(`%"upload_id":"${uploadId}"%`) as {
       readonly thread_id: string;
+      readonly sender_actor_id: string;
       readonly attachments_json: string;
     }[];
-    const threadIds = new Set<string>();
-    for (const msg of candidates) {
+    return candidates.filter((msg) => {
       const parsed = safeJsonParse<PlatformMessageAttachment[]>(
         msg.attachments_json,
         [],
       );
-      if (parsed.some((att) => att.upload_id === uploadId)) {
-        threadIds.add(msg.thread_id);
-      }
-    }
-    return [...threadIds];
+      return parsed.some((att) => att.upload_id === uploadId);
+    });
   }
 
   private canReadThread(
@@ -15531,10 +15528,11 @@ export class PlatformStore {
     >,
     viewerActorId: string,
   ): void {
-    const sentThreadIds = this.getSentMessageThreadIdsForUpload(row.upload_id);
-    if (sentThreadIds.length > 0) {
-      for (const tid of sentThreadIds) {
-        if (this.canReadThread(tid, viewerActorId, true)) {
+    const sent = this.sentMessagesForUpload(row.upload_id);
+    if (sent.length > 0) {
+      for (const message of sent) {
+        if (this.canReadThread(message.thread_id, viewerActorId, true) &&
+            !this.isBlockedEitherDirection(viewerActorId, message.sender_actor_id)) {
           return;
         }
       }
@@ -25599,7 +25597,7 @@ export class PlatformStore {
     const row = this.db
       .prepare("SELECT * FROM im_messages WHERE message_id = ?")
       .get(messageId) as MessageRow | undefined;
-    if (!row) {
+    if (!row || (viewerActorId && !this.canReadThread(row.thread_id, viewerActorId, true))) {
       return null;
     }
     if (

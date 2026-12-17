@@ -4863,7 +4863,7 @@ export async function handlePlatformRoute(
         status: 304,
         headers: Object.freeze({
           etag,
-          "cache-control": "private, max-age=3600",
+          "cache-control": "private, no-store",
           "x-content-type-options": "nosniff",
         }),
         body: "",
@@ -4877,7 +4877,7 @@ export async function handlePlatformRoute(
       headers: Object.freeze({
         etag,
         "x-content-type-options": "nosniff",
-        "cache-control": "private, max-age=3600",
+        "cache-control": "private, no-store",
         "content-security-policy": "sandbox",
         "content-disposition": `inline; filename="${safeAsciiName}"; filename*=UTF-8''${encodeURIComponent(raw.upload.filename)}`,
       }),

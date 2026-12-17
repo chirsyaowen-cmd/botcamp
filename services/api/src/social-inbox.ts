@@ -31,6 +31,15 @@ export class SocialInbox {
       CREATE TABLE IF NOT EXISTS im_stars (
         actor TEXT NOT NULL, room TEXT NOT NULL, message TEXT NOT NULL, PRIMARY KEY(actor,message));
     `);
+    // Existing stars keep their order and ownership. Never expose source IDs
+    // for unavailable rows, even when two people starred the same message.
+    if (!this.db.prepare("PRAGMA table_info(im_stars)").all().some(c=>c["name"]==="star_id")) {
+      this.db.exec("ALTER TABLE im_stars ADD COLUMN star_id TEXT");
+    }
+    this.db.exec(`
+      UPDATE im_stars SET star_id=lower(hex(randomblob(16))) WHERE star_id IS NULL;
+      CREATE UNIQUE INDEX IF NOT EXISTS im_stars_id ON im_stars(star_id);
+    `);
     this.active = true;
   }
 
@@ -81,14 +90,39 @@ export class SocialInbox {
     this.db.prepare("DELETE FROM im_invitations WHERE room=? AND recipient=?").run(room,id);
   }
 
+  private starRows(me:string, filter:{starId?:string;messageId?:string}={}) {
+    const {starId,messageId}=filter;
+    const rows=this.db.prepare(`SELECT s.star_id,s.room,s.message,m.actor_id,i.sender_actor_id,i.retracted_at,t.title
+      FROM im_stars s
+      LEFT JOIN im_members m ON s.room=m.thread_id AND s.actor=m.actor_id
+      LEFT JOIN im_messages i ON i.thread_id=m.thread_id AND i.message_id=s.message
+      LEFT JOIN im_threads t ON t.thread_id=m.thread_id
+      WHERE s.actor=? ${starId===undefined?"":"AND s.star_id=?"}
+        ${messageId===undefined?"":"AND s.message=?"} ORDER BY s.rowid DESC`)
+      .all(me,...(starId===undefined?[]:[starId]),...(messageId===undefined?[]:[messageId]));
+    return rows.map(row=>{
+      const sender=row["sender_actor_id"];
+      // Losing access takes precedence over any later change to the message.
+      const status=!row["actor_id"] || typeof sender!=="string" || this.store.isBlockedEitherDirection(me,sender)
+        ? "forbidden" : row["retracted_at"] ? "retracted" : "available";
+      return {star_id:String(row["star_id"]),status,message:String(row["message"]),room:String(row["room"]),title:row["title"]};
+    });
+  }
+
+  private favorites(me:string, starId?:string) {
+    const items=this.starRows(me,starId===undefined?{}:{starId}).map(({star_id,status,message,room,title})=>{
+      if(status!=="available")return {star_id,status};
+      const m=this.store.getMessageByIdForViewer(message,me);
+      if(!m || m.thread_id!==room)return {star_id,status:"forbidden"};
+      return {star_id,status,thread_id:room,message_id:message,body:m.body,
+        source:[title,m.sender.display_name].filter(Boolean).join(" · "),
+        attachments:m.attachments.filter(f=>f.upload_id).map(f=>({upload_id:f.upload_id,filename:f.filename||f.title}))};
+    });
+    return {items};
+  }
+
   private visibleStars(me:string, messageId?:string) {
-    return this.db.prepare(`SELECT s.message,s.room,i.sender_actor_id FROM im_stars s
-      JOIN im_members m ON s.room=m.thread_id AND s.actor=m.actor_id
-      JOIN im_messages i ON i.thread_id=s.room AND i.message_id=s.message
-      WHERE s.actor=? AND i.retracted_at IS NULL ${messageId===undefined?"":"AND s.message=?"}
-      ORDER BY s.rowid DESC`).all(me,...(messageId===undefined?[]:[messageId]))
-      .filter(row=>!this.store.isBlockedEitherDirection(me,String(row["sender_actor_id"])))
-      .map(row=>({message:String(row["message"]),room:String(row["room"])}));
+    return this.starRows(me,messageId===undefined?{}:{messageId}).filter(row=>row.status==="available");
   }
 
   // Resolve the viewer's current rendering, never the stored raw body or quoted context.
@@ -188,14 +222,21 @@ export class SocialInbox {
       if(action==="agree")this.join(room,String(invite["sender"]),me);
       return {room};
     }
-    if(action==="star" || action==="unstar" || action==="pin"){
+    const starId=input["star_id"]===undefined?undefined:field("star_id");
+    if(action==="favorites")return this.favorites(me,starId);
+    if(action==="unstar"){
+      // No source read, membership check or existence oracle on removal.
+      if(starId!==undefined)this.db.prepare("DELETE FROM im_stars WHERE actor=? AND star_id=?").run(me,starId);
+      else this.db.prepare("DELETE FROM im_stars WHERE actor=? AND room=? AND message=?").run(me,room,msg);
+      return {ok:true};
+    }
+    if(action==="star" || action==="pin"){
       this.store.getThreadSummaryForActor(room,me);
       const message=this.store.getMessageByIdForViewer(msg,me);
       if(!message || message.thread_id!==room || message.is_retracted)denied();
-      if(action!=="pin"){
-        const sql=action==="star"?"INSERT INTO im_stars(actor,room,message) VALUES(?,?,?) ON CONFLICT DO NOTHING":
-          "DELETE FROM im_stars WHERE actor=? AND room=? AND message=?";
-        this.db.prepare(sql).run(me,room,msg);
+      if(action==="star"){
+        this.db.prepare("INSERT INTO im_stars(actor,room,message,star_id) VALUES(?,?,?,?) ON CONFLICT(actor,message) DO NOTHING")
+          .run(me,room,msg,randomUUID());
         return {ok:true};
       }
     }

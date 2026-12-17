@@ -240,3 +240,65 @@ it("resolves only the current owner's readable starred text, including long mess
     await api(b.session_token,{...read,...next},403);
   } finally {gateway.close();}
 });
+
+it("limits unavailable stars to owner-scoped handles and rechecks access before reuse", async () => {
+  const gateway = new BotCampApiGateway({platformDbPath:":memory:",autoSeedPlatform:false,
+    allowDevImpersonation:false,defaultBrowserPrincipalId:null});
+  try {
+    const store = gateway.platformStore;
+    const db = store.getDatabaseHandle();
+    db.exec("CREATE TABLE im_stars(actor TEXT NOT NULL, room TEXT NOT NULL, message TEXT NOT NULL, PRIMARY KEY(actor,message))");
+    const user = (handle:string) => store.registerHumanAccount({handle,display_name:handle,password:"Example-13579!"});
+    const a = user("hostuser"), b = user("guestuser");
+    const owner = a.actor.actor_id, reader = b.actor.actor_id;
+    store.inbox.enable();
+    const {room} = store.inboxAction(owner,{action:"create",title:"Private",members:[reader],client_thread_id:"group"}) as {room:string};
+    store.inboxAction(reader,{action:"agree",thread_id:room});
+    const upload = store.createUpload({uploaderActorId:owner,threadId:room,filename:"route.txt",
+      mimeType:"text/plain",contentBase64:Buffer.from("confidential route").toString("base64")});
+    const attachments = [{kind:"file",title:upload.filename,upload_id:upload.upload_id}];
+    const message = store.sendMessage({threadId:room,senderActorId:owner,body:"studio",attachments}).message;
+    const input = {thread_id:room,message_id:message.message_id};
+    db.prepare("INSERT INTO im_stars(actor,room,message) VALUES(?,?,?)").run(reader,room,message.message_id);
+    store.inbox.enable();
+    const post = async (token:string, body:object) => {
+      const res = await gateway.dispatch({method:"POST",path:"/v1/platform/im/inbox",headers:{authorization:"Bearer "+token},body});
+      expect(res.status).toBe(200);
+      return res.body;
+    };
+    const list = (star_id?:string) => post(b.session_token,{action:"favorites",star_id});
+    const initial = await list() as {items:{star_id:string}[]};
+    const id = initial.items[0]?.star_id;
+    if(!id)throw Error("missing star handle");
+    expect(initial.items).toMatchObject([{status:"available",body:"studio",attachments:[{filename:"route.txt"}]}]);
+    expect(await list(id)).toEqual(initial);
+    store.inboxAction(owner,{action:"star",...input});
+    expect(await post(a.session_token,{action:"favorites",star_id:id})).toEqual({items:[]});
+    expect(await post(a.session_token,{action:"unstar",star_id:id})).toEqual({ok:true});
+    const forbidden = {items:[{star_id:id,status:"forbidden"}]};
+    const block = {blocker_actor_id:owner,blocked_actor_id:reader};
+    store.governance.blockActor(block);
+    expect(await list(id)).toEqual(forbidden);
+    expect(store.inbox.state(reader).stars).toEqual([]);
+    expect(()=>store.getUploadRawForActor(upload.upload_id,reader)).toThrow();
+    expect(()=>store.sendMessage({threadId:room,senderActorId:reader,body:"reuse",attachments})).toThrow();
+    store.governance.unblockActor(block);
+    expect(await list()).toEqual(initial);
+    expect(store.getUploadRawForActor(upload.upload_id,reader).data.toString()).toBe("confidential route");
+    const second = store.sendMessage({threadId:room,senderActorId:owner,body:"second"}).message;
+    store.inboxAction(reader,{action:"star",thread_id:room,message_id:second.message_id});
+    store.retractMessage({messageId:second.message_id,actorId:owner});
+    expect(await list()).toEqual({items:[{star_id:expect.any(String),status:"retracted"},...initial.items]});
+    store.removeMemberFromThread({actorId:owner,threadId:room,targetHandleOrActorId:reader});
+    expect(store.getMessageByIdForViewer(message.message_id,reader)).toBeNull();
+    expect(()=>store.getUploadMetadataForActor(upload.upload_id,reader)).toThrow();
+    expect(await list()).toEqual({items:[{star_id:expect.any(String),status:"forbidden"},...forbidden.items]});
+    expect(await list(id)).toEqual(forbidden);
+    for(let n=0;n<2;n++)expect(await post(b.session_token,{action:"unstar",star_id:id})).toEqual({ok:true});
+    expect(await list(id)).toEqual({items:[]});
+    store.inboxAction(reader,{action:"unstar",thread_id:room,message_id:second.message_id});
+    expect(await list()).toEqual({items:[]});
+    expect(store.inbox.state(owner).stars).toEqual([message.message_id]);
+    expect(store.getMessageByIdForViewer(message.message_id,owner)?.body).toBe("studio");
+  } finally {gateway.close();}
+});
