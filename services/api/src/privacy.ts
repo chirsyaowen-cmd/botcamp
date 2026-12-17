@@ -5,11 +5,13 @@ import { clean, invalid } from "./circle-rules.js";
 import type { PlatformStore } from "./platform-store.js";
 import { contactAllowed, contactToken } from "./botrank/contact-policy.js";
 import { suppressionFilter } from "./botrank/recommendation-rules.js";
-import { active, resolveMatch } from "./botrank/recommend.js";
+import { active, assertAllowed, resolveMatch } from "./botrank/recommend.js";
 import { currentIdentity, validatePrivacy } from "./botrank/privacy-policy.js";
-import { access, atomic, denied, digest, stale, unavailable } from "./botrank/store.js";
 import { prechats } from "./botrank/prechat.js";
-import { clearGrant } from "./botrank/prechat-grant.js";
+import { authorizedGrant, clearGrant } from "./botrank/prechat-grant.js";
+import { access, atomic, decode, denied, digest, stale, table, unavailable } from "./botrank/store.js";
+import { statementConditions, termsReply } from "./botrank/condition-sources.js";
+import { observeMatch, watchState } from "./botrank/watch.js";
 import { botRankFor } from "./botrank/service.js";
 import { listPrivacyFiles, privacyFiles, privacyFileVisible } from "./privacy-files.js";
 import { introductionPause, matchedGroups, privacyGroup } from "./privacy-group.js";
@@ -33,6 +35,9 @@ function migrate(db:DatabaseSync) {
     id TEXT PRIMARY KEY, match_id TEXT NOT NULL REFERENCES br_matches(id) ON DELETE CASCADE,
     seq INTEGER NOT NULL, sender TEXT NOT NULL, agent INTEGER NOT NULL, body TEXT NOT NULL,
     permission TEXT, token TEXT, created INTEGER NOT NULL, UNIQUE(match_id,seq));
+    CREATE TABLE IF NOT EXISTS prechat_conditions(
+    message_id TEXT NOT NULL REFERENCES prechat_messages(id) ON DELETE CASCADE,
+    field TEXT NOT NULL, authority TEXT NOT NULL, PRIMARY KEY(message_id,field));
     CREATE TABLE IF NOT EXISTS prechat_controls(
     match_id TEXT NOT NULL REFERENCES br_matches(id) ON DELETE CASCADE, owner TEXT NOT NULL,
     takeover INTEGER NOT NULL DEFAULT 0, guidance TEXT NOT NULL DEFAULT '', PRIMARY KEY(match_id,owner));
@@ -49,6 +54,7 @@ function policy(db:DatabaseSync,id:string) {
 function pair(store:PlatformStore,owner:string,matchId:string) {
   const db=store.getDatabaseHandle();
   const {mine,peer}=resolveMatch(db,owner,access(db,owner),matchId);
+  if(!decode(mine).profileIdentity || !decode(peer).profileIdentity)unavailable();
   const self=policy(db,mine.id),other=policy(db,peer.id);
   const control=(actor:string)=>db.prepare("SELECT * FROM prechat_controls WHERE match_id=? AND owner=?").get(matchId,actor);
   const ours=control(owner),theirs=control(peer.owner);
@@ -70,9 +76,51 @@ function pair(store:PlatformStore,owner:string,matchId:string) {
 type Pair = ReturnType<typeof pair>;
 
 function append(db:DatabaseSync,match:string,sender:string,agent:boolean,body:string,permission?:string,token?:string) {
+  const id=randomUUID();
   db.prepare(`INSERT INTO prechat_messages(id,match_id,seq,sender,agent,body,permission,token,created)
     SELECT ?,?,COALESCE(MAX(seq),0)+1,?,?,?,?,?,? FROM prechat_messages WHERE match_id=?`)
-    .run(randomUUID(),match,sender,Number(agent),body,permission??null,token??null,Date.now(),match);
+    .run(id,match,sender,Number(agent),body,permission??null,token??null,Date.now(),match);
+  return id;
+}
+
+function authority(m:Pair) {
+  return digest(...[m.mine.id+":"+m.self.revision,m.peer.id+":"+m.other.revision].sort());
+}
+
+// Only an actual send can bind a statement to a source. Store no excerpts.
+// The field marker survives retraction so an older answer cannot resurface.
+function statement(db:DatabaseSync,matchId:string,m:Pair,agent:boolean,text:string) {
+  const sender=agent?m.peer.owner:m.mine.owner;
+  const body=agent?termsReply(text):text;
+  const id=append(db,matchId,sender,agent,body);
+  const keys=new Set(statementConditions(body,agent).map(f=>f.key));
+  // An agreement to take a job was tied to the previous time window.
+  if(keys.has("schedule"))keys.add("scope");
+  for(const key of keys){
+    db.prepare("INSERT INTO prechat_conditions(message_id,field,authority) VALUES(?,?,?)")
+      .run(id,key,authority(m));
+  }
+}
+
+function transcriptVersion(db:DatabaseSync,matchId:string) {
+  const row=db.prepare(`SELECT COUNT(*)+COUNT(CASE WHEN body='' AND permission IS NULL AND token IS NULL
+    THEN 1 END) AS version FROM prechat_messages WHERE match_id=?`).get(matchId);
+  return Number(row?.version);
+}
+
+function retract(store:PlatformStore,owner:string,input:Input) {
+  const db=store.getDatabaseHandle();
+  const matchId=clean(input.matchId,128,"匹配");
+  pair(store,owner,matchId);
+  const id=clean(input.messageId,128,"消息编号");
+  const row=db.prepare(`SELECT body FROM prechat_messages WHERE id=? AND match_id=? AND sender=?
+    AND permission IS NULL AND token IS NULL`).get(id,matchId,owner);
+  if(!row)unavailable();
+  if(row.body){
+    db.prepare("UPDATE prechat_messages SET body='' WHERE id=? AND match_id=? AND sender=?").run(id,matchId,owner);
+    observeMatch(store,matchId,true);
+  }
+  return {ok:true};
 }
 
 // Share exactly the two reviewed public summaries. Preserve takeover and
@@ -149,7 +197,7 @@ function respond(store:PlatformStore,matchId:string,m:Pair,question:string) {
   const main=mainId(store,sender);
   if(!/项目(?:名|叫|冲突|名称)|什么项目|项目是/u.test(question)){
     if(/档期|日程|预算|时间|报价/u.test(question) && !/底[线价]|上限|最多|私人|真实/u.test(question))
-      return send("目前可确认的条件是「"+m.peer.summary+"」。其他细节还需本人确认。");
+      return statement(db,matchId,m,true,m.peer.summary);
     return send("这属于个人隐私，暂不方便回答。");
   }
   if(!m.other.project)return send("项目名称暂不方便透露。");
@@ -173,7 +221,10 @@ function speak(store:PlatformStore,owner:string,input:Input) {
   if(m.automatic)denied("请进入完整预聊记录发言或交还。");
   if(!m.enabled)denied("请检查双方的预聊许可和有效期。");
   const key=clean(input.clientId,128,"请求编号");
-  const hash=digest(matchId,String(input.op),String(input.topic),String(input.text));
+  if(input.delegate!==undefined && (input.delegate!==true || input.op!=="ask" || input.topic!=="terms"))denied();
+  const hash=digest(matchId,String(input.op),String(input.topic),String(input.text),
+    ...(input.delegate===true?["delegate"]:[]),
+    ...(input.expectedVersion===undefined?[]:["version",String(input.expectedVersion)]));
   const receipt=db.prepare("SELECT fingerprint FROM prechat_receipts WHERE owner=? AND client=?").get(owner,key);
   if(receipt){
     if(receipt.fingerprint!==hash)stale();
@@ -182,6 +233,7 @@ function speak(store:PlatformStore,owner:string,input:Input) {
   // An already delivered request may be retried, but a first delivery must
   // still belong to the current contact generation on both sides.
   if(input.contactToken!==contactToken(db,matchId,owner,m.peer.owner))stale();
+  if(input.expectedVersion!==undefined && input.expectedVersion!==transcriptVersion(db,matchId))stale();
   db.prepare("INSERT INTO prechat_receipts VALUES(?,?,?)").run(owner,key,hash);
   if(input.op==="ask"){
     if(m.takeover || suppressionFilter(db,owner,Date.now())(m.peer.owner,m.mine))denied();
@@ -189,9 +241,15 @@ function speak(store:PlatformStore,owner:string,input:Input) {
     const question=input.topic==="project"?"想核对是否有项目冲突，方便说项目名吗？":
       input.topic==="other"?"平时有什么个人喜好？":input.topic==="terms"?"能核对一下档期和预算要求吗？":"";
     if(!question)invalid("请核对沟通范围。");
-    if(suppressionFilter(db,m.peer.owner,Date.now())(owner,m.peer))return {ok:true};
-    append(db,matchId,owner,true,question);
-    respond(store,matchId,m,question);
+    // A peer's private delivery rule must not appear in the caller's own
+    // delegation state. A silent delivery creates no turn or prompt.
+    const silent=suppressionFilter(db,m.peer.owner,Date.now())(owner,m.peer);
+    if(!silent){
+      append(db,matchId,owner,true,question);
+      respond(store,matchId,m,question);
+    }
+    if(input.delegate===true)watchState(store,owner,matchId,{delegated:true});
+    if(silent)return {ok:true};
   }else{
     db.prepare("INSERT OR IGNORE INTO prechat_controls(match_id,owner) VALUES(?,?)").run(matchId,owner);
     if(input.op==="guide"){
@@ -202,21 +260,26 @@ function speak(store:PlatformStore,owner:string,input:Input) {
       db.prepare("UPDATE prechat_controls SET takeover=0 WHERE match_id=? AND owner=?").run(matchId,owner);
     }else{
       const text=clean(input.text,500,"预聊消息");
-      append(db,matchId,owner,false,text);
+      statement(db,matchId,m,false,text);
       db.prepare("UPDATE prechat_controls SET takeover=1 WHERE match_id=? AND owner=?").run(matchId,owner);
       db.prepare(`UPDATE prechat_prompts SET status='cancelled' WHERE match_id=? AND owner=?
         AND status IN ('pending','approved')`).run(matchId,owner);
       if(/[？?]|吗$|核对/u.test(text))respond(store,matchId,m,text);
     }
   }
+  if(input.op==="ask" || input.op==="say")observeMatch(store,matchId);
   return {ok:true};
 }
 
-function view(store:PlatformStore,owner:string,matchId:string,agent:boolean) {
+function view(store:PlatformStore,owner:string,matchId:string,agent:boolean,evidence=false) {
   const db=store.getDatabaseHandle();
   const m=pair(store,owner,matchId);
-  if(agent && (m.automatic || !m.enabled || m.takeover))denied();
+  if(((agent || evidence) && !m.enabled) || (agent && ((!evidence && m.automatic) || m.takeover)))denied();
+  if(evidence)assertAllowed(db,m.mine,m.peer);
+  if(evidence && m.automatic && (!authorizedGrant(store,m.mine.id,owner) ||
+    !authorizedGrant(store,m.peer.id,m.peer.owner)))denied();
   const peer=currentIdentity(db,m.peer.owner);
+  const retractable:string[]=[];
   const messages=db.prepare(`SELECT id,sender,agent,body,permission,token,created
     FROM prechat_messages WHERE match_id=? ORDER BY seq`).all(matchId).map(row=>{
     let text=String(row.body);
@@ -233,12 +296,27 @@ function view(store:PlatformStore,owner:string,matchId:string,agent:boolean) {
       if(privacyFileVisible(store,owner,String(row.token)))return {...item,token:String(row.token)};
       return {...item,text:"分享已失效"};
     }
+    if(!text)return {...item,text:"消息已撤回",retracted:true};
+    if(!agent && !evidence && row.sender===owner && !row.permission)retractable.push(item.id);
     return {...item,text};
   });
-  const stopped=suppressionFilter(db,owner,Date.now())(m.peer.owner,m.mine);
-  return {messages,peer,contactToken:contactToken(db,matchId,owner,m.peer.owner),...(m.automatic?{automatic:true}:{}),summary:m.peer.summary,mine:m.mine.summary,active:m.enabled,
-    ...(!agent && stopped?{recommendationStopped:true}:{}),
-    ...(agent?{}:{takeover:m.takeover,guidance:m.guidance,group:privacyGroup(store,owner,matchId)})};
+  const stopped=!agent && !evidence && suppressionFilter(db,owner,Date.now())(m.peer.owner,m.mine);
+  return {messages,peer,...(evidence?{}:{contactToken:contactToken(db,matchId,owner,m.peer.owner)}),...(m.automatic?{automatic:true}:{}),summary:m.peer.summary,mine:m.mine.summary,active:m.enabled,
+    ...(stopped?{recommendationStopped:true}:{}),
+    version:transcriptVersion(db,matchId),
+    ...(evidence?{authority:authority(m),expires:m.expires}:{}),
+    ...(agent||evidence?{}:{retractable,takeover:m.takeover,guidance:m.guidance,group:privacyGroup(store,owner,matchId)})};
+}
+
+/** Read the same visible transcript without opening a chat or projecting owner controls. */
+export function evidenceChat(store:PlatformStore,owner:string,matchId:string,agent:boolean) {
+  if(!table(store.getDatabaseHandle(),"prechat_messages"))return;
+  try {
+    return view(store,owner,matchId,agent,true);
+  }catch(e){
+    if(e instanceof BotCampApiError && (e.httpStatus===403 || e.httpStatus===404))return;
+    throw e;
+  }
 }
 
 function state(store:PlatformStore,owner:string) {
@@ -295,6 +373,7 @@ export function privacyRequest(store:PlatformStore,owner:string,input:Input,agen
     if(op==="state")return state(store,owner);
     if(op==="view")return view(store,owner,clean(input.matchId,128,"匹配"),agent);
     if(op!=="deliver" && input.confirmed!==true)denied("请由本人确认。");
+    if(op==="retract")return retract(store,owner,input);
     if(op==="configure"){
       const intent=clean(input.intentId,128,"意图");
       active(db,owner,access(db,owner,undefined,true),intent);

@@ -469,7 +469,9 @@ async function collabCommand(args: readonly string[], stdinFd: number) {
     state: "Lists your policies, conversations, private questions, access requests and grants.",
     configure: "Supply intentId, revision, confirmed=true and privacy {chat, group, project, ceiling, notes}. Chat and group permissions are independent.",
     view: {op:"view", matchId:"…"},
-    chat: "Supply matchId, clientId and confirmed=true for ask (topic project, terms or other), guide (private text), say (send text and take over) or resume.",
+    chat: "Supply matchId, clientId and confirmed=true for ask (topic project, terms or other), guide (private text), say (send text and take over) or resume. Use the version from view as expectedVersion to reject stale input.",
+    delegate: "Set delegate=true on ask with topic=terms only when explicitly entrusting this match to the main assistant.",
+    retract: "Use op=retract with matchId, messageId and confirmed=true to withdraw your own message.",
     disclosure: "Use id for each step. For decide supply confirmed=true and scope peer, all or deny. Use deliver to send an approved answer or cancel with confirmed=true to revoke it.",
     group: "Supply matchId, current group version, confirmed=true and decision ready (preauthorized), agree (one match), decline or withdraw.",
     introductions: "Use pauseIntroductions with an optional ISO until or resumeIntroductions. Supply the current revision and confirmed=true.",
@@ -495,14 +497,18 @@ async function collabCommand(args: readonly string[], stdinFd: number) {
       retry: "Pass JSON on stdin with --json -. If a reply is lost, check feedbackList and retry the identical request with its original requestId.",
     },
     privacy:"For current identity and separate permissions see collab privacy --help.",
-    actions:["list","preview","suggestion","publish","prechatGrant","prechat","pause","resume","withdraw","consent","introductions","ask","negotiate","feedback","feedbackList","feedbackSet","feedbackRestore","trace","allocate","arrange","sample","agreements","agreement","attest","credentials","revokeAttestation","identity","export","import","revokeExport"],
+    actions:["list","preview","suggestion","publish","prechatGrant","prechat","watchPrechat","pause","resume","withdraw","consent","introductions","ask","negotiate","feedback","feedbackList","feedbackSet","feedbackRestore","trace","evidence","favorite","allocate","arrange","sample","agreements","agreement","attest","credentials","revokeAttestation","identity","export","import","revokeExport"],
     prechat:"Read with op=list or op=status and matchId. Owner-only guide, say and handback require matchId, version, stable clientId and confirmed=true. Reuse the same request if the outcome is unknown.",
+    retract:{kind:"prechat",op:"retract",matchId:"…",version:1,clientId:"…",confirmed:true,messageId:"…"},
+    watchPrechat:"Only the owner may explicitly delegate follow-up for an existing conversation. Supply kind=watchPrechat, matchId and confirmed=true.",
     prechatGrant:"Provide intentId, current grant version as version, confirmed=true and autonomy=none to revoke or clarify/propose with prechat.topics and prechat.facts to grant. To change profile-based privacy in the same action include privacy and previousRevision.",
     introductions:{
       read:{kind:"introductions",op:"list"},
       operations:["list","advance","grant","decide","pause","resume"],
       decisions:"Only the owner may confirm. Use the current id and revision. Check list before retrying.",
     },
+    evidence:"Use kind=evidence with matchId and optional recommendationId. Supply a returned sourceId to open a source without sending a message.",
+    favorite:"Use kind=favorite with matchId, optional recommendationId, enabled=true or false and confirmed=true after owner review. This grants no messaging permission.",
     example:{kind:"preview",text:"周六上午在杭州找网球搭子，只打单打，水平3.5"},
   };
   if (args[0] === "circle" && ["--help", "-h"].includes(args[1] ?? "")) return {
@@ -595,6 +601,9 @@ async function collabCommand(args: readonly string[], stdinFd: number) {
       });
       result = await response.json();
     } catch {
+      if (action === "botrank" && payload?.kind === "evidence")
+        throw new BotCampApiError(API_ERROR_CODES.OUTCOME_UNKNOWN_RECONCILE_REQUIRED, 502,
+          "Unable to read this recommendation. Retry the read.", true);
       throw new BotCampApiError(API_ERROR_CODES.OUTCOME_UNKNOWN_RECONCILE_REQUIRED, 502,
         action === "privacy" ? "Check collab privacy and the selected conversation before retrying." :
         action === "schedules" && method !== "GET" ? "Check the schedule and its history before retrying." :

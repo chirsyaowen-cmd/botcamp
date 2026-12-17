@@ -26,9 +26,11 @@ export interface IntentOptions {
   offsetMinutes?: number;
 }
 
+export const editingSkill=/剪辑师|视频剪辑|短片剪辑|剪辑视频|剪辑短片|承接剪辑|提供剪辑|剪辑经验|剪(?:辑)?(?:一条|一部|个)?宣传片/u;
 const domains: Array<[BotRankDomain,RegExp]> = [
   ["investment",/融资|可投|投资人|天使轮|创业团队|种子轮|fundrais|investment|investor|angel round|seed round|series [a-h]/i],
-  ["talent",/招聘|招募|猎头|求职|应聘|工程师|设计师|剪辑师|视频剪辑|短片剪辑|剪辑视频|剪辑短片|承接剪辑|提供剪辑|到岗|入职|月薪|年薪|求职意向|岗位|hiring|recruit|salary|job seeker|engineer|candidate|kv[ _-]?cache/i],
+  ["talent",/招聘|招募|猎头|求职|应聘|工程师|设计师|到岗|入职|月薪|年薪|求职意向|岗位|hiring|recruit|salary|job seeker|engineer|candidate|kv[ _-]?cache/i],
+  ["talent",editingSkill],
   ["sport",/羽毛球|乒乓球|网球|台球|篮球|足球|单打|双打|球友|tennis|badminton|billiards|singles|doubles/i],
   ["agent",/agent|按次|智能体|调用|延迟|翻译|代码审查|视频生成|数据分析|latency|per call|translation|code review|video generation|data analysis/i],
   ["trade",/供应|采购|起订|报价|交货|保温杯|定制包装|交期|供货|求购|\b(?:buy|order|supplier|supply|source|purchase|moq|packaging|delivery|flasks?|tumblers?|units?|pcs)\b/i],
@@ -46,6 +48,14 @@ export function inferRole(text:string,domain:BotRankDomain):BotRankRole|undefine
       && !buyer.test(text)) return "supply";
   if (domain==="investment" && /找投资人|寻[找求]投资|寻求融资/.test(text)) return "demand";
   if (domain==="investment" && /投资人|投资方|可投|investor/i.test(text)) return "supply";
+  if (domain==="talent" && editingSkill.test(text)) {
+    if (/(?:^|[,，。；;！!\n])\s*(?:我)?(?:想|要|打算)?找人|(?:希望|要求)(?:对方|候选人)/u.test(text)) return "demand";
+    // Check refusals before the generic supplier keyword “接单”.
+    if (/(?:不(?:再|想|愿|能|打算)?|拒绝|暂停)接(?:活|单)/u.test(text)) return;
+    // A first-person claim leaves acceptance of this specific job unknown.
+    if (!buyer.test(text) &&
+        /(?:^|[,，。；;！!\n])\s*(?:我|本人)(?:有|具备|拥有)(?:(?:[1-9]\d?|[一二两三四五六七八九十]{1,3}|多)年(?:以上|多)?的?)?(?:视频|短片)?剪辑经验(?=$|[,，。；;！!\s])/u.test(text)) return "supply";
+  }
   const demand=buyer.exec(text), supply=supplier.exec(text);
   if (demand && (!supply || demand.index<=supply.index)) return "demand";
   if (supply) return "supply";

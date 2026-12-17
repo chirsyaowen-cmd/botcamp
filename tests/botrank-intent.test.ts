@@ -11,6 +11,18 @@ const supply=(details:string)=>parseIntent("供应保温杯，"+details);
 const status=(a:BotRankIntent,b:BotRankIntent)=>evaluatePair(a,b).status;
 
 describe("BotRank requirements language",()=>{
+  it("matches a first-person editing claim without inferring proof or acceptance",()=>{
+    const job=parseIntent("找人周六剪宣传片");
+    const editor=parseIntent("我有三年剪辑经验，本周有空");
+    expect(job).toMatchObject({domain:"talent",role:"demand",needs:["视频剪辑"],missing:[]});
+    expect(editor).toMatchObject({domain:"talent",role:"supply",offers:["视频剪辑"],missing:[]});
+    expect(editor.facts.verified).toBeUndefined();
+    expect(editor.facts.willing).toBeUndefined();
+    expect(status(job,editor)).toBe("UNKNOWN");
+    expect(parseIntent("希望对方有三年剪辑经验")).toMatchObject({role:"demand",needs:["视频剪辑"],missing:[]});
+  });
+  it.each(["我没有三年剪辑经验","对方说我有三年剪辑经验","我有三年剪辑经验吗？","我有三年剪辑经验，但不接活","我有三年剪辑经验，但暂停接单"])(
+    "does not infer an editing offer from %s",text=>expect(parseIntent(text).offers).toEqual([]));
   it("normalizes price conditions with attributable evidence and no default authority",()=>{
     expect(order).toMatchObject({role:"demand",domain:"trade",confirmed:false,autonomy:"none",disclosure:"private",
       facts:{quantity:500,quantity_unit:"pcs",unit_price:20,fast_days:10,price_if_fast:23,delivery_days:30,currency:"CNY",custom_packaging:true}});

@@ -5,6 +5,8 @@ import type { CloudLlmDriver } from "../cloud-llm-driver.js";
 import type { PlatformStore } from "../platform-store.js";
 import { rankContext } from "../storage/pg-runtime.js";
 import { fieldLabel } from "./constraints.js";
+import { automaticConditions } from "./condition-sources.js";
+import { observeMatch, watchState } from "./watch.js";
 import { invalid, keys, label } from "./market-validation.js";
 import { defaultCommunicationBudget, defaultRounds } from "./negotiation.js";
 import { planPrechat, prechatReport, type PrechatDecision, type PrechatInput } from "./prechat-agent.js";
@@ -42,6 +44,8 @@ interface Session {
   held?: { awaitingTurn: boolean };
 }
 const other = (side: Side) => side === 0 ? 1 : 0;
+const messageId=(session:string,seq:number)=>"brp_"+digest(session,String(seq));
+type Origin = PrechatMessage & {messageId:string; fields:string[]};
 const nextTurn = 15_000;
 // Retrieval intentionally includes recent listings of the right role. Before
 // contacting one, require evidence of the actual subject, even if timing,
@@ -96,6 +100,9 @@ function schema(db: DatabaseSync) {
       session TEXT NOT NULL REFERENCES br_prechats(id) ON DELETE CASCADE, seq INTEGER NOT NULL,
       side INTEGER NOT NULL, source TEXT NOT NULL CHECK(source IN ('human','agent')),
       body TEXT NOT NULL, sent INTEGER NOT NULL, PRIMARY KEY(session,seq));
+    CREATE TABLE IF NOT EXISTS br_prechat_origins(
+      session TEXT NOT NULL, seq INTEGER NOT NULL, authority TEXT NOT NULL, fields TEXT NOT NULL,
+      PRIMARY KEY(session,seq), FOREIGN KEY(session,seq) REFERENCES br_prechat_messages(session,seq) ON DELETE CASCADE);
     CREATE TABLE IF NOT EXISTS br_prechat_private(
       session TEXT NOT NULL REFERENCES br_prechats(id) ON DELETE CASCADE, owner TEXT NOT NULL,
       seq INTEGER NOT NULL, note TEXT NOT NULL, PRIMARY KEY(session,owner,seq));
@@ -181,7 +188,7 @@ class Prechats {
       .get(first,second,first,second)?.id;
   }
 
-  discover(owner: string, result: RankView, selected?:string, now=Date.now()) {
+  discover(owner: string, result: RankView, selected?:string, now=Date.now(), readOnly=false) {
     if (!result.intentId || !result.cards.length) return false;
     const local = authorizedGrant(this.store,result.intentId,owner);
     for (const card of result.cards) {
@@ -217,6 +224,7 @@ class Prechats {
           continue;
         }
       }
+      if(readOnly)continue;
       const remote = authorizedGrant(this.store,peer.id,peer.owner);
       if (!remote || mine.id!==result.intentId) continue;
       if (this.withheld(match,now)) continue;
@@ -257,6 +265,7 @@ class Prechats {
     for (const row of rows) {
       const c=this.read(String(row.id));
       if (c.state==="paused" && !c.held && reason!=="revoked") continue;
+      if(c.report)delete c.report;
       if (reason==="grant") {
         const g=getGrant(this.db,intentId);
         if (g?.prechat.facts.schedule) c.expires=prechatExpiry(Date.now(),g.prechat.facts.schedule,c.expires);
@@ -332,7 +341,59 @@ class Prechats {
 
   private messages(c: Session, side: Side): PrechatMessage[] {
     return this.db.prepare("SELECT * FROM br_prechat_messages WHERE session=? ORDER BY seq").all(c.id)
-      .map(r=>({mine:r.side===side,source:r.source as PrechatMessage["source"],text:String(r.body),at:Number(r.sent)}));
+      .map(r=>({messageId:messageId(c.id,Number(r.seq)),mine:r.side===side,source:r.source as PrechatMessage["source"],
+        text:r.body?String(r.body):"消息已撤回",...(!r.body?{retracted:true}:{}),at:Number(r.sent)}));
+  }
+
+  private authorization(c:Session) {
+    const versions=c.parties.flatMap(p=>[getGrant(this.db,p.intent)?.version,
+      this.db.prepare("SELECT revision FROM br_privacy WHERE intent=?").get(p.intent)?.revision]);
+    return {key:digest(c.id,JSON.stringify(versions)),initial:versions.every(v=>v===1 || v===undefined)};
+  }
+
+  private authorized(owner:string,id:string,agent:boolean) {
+    const c=this.read(id);
+    const side=c.parties[0].owner===owner?0:1;
+    if(c.parties[side].owner!==owner || (agent && c.parties[side].human) ||
+       c.expires<=Date.now() || !["open","stalled","review","limit"].includes(c.state))denied();
+    this.credentials(c);
+    return {c,side} as const;
+  }
+
+  watch(owner:string,id:string) {
+    this.authorized(owner,id,true);
+    return watchState(this.store,owner,id,{delegated:true});
+  }
+
+  watchUntil(owner:string,id:string) {
+    try {return this.authorized(owner,id,true).c.expires;}
+    catch(error){
+      if(error instanceof BotCampApiError && [403,404].includes(error.httpStatus))return 0;
+      throw error;
+    }
+  }
+
+  // This read neither advances the clock nor returns private guidance. The
+  // sender and reference are resolved by the session's immutable sequence.
+  evidence(owner:string,id:string,delegated:boolean):Origin[] {
+    try {
+      const {c,side}=this.authorized(owner,id,delegated);
+      const grant=this.authorization(c);
+      const rows=this.db.prepare(`SELECT m.*,o.authority,o.fields FROM br_prechat_messages m
+        LEFT JOIN br_prechat_origins o ON o.session=m.session AND o.seq=m.seq
+        WHERE m.session=? ORDER BY m.seq`).all(id);
+      return rows.flatMap(row=>{
+        // A pre-migration quote is reusable only on unmodified original grants.
+        if(row.authority?row.authority!==grant.key:!grant.initial)return [];
+        const source=row.source as PrechatMessage["source"],text=String(row.body);
+        const fields=row.fields?JSON.parse(String(row.fields)) as string[]:automaticConditions(text,source).map(f=>f.key);
+        return [{messageId:messageId(id,Number(row.seq)),mine:row.side===side,source,text,fields,at:Number(row.sent),
+          ...(!text?{retracted:true}:{})}];
+      });
+    }catch(error){
+      if(error instanceof BotCampApiError && [403,404].includes(error.httpStatus))return [];
+      throw error;
+    }
   }
 
   private notes(c: Session, side: Side) {
@@ -347,8 +408,13 @@ class Prechats {
 
   private view(c: Session, side: Side): PrechatView {
     const peer=c.parties[other(side)];
+    let report=c.report;
+    if(report && !["expired","expired_unanswered"].includes(c.state)){
+      try {this.authorized(c.parties[side].owner,c.id,false);}
+      catch(e){if(!(e instanceof BotCampApiError))throw e;report=undefined;}
+    }
     return {...this.status(c,side),alias:peer.alias,summary:peer.summary,
-      messages:this.messages(c,side),guidance:this.notes(c,side),...(c.report?{report:c.report}:{})};
+      messages:this.messages(c,side),guidance:this.notes(c,side),...(report?{report}:{})};
   }
 
   private notify(c: Session, side: Side, body: string) {
@@ -367,6 +433,8 @@ class Prechats {
   private append(c: Session, side: Side, source: PrechatMessage["source"], text: string, now: number) {
     this.db.prepare("INSERT INTO br_prechat_messages(session,seq,side,source,body,sent) VALUES(?,?,?,?,?,?)")
       .run(c.id,c.version,side,source,text,now);
+    this.db.prepare("INSERT INTO br_prechat_origins(session,seq,authority,fields) VALUES(?,?,?,?)")
+      .run(c.id,c.version,this.authorization(c).key,JSON.stringify(automaticConditions(text,source).map(f=>f.key)));
     c.turn=other(side);
     c.due=c.state==="open" && !c.parties[c.turn].human ? now+nextTurn : null;
     c.queuedAt=now;
@@ -409,10 +477,11 @@ class Prechats {
       }
       return {...out,prechatStatus:this.status(c,side)};
     }
-    if (a.confirmed!==true || !["guide","say","handback"].includes(a.op)) denied();
-    keys(a,["kind","op","confirmed","matchId","clientId","version",...(a.op==="handback"?[]:["text"])]);
+    if (a.confirmed!==true || !["guide","say","handback","retract"].includes(a.op)) denied();
+    keys(a,["kind","op","confirmed","matchId","clientId","version",
+      ...(a.op==="handback"?[]:[a.op==="retract"?"messageId":"text"])]);
     const client=label(a.clientId,128);
-    const text=a.op==="handback" ? "" : label(a.text,1000);
+    const text=a.op==="handback" ? "" : a.op==="retract" ? label(a.messageId,128) : label(a.text,1000);
     const hash=digest(c.id,a.op,text,String(a.version));
     const receipt=this.db.prepare("SELECT fingerprint FROM br_prechat_receipts WHERE owner=? AND client=?").get(owner,client);
     if (receipt) {
@@ -420,12 +489,27 @@ class Prechats {
       return {...out,preChat:this.view(c,side)};
     }
     if (c.version!==a.version) stale("这段预聊已有更新，请核对后再发送。");
-    if (c.expires<=now || (c.state!=="open" && !(a.op==="say" && ["review","stalled","limit"].includes(c.state)))) denied();
-    this.credentials(c);
-    if (a.op==="say") {
+    if(a.op!=="retract"){
+      if (c.expires<=now || (c.state!=="open" && !(a.op==="say" && ["review","stalled","limit"].includes(c.state)))) denied();
+      this.credentials(c);
+    }
+    if(a.op==="retract"){
+      const original=this.db.prepare("SELECT seq,body,source FROM br_prechat_messages WHERE session=? AND side=?")
+        .all(c.id,side).find(r=>messageId(c.id,Number(r.seq))===text);
+      if(!original?.body)unavailable();
+      const seq=Number(original.seq);
+      // Retain a field tombstone even for a message sent before this migration.
+      this.db.prepare("INSERT OR IGNORE INTO br_prechat_origins(session,seq,authority,fields) VALUES(?,?,?,?)")
+        .run(c.id,seq,this.authorization(c).key,JSON.stringify(automaticConditions(String(original.body),
+          original.source as PrechatMessage["source"]).map(f=>f.key)));
+      this.db.prepare("UPDATE br_prechat_messages SET body='' WHERE session=? AND seq=? AND side=?").run(c.id,seq,side);
+      c.due=null;
+      if(c.held)c.held.awaitingTurn=false;
+      if(c.report)c.report="预聊记录已有撤回，请重新核对。";
+    }else if (a.op==="say") {
       // Transcript, control change, notice and idempotency receipt commit together.
       this.append(c,side,"human",text,now);
-      if (c.state!=="open") c.report="自动预聊已停止。"+prechatReport(this.messages(c,0));
+      if (c.state!=="open") c.report="自动预聊已停止。"+prechatReport(this.evidence(owner,c.id,false));
       if (!me.human) {
         me.human=true;
         this.notify(c,other(side),"已由本人接管，后续请留意发言身份。");
@@ -446,6 +530,7 @@ class Prechats {
       if (c.due!==null && c.turn===side) c.due=now+nextTurn;
     }
     this.save(c);
+    if(a.op==="say" || a.op==="retract")observeMatch(this.store,c.id,a.op==="retract");
     this.db.prepare("INSERT INTO br_prechat_receipts(owner,client,fingerprint) VALUES(?,?,?)").run(owner,client,hash);
     return {...out,preChat:this.view(c,side)};
   }
@@ -472,10 +557,12 @@ class Prechats {
       c.due=null;
       const reason=c.state==="limit" ? (c.rounds===defaultRounds?"预聊已达 8 轮。":"预聊通信量已达上限。") :
         c.state==="stalled"?"暂无新的可行方案，已停止自动协商。":"自动预聊已停止，请本人核对。";
-      c.report=reason+prechatReport(this.messages(c,0));
-      for (const side of [0,1] as const) this.notify(c,side,c.report);
+      c.report=reason+prechatReport(this.evidence(c.parties[0].owner,c.id,false));
+      // Searchable IM notices cannot hold a copy of revocable quotes.
+      for (const side of [0,1] as const) this.notify(c,side,reason);
     }
     this.save(c);
+    if(text)observeMatch(this.store,c.id);
   }
 
   private async advance(id:string, owner:string, now:number, driver?:CloudLlmDriver) {

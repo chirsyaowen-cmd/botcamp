@@ -74,12 +74,40 @@ export interface RankListing {
   autonomy: BotRankIntent["autonomy"];
   disclosed: string[];
 }
+/** A reference can only be resolved again by its authorized viewer for this match. */
+export interface RecommendationSource {
+  sourceId: string;
+  kind: "statement" | "profile" | "work" | "prechat" | "negotiation";
+  condition: string;
+  version: string;
+  label: string;
+  speaker: "human" | "agent";
+  author: string;
+  confirmed?: boolean;
+  messageId?: string;
+  round?: number;
+  metric?: string;
+}
+export interface RecommendationEvidence {
+  status: "available" | "unavailable";
+  favorite: boolean;
+  delegated: boolean;
+  reason: string;
+  pending: string[];
+  sources: RecommendationSource[];
+  inference?: { text:string; unknown:string; sourceIds:string[] };
+  source?: RecommendationSource & {
+    text:string; preview?:string; image?:string; url?:string; file?:string; filename?:string;
+    profile?: { name:string; bio:string; face:number; doing:string; seek:string; career:string; education:string; experience:string };
+  };
+}
 export interface RankView {
   preChats?: PrechatView[];
   preChat?: PrechatView;
   prechatStatus?: PrechatStatus;
   introductions?: IntroductionView;
   introductionPrompts?: {id:string;peer:{id:string;name:string};reason:string}[];
+  evidence?: RecommendationEvidence;
   circleId?: string;
   intents: RankListing[];
   paused?: RankListing[];
@@ -111,7 +139,7 @@ export type RankAction = {circleId?:string} & (
   | PrechatAction
   | {kind:"prechatGrant";intentId:string;version:number;previousRevision?:number;privacy?:RankPrivacy;autonomy:BotRankIntent["autonomy"];prechat?:PrechatGrant;confirmed:true}
   | IntroductionAction
-  | {kind:"list";intentId?:string;weights?:BotRankWeights}
+  | {kind:"list";intentId?:string;readOnly?:boolean;weights?:BotRankWeights}
   | {kind:"preview";text:string;personalRef?:PersonalRef;agentId?:string;organization?:true;domain?:BotRankDomain;role?:BotRankRole;previousId?:string;fields?:Record<string,string>;
       constraints?:BotRankConstraint[];preferences?:BotRankPreference[];model?:"local"|"cloud";confirmed?:true;capability?:CapabilityProfile}
   | {kind:"publish";introduction?:IntroductionGrant;prechat?:PrechatGrant;previousGrantVersion?:number;draftId:string;summary:string;alias?:string;privacy?:RankPrivacy;
@@ -121,6 +149,9 @@ export type RankAction = {circleId?:string} & (
   | {kind:"pause"|"resume";intentId:string;confirmed:true}
   | {kind:"withdraw";intentId:string;confirmed:true}
   | {kind:"consent";enabled:boolean;confirmed:true}
+  | {kind:"evidence";matchId:string;recommendationId?:string;sourceId?:string}
+  | {kind:"watchPrechat";matchId:string;confirmed:true}
+  | {kind:"favorite";matchId:string;recommendationId?:string;enabled:boolean;confirmed:true}
   | {kind:"feedback";recommendationId:string;feedback:RankFeedback}
   | {kind:"trace";recommendationId:string}
   | {kind:"negotiate";matchId:string;action:BotRankNegotiationAction;confirmed?:true}

@@ -9,6 +9,7 @@ import { runCollabCli } from "../services/api/src/cli.js";
 import { CloudLlmDriver } from "../services/api/src/cloud-llm-driver.js";
 import { BotCampApiGateway } from "../services/api/src/index.js";
 import { botRankFor } from "../services/api/src/botrank/service.js";
+import { memberProfile } from "../services/api/src/member-profile.js";
 import { privacyRequest } from "../services/api/src/privacy.js";
 import type { RankView, BotRankNegotiationAction, CollaborationMcpScope } from "../packages/contracts/src/index.js";
 import { previewCapabilities } from "../packages/contracts/src/index.js";
@@ -102,6 +103,10 @@ it("restricts private recommendation feedback to a specific delegation and reche
   const original = {...action};
   action.recommendationId = "changed-after-delegation";
   const read = bridge({recommendationFeedback:list});
+  for (const client of [read,write]) expect(await call(client,{}, "botrank.evidence")).toMatchObject(forbid);
+  const evidenceOnly = new LocalReverseMcpBridge({apiUrl,collaboration:{projectIds:[],sessionToken:owner.token,
+    botrank:{evidence:{matchId:card.matchId,recommendationId:card.recommendationId}}}});
+  expect(await call(evidenceOnly)).toMatchObject(forbid);
   expect(await call(write)).toMatchObject({result:{structuredContent:{feedbackReceipt:{active:true,scope:"pause"}}}});
   const {feedbackReceipt} = await owner.send(original);
   if (!feedbackReceipt) throw Error("Missing receipt");
@@ -120,6 +125,124 @@ it("restricts private recommendation feedback to a specific delegation and reche
   store.revokeSessionToken(owner.token);
   for (const client of [read,write]) expect(await call(client)).toMatchObject({error:{data:{http_status:401}}});
   for (const local of [true,false]) expect(await owner.cli(list,local)).toMatchObject({ok:false,error:{http_status:401}});
+});
+
+it("uses visible work descriptions for reach, and drops the inference with its sources",async()=>{
+  const {user,store}=await network();
+  const viewer=user("film_viewer"),peer=user("film_editor");
+  const privacy={chat:false,group:false,project:"",notes:"",ceiling:""};
+  const job="找人周六剪宣传片",claim="我有三年剪辑经验，本周有空";
+  await peer.post(claim,claim,{},{privacy});
+  const card=(await viewer.post(job,job,{},{privacy})).cards[0];
+  if(!card)throw Error("Expected a match without a portfolio");
+  const read=async(sourceId?:string)=>(await viewer.send({kind:"evidence",matchId:card.matchId,sourceId})).evidence;
+  expect(await read()).toMatchObject({reason:"film_editor说自己有三年剪辑经验，目前没有可供查看的作品。",
+    pending:expect.arrayContaining(["周六能否接活，还没确认"])});
+  const works=["12万","130000","110001"].map((count,i)=>({id:"sample_movie_"+i,title:"视频 "+i,shared:true,
+    summary:"产品短片，播放量 "+count}));
+  const setWorks=(revision:number,shared:boolean)=>memberProfile(store,peer.id,peer.id,{face:0,revision,records:[],hidden:[],
+    works:[...works.map((w,i)=>({...w,shared:i!==2 || shared})),
+      {id:"sample_goal",title:"视频目标",shared:true,summary:"希望达到，播放量 120000"},
+      {id:"sample_limit",title:"视频边界",shared:true,summary:"播放量 100000"}]});
+  setWorks(0,true);
+  const initial=await read();
+  expect(initial?.inference?.sourceIds).toHaveLength(3);
+  for(const id of initial?.inference?.sourceIds??[]){
+    const detail=(await read(id))?.source;
+    expect(detail?.text).toContain("播放量");
+    expect(detail?.metric).toBeTruthy();
+  }
+  const old=initial?.inference?.sourceIds[2];
+  setWorks(1,false);
+  expect((await read())?.inference).toBeUndefined();
+  expect(await read(old)).toMatchObject({status:"unavailable",sources:[]});
+  expect(JSON.stringify(await read())).not.toContain("110001");
+});
+
+it("pins read-only evidence to one viewer and rechecks the exact source over HTTP, CLI and MCP",async()=>{
+  const {user,store,db}=await network();
+  const viewer=user("evidence_viewer"),peer=user("evidence_peer"),other=user("evidence_other");
+  const privacy={chat:true,group:false,project:"hidden-project",notes:"hidden-notes",ceiling:"hidden-limit"};
+  const topic="杭州周六上午网球3.5级，只打单打，水平差0.5以内";
+  const post=(person:typeof viewer)=>person.post(topic,topic,{domain:"sport",role:"buddy"},{privacy});
+  await post(peer);
+  const card=(await post(viewer)).cards[0];
+  if(!card)throw Error("Missing match");
+  const {matchId,recommendationId}=card;
+  const selection={matchId,recommendationId};
+  const action={kind:"evidence",...selection};
+  const agent=viewer.mcp({evidence:selection});
+  const title="Tennis practice footage";
+  const summary="Forehand and serve recordings";
+  const setVisibility=(shared:boolean,revision:number)=>memberProfile(store,peer.id,peer.id,{
+    face:0,hidden:["career"],career:"hidden-history",records:[],revision,
+    works:[{id:"test_footage",title,summary,shared}],
+  });
+  setVisibility(true,0);
+  selection.matchId="substituted";
+  selection.recommendationId="substituted";
+  const count=()=>db.prepare("SELECT COUNT(*) AS n FROM botrank_recommendations").get()?.n;
+  const before=count();
+  const compare=async(args:object)=>{
+    const input={...action,...args};
+    const http=await viewer.send(input);
+    const cli=await viewer.cli(input);
+    const mcp=await agent("evidence",args);
+    expect(cli.ok && cli.data).toEqual(http);
+    expect(mcp?.result).toHaveProperty("structuredContent",http);
+    expect(JSON.stringify([http,cli,mcp])).not.toContain("hidden-");
+    return http.evidence;
+  };
+  const initial=await compare({});
+  expect(initial).toMatchObject({status:"available",favorite:false,delegated:false});
+  expect(await viewer.cli(action,true)).toMatchObject({ok:true,data:{evidence:initial}});
+  const work=initial?.sources.find(s=>s.kind==="work");
+  if(!work)throw Error("Missing authorized work");
+  const {sourceId}=work;
+  const opened=await compare({sourceId});
+  expect(opened?.source).toMatchObject({kind:"work",sourceId,version:work.version});
+  expect(JSON.stringify(opened?.source)).toContain(summary);
+  expect(count()).toBe(before);
+  expect(db.prepare("SELECT 1 FROM br_questions").get()).toBeUndefined();
+
+  expect(await viewer.mcp({members:true,feedback:true})("evidence",{})).toMatchObject(forbid);
+  expect(await agent("list",{})).toMatchObject(forbid);
+  for (const args of [{matchId},{recommendationId},{sourceId,confirmed:true},{op:"say"},{actorId:peer.id}])
+    expect(await agent("evidence",args)).toMatchObject(forbid);
+  const attempted=await other.mcp({evidence:{matchId,recommendationId}})("evidence",{sourceId});
+  const denied=await other.cli({...action,sourceId});
+  expect(attempted).toMatchObject({error:{data:{http_status:404}}});
+  expect(denied).toMatchObject({ok:false,error:{http_status:404}});
+  expect(JSON.stringify([attempted,denied])).not.toContain(title);
+  expect(JSON.stringify([attempted,denied])).not.toContain(summary);
+  const favorite={kind:"favorite",matchId,recommendationId,enabled:true};
+  await viewer.send(favorite,403);
+  expect(await agent("favorite",{...favorite,confirmed:true})).toMatchObject(forbid);
+  await expect(botRankFor(store).request(viewer.id,{...favorite,confirmed:true},()=>true,true))
+    .rejects.toMatchObject({httpStatus:403});
+  for (const enabled of [true,false]) {
+    expect(await viewer.cli({...favorite,enabled,confirmed:true})).toMatchObject({ok:true});
+    expect(await compare({})).toMatchObject({favorite:enabled,delegated:false});
+  }
+  setVisibility(false,1);
+  expect(JSON.stringify(await compare({}))).not.toContain(title);
+  expect(await compare({sourceId})).toMatchObject({status:"unavailable"});
+
+  const text="周六上午有空。";
+  privacyRequest(store,peer.id,{op:"say",matchId,clientId:randomUUID(),text,confirmed:true});
+  const confirmation=(await compare({}))?.sources.find(s=>s.kind==="prechat");
+  if(!confirmation?.messageId)throw Error("Missing source message");
+  const original={sourceId:confirmation.sourceId};
+  expect((await compare(original))?.source).toMatchObject({text,speaker:"human",messageId:confirmation.messageId});
+  const retract={op:"retract",matchId,messageId:confirmation.messageId,confirmed:true};
+  expect(()=>privacyRequest(store,peer.id,retract,true)).toThrow();
+  privacyRequest(store,peer.id,retract);
+  const withdrawn=await compare(original);
+  expect(withdrawn).toMatchObject({status:"unavailable"});
+  expect(JSON.stringify(withdrawn)).not.toContain(text);
+  store.revokeSessionToken(viewer.token);
+  expect(await viewer.cli(action)).toMatchObject({ok:false,error:{http_status:401}});
+  expect(await agent("evidence",{sourceId})).toMatchObject({error:{data:{http_status:401}}});
 });
 
 it("uses live account identity only on approved listings and projects the same cards to assistants",async()=>{

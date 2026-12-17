@@ -1,5 +1,7 @@
 import { Introductions } from "./introductions.js";
 import { contactAllowed, contactToken, grantedPrechat, initContactPolicy, isPaused, takenOver } from "./contact-policy.js";
+import { recommendationEvidence } from "./evidence.js";
+import { observeMatch, prepareWatchReplacement, replaceWatchIntent, watchState } from "./watch.js";
 import { decideSuggestion } from "./suggestions.js";
 import { currentIdentity, savePrivacy, validatePrivacy } from "./privacy-policy.js";
 import { prechats } from "./prechat.js";
@@ -143,8 +145,8 @@ export class BotRankService {
   async request(owner:string,input:unknown,sessionCheck:()=>boolean=()=>true,delegated=false):Promise<RankView> {
     if(!input || typeof input!=="object" || Array.isArray(input) || JSON.stringify(input).length>256_000)invalid("无效的匹配请求。");
     const a=input as RankAction;
-    const write=!["list","feedback","trace","identity","withdraw","consent","revokeExport","allocate","arrange"].includes(a.kind);
-    if(delegated && !["introductions","list","preview","ask","feedback","negotiate","allocate","arrange"].includes(a.kind)
+    const write=!["evidence","list","feedback","trace","identity","withdraw","consent","revokeExport","allocate","arrange"].includes(a.kind);
+    if(delegated && !["introductions","evidence","list","preview","ask","feedback","negotiate","allocate","arrange"].includes(a.kind)
       && !(a.kind==="prechat" && a.op==="status"))denied();
     if((a.kind==="prechat" || a.kind==="prechatGrant" || ("prechat" in a && a.prechat!==undefined))
       && a.circleId!==undefined)denied();
@@ -234,7 +236,7 @@ export class BotRankService {
             if(!delegated && g.scope==="members"){
               projectGrants(this.db,owner,[...view.intents,...view.paused??[]]);
               if(view.cards.length && ["list","publish","suggestion","prechatGrant","resume"].includes(a.kind))
-                prechats(this.store).discover(owner,view);
+                prechats(this.store).discover(owner,view,undefined,Date.now(),a.kind==="list" && a.readOnly===true);
             }
             return view;
           });
@@ -351,6 +353,7 @@ export class BotRankService {
         if(!policy || a.previousRevision!==policy.revision)stale("隐私设置已变化，请刷新后重新核对。");
       }
       if(!g.circle)prechats(this.store).replacing(row.id,previous.id,a.prechat===undefined?undefined:a.previousGrantVersion??0);
+      prepareWatchReplacement(this.store,previous.id);
       withdraw(db,this.index,previous);
     }
     const updated=db.prepare(`UPDATE br_intents SET status='active',expires=?,structured=?,alias=?,summary=?,disclosed=?,fingerprint=?,created=?,form=?
@@ -361,6 +364,7 @@ export class BotRankService {
     if(row.previous)db.prepare("UPDATE im_match_suggestions SET intent=? WHERE owner=? AND intent=?")
       .run(row.id,owner,row.previous);
     this.index.put(indexDocument(row));
+    if(row.previous)replaceWatchIntent(this.store,row.previous,row.id);
     if(a.introduction!==undefined)this.introductions.start(owner,row.id,a.introduction);
     const view=recommendations(db,this.index,owner,g,row.id);
     if(a.introduction===undefined && i.autonomy!=="none")clarifyPublished(db,owner,g,view.cards);
@@ -403,6 +407,14 @@ export class BotRankService {
       return prechats(this.store).request(owner,a,delegated);
     }
     if(a.kind==="introductions")return this.introductions.request(owner,a,delegated);
+    if(a.kind==="watchPrechat"){
+      if(delegated || g.circle || a.confirmed!==true || Object.keys(a).some(k=>!["kind","matchId","confirmed"].includes(k)))denied();
+      const matchId=clean(a.matchId,128,"匹配");
+      prechats(this.store).watch(owner,matchId);
+      return {...empty(),evidence:recommendationEvidence(this.store,owner,g,{kind:"evidence",matchId},false)};
+    }
+    if(a.kind==="evidence" || a.kind==="favorite")
+      return {...empty(),evidence:recommendationEvidence(this.store,owner,g,a,delegated)};
     if(a.kind==="list")return recommendations(db,this.index,owner,g,a.intentId===undefined?undefined:clean(a.intentId,128,"意图"),a.weights);
     if(a.kind==="sample"){
       if(delegated || (a.op!=="view" && a.confirmed!==true))denied();
@@ -600,6 +612,8 @@ export class BotRankService {
         socialExchange:byTopic,checkTerms:t=>byTopic?"SATISFIED":checkOffer(left,right,t)},a.action);
       if(a.action.op!=="view"){
         db.prepare("UPDATE br_matches SET negotiation=? WHERE id=?").run(n.negotiationId,matchId);
+        if(a.action.op==="delegate" && !delegated)watchState(this.store,owner,matchId,{delegated:true},g.circle);
+        observeMatch(this.store,matchId);
         const kind:RankOutcome|undefined=n.state==="completed"?"delivered":n.state==="confirmed"?"confirmed":
           n.state==="stopped"?"cancelled":a.action.op==="open"?"negotiating":a.action.op==="offer"&&a.action.formal?"quoted":undefined;
         if(kind)for(const viewerId of [owner,peer.owner]){

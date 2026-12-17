@@ -364,6 +364,7 @@ export type ReverseMcpToolName =
   | "personal.sync_preview"
   | "personal.sync_supplement"
   | "botrank.list"
+  | "botrank.evidence"
   | "botrank.preview"
   | "botrank.feedback"
   | "botrank.ask"
@@ -423,6 +424,8 @@ export interface CollaborationMcpScope {
   readonly circleIds?: readonly string[];
   /** Independent, immutable BotRank delegation. Never implies the right to confirm a transaction. */
   readonly botrank?: {
+    /** A single, read-only selection. Neither membership nor a feedback grant includes this. */
+    readonly evidence?: { readonly matchId: string; readonly recommendationId?: string; readonly circleId?: string };
     readonly members?: boolean;
     readonly circleIds?: readonly string[];
     readonly feedback?: boolean;

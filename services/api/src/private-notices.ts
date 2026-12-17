@@ -3,14 +3,15 @@ import { timingAdvice, timingPrompt, type TimingInference, readTiming,saveTiming
 import { randomUUID } from "node:crypto";
 import { API_ERROR_CODES, BotCampApiError, type RankView } from "@botcamp/contracts";
 import { assertAllowed, resolveMatch } from "./botrank/recommend.js";
-import { access } from "./botrank/store.js";
+import { access, digest } from "./botrank/store.js";
+import { migrateWatches, resolveChange } from "./botrank/watch.js";
 import { classify, deadline, noticeDefaults, wallTime } from "./notice-time.js";
 import { isValidIanaTimeZone, type PlatformMessageView, type PlatformStore } from "./platform-store.js";
 
 type Settings = typeof noticeDefaults;
 type Item = {
   owner:string; source:string; room:string; main:string; version:string;
-  kind:"meeting"|"promise"|"deadline"|"progress"|"match"|"task";
+  kind:"meeting"|"promise"|"deadline"|"progress"|"match"|"task"|"change";
   due:number|null; state:string; created:number;
 };
 type Link = {label:string; thread_id?:string; message_id?:string; match_id?:string; intent_id?:string; task_thread_id?:string};
@@ -47,6 +48,7 @@ export class PrivateNotices {
         owner TEXT REFERENCES im_notice_settings(owner) ON DELETE CASCADE, slot TEXT, message TEXT UNIQUE,
         sources TEXT, due INTEGER, PRIMARY KEY(owner,slot));
     `);
+    migrateWatches(this.db);
   }
 
   settings(owner:string,input?:Record<string,unknown>):Settings {
@@ -200,6 +202,10 @@ export class PrivateNotices {
       .run(owner,source,room,main,version,kind,due,created);
   }
 
+  change(owner:string,main:string,watch:string,version:string){
+    this.add(owner,main,"change","change:"+digest(owner,watch,version),watch,version,Date.now());
+  }
+
   // Record only cards already returned by an authorized list. Scheduling must
   // never initiate a search, negotiate or create an intent.
   matches(owner:string,view:RankView){
@@ -333,6 +339,8 @@ export class PrivateNotices {
   private resolve(i:Item):Link|undefined {
     const {owner,main,room,source}=i;
     if(this.store.projectReviews.main(owner)?.actor_id!==main)return;
+    if(i.kind==="change")return resolveChange(this.store,owner,room,i.version,
+      i.state==="sent"?undefined:Number(i.created));
     if(i.kind==="match"){
       const match=this.matchForNotice(owner,i,i.state==="sent");
       if(!match)return;
@@ -368,6 +376,11 @@ export class PrivateNotices {
     const at=wallTime(Date.parse(created),zone);
     const timed=!!d["due"];
     const {item,link}=first;
+    if(item.kind==="change"){
+      const notice:PrivateNotice={kind:"change",date:at.day,time:at.time,actionable:false,
+        links:link.match_id?[{...link,label:"查看当前推荐"}]:[]};
+      return {body:link.label,notice};
+    }
     const notice:PrivateNotice={kind:timed?item.kind:"brief",date:at.day,time:at.time,
       links:entries.map(e=>e.link),actionable:timed && item.state==="open" && item.due===d["due"]};
     if(!timed)return {body:briefLabel+" · "+entries.length+" 条更新",notice};
@@ -407,9 +420,19 @@ export class PrivateNotices {
       const id="msg_notice_"+randomUUID().replaceAll("-","");
       this.db.prepare("INSERT INTO im_notice_delivery VALUES(?,?,?,?,?)")
         .run(owner,slot,id,JSON.stringify(items.map(i=>i.source)),due);
-      send(main,id,due?reminderLabel:briefLabel,now);
+      send(main,id,due || items[0]?.kind==="change"?reminderLabel:briefLabel,now);
       sent.push(id);
     };
+    // Change receipts and the generic private IM message commit together.
+    // Never mix them into a daily digest or a reschedulable commitment.
+    const changes=this.db.prepare(`SELECT * FROM im_notice_items WHERE owner=? AND main=? AND state='open'
+      AND kind='change' ORDER BY created`).all(owner,main) as unknown as Item[];
+    for(const change of changes){
+      const allowed=!!this.resolve(change);
+      if(allowed && !exists(change.source))deliver(change.source,[change],null);
+      this.db.prepare("UPDATE im_notice_items SET state=? WHERE owner=? AND source=?")
+        .run(allowed?"sent":"unavailable",owner,change.source);
+    }
     const pending=this.db.prepare(`SELECT * FROM im_notice_items WHERE owner=? AND main=? AND state='open'
       AND due>? AND due<=? ORDER BY due`).all(owner,main,now-60000,now+(timingDefaults.maxLeadDays+1)*86400000) as unknown as Item[];
     for(const i of pending){
@@ -428,7 +451,7 @@ export class PrivateNotices {
       if(since>cutoff)return sent;
       this.collect(owner,main,since-1,cutoff);
       const rows=this.db.prepare(`SELECT * FROM im_notice_items WHERE owner=? AND main=? AND state='open'
-        AND due IS NULL AND created<=? ORDER BY created`).all(owner,main,cutoff) as unknown as Item[];
+        AND due IS NULL AND kind<>'change' AND created<=? ORDER BY created`).all(owner,main,cutoff) as unknown as Item[];
       const items:Item[]=[];
       for(const row of rows){
         if(this.resolve(row))items.push(row);

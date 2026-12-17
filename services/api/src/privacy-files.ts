@@ -339,3 +339,13 @@ export function privacyFiles(store: PlatformStore, actor: string, input: Input, 
     }
   });
 }
+
+// Only resolve a file actually sent in the authorized conversation. No access
+// request, download or new grant can be issued from a recommendation.
+export function sharedPreview(store:PlatformStore,reader:string,token:string) {
+  const item=read(store,reader,{op:"access",token});
+  if(item.status!=="available" || !("title" in item) || !item.title)return;
+  return {title:item.title,text:item.summary??"",public:item.public,
+    ...(item.preview?{preview:item.preview}:{}),...(item.image?{image:String(item.image)}:{}),
+    ...(item.expiresAt?{expiresAt:item.expiresAt}:{})};
+}

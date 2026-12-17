@@ -380,9 +380,15 @@ it("stops early on a price gap with no authorized alternatives and privately inf
   expect(stalled).toMatchObject({ state: "stalled", rounds: 2 });
   expect(stalled.messages).toHaveLength(2);
   expect(stalled.report).toMatch(/2000.*2500/);
-  for (const user of [a, b]) expect(user.notices().some(s => /2000.*2500/.test(s))).toBe(true);
+  for (const user of [a, b]) {
+    expect(user.notices().some(s=>s.includes("暂无新的可行方案"))).toBe(true);
+    expect(user.notices().join(" ")).not.toMatch(/2000|2500/);
+    expect((await user.view()).report).toMatch(/2000.*2500/);
+  }
   await tick(90_000);
   expect(await a.view()).toEqual(stalled);
+  await a.send(a.update(2));
+  expect((await b.view()).report).toBeUndefined();
 });
 
 it("rolls back a failed takeover notice and retries the exact same client command once", async () => {

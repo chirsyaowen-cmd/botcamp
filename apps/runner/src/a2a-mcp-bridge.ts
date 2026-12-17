@@ -234,6 +234,8 @@ const circleTools: readonly ReverseMcpToolDescriptor[] = Object.freeze([
 const rankTools: readonly ReverseMcpToolDescriptor[] = [
   {name:"botrank.list",description:"Read shared recommendation cards for a delegated audience.",
     inputSchema:{type:"object",additionalProperties:false,properties:{circleId:{type:"string"},intentId:{type:"string"}}}},
+  {name:"botrank.evidence",description:"Read the reasons and unresolved conditions for one owner-selected match. Supply a returned sourceId to check its current source. Cannot send messages or confirm terms.",
+    inputSchema:{type:"object",additionalProperties:false,properties:{sourceId:{type:"string",minLength:1}}}},
   {name:"botrank.preview",description:"Extract an intent locally for review, without publishing.",
     inputSchema:{type:"object",required:["text"],additionalProperties:false,properties:{circleId:{type:"string"},text:{type:"string",maxLength:4000}}}},
   {name:"botrank.feedback",description:"Record an assistant assessment separately from human feedback.",
@@ -852,6 +854,7 @@ class CollaborationTools {
         drafts:scope.personal?.drafts===true,pendingCount:scope.personal?.pendingCount===true,
         ...(isSyncWriteKey(scope.personal?.syncWriteKey) ? {syncWriteKey:scope.personal.syncWriteKey} : {})},
       ...(scope.botrank?{botrank:{
+        ...(scope.botrank.evidence ? {evidence:{...scope.botrank.evidence}} : {}),
         members:scope.botrank.members===true,circleIds:[...(scope.botrank.circleIds??[])],
         prechatMatchIds:[...(scope.botrank.prechatMatchIds??[])],
         introductions:scope.botrank.introductions===true,
@@ -885,6 +888,8 @@ class CollaborationTools {
       });
       result = await response.json();
     } catch {
+      if (message && "kind" in message && message.kind === "evidence")
+        throw new ReverseMcpError("Unable to read this recommendation. Retry the read.", 502, "NETWORK_ERROR");
       throw new ReverseMcpError(
         message && "kind" in message && (message.kind === "feedbackSet" || message.kind === "feedbackRestore")
           ? "Check recommendation rules and retry with the same requestId."
@@ -917,10 +922,13 @@ class CollaborationTools {
       t.name === "personal.pending" ? personal?.pendingCount :
       t.name === "personal.sync" ? !!personal?.syncWriteKey : personal?.drafts));
     const rank=this.#scope.botrank;
-    if(rank?.members||rank?.circleIds?.length)tools.push(...rankTools.filter(t=>
-      t.name==="botrank.prechat_status"?rank.members && rank.prechatMatchIds?.length:
-      t.name==="botrank.introductions"?rank.members && rank.introductions:
-      t.name==="botrank.feedback"?rank.feedback:t.name==="botrank.ask"?rank.clarify:true));
+    if (rank) tools.push(...rankTools.filter(t => {
+      if (t.name === "botrank.evidence") return !!rank.evidence;
+      if (t.name === "botrank.prechat_status") return rank.members && rank.prechatMatchIds?.length;
+      if (t.name === "botrank.introductions") return rank.members && rank.introductions;
+      if (!rank.members && !rank.circleIds?.length) return false;
+      return t.name==="botrank.feedback"?rank.feedback:t.name==="botrank.ask"?rank.clarify:true;
+    }));
     const regional = this.#scope.regional;
     if (!regional) return tools;
     await this.#request("/v1/platform/region");
@@ -990,6 +998,21 @@ class CollaborationTools {
     checkCollaborationArguments(input);
     const {tool_name,arguments:args}=input;
     const scope=this.#scope.botrank;
+    if (tool_name === "botrank.evidence") {
+      const selection = scope?.evidence;
+      const {sourceId} = args;
+      if (!selection || (sourceId !== undefined && (typeof sourceId !== "string" || !sourceId.trim()))) throw humanOnly();
+      // Only the host can choose the viewer's match. Never forward arbitrary action fields.
+      const {matchId, recommendationId, circleId} = selection;
+      const result = await this.#request("/v1/platform/botrank/assistant", {
+        kind:"evidence", matchId,
+        ...(recommendationId !== undefined ? {recommendationId} : {}),
+        ...(circleId !== undefined ? {circleId} : {}),
+        ...(sourceId !== undefined ? {sourceId} : {}),
+      }) as RankView;
+      if (result.circleId !== circleId || !result.evidence) throw humanOnly();
+      return {ok:true, tool_name, trace_id:"trc_"+randomUUID(), data:{...result}};
+    }
     const circle=args.circleId;
     if(!scope || (circle===undefined ? !scope.members : typeof circle!=="string" || !circle.trim() || !scope.circleIds?.includes(circle)))
       throw new ReverseMcpError("Audience not delegated.",403,"FORBIDDEN_RESOURCE_DOMAIN");
