@@ -8206,6 +8206,15 @@ export async function handlePlatformRoute(
       const payload = asObject(req.body);
       const feedback = asOptionalString(payload["feedback"]) ?? "";
       const annotations = parseArtifactAnnotations(payload["annotations"]);
+      const selected = annotations[0];
+      if (selected?.selection) {
+        if (payload["expected_revision"] !== undefined && payload["expected_revision"] !== selected.selection.expected_revision) {
+          throw new BotCampApiError(API_ERROR_CODES.INVALID_STATE_TRANSITION, 409, "版本不一致，请重新选择稿件。");
+        }
+        if (!ctx.orchestrator) throw new BotCampApiError(API_ERROR_CODES.INVALID_STATE_TRANSITION, 409, "任务服务暂不可用。");
+        return await ctx.orchestrator.replyToDraft(taskId, me, {...selected, selection: selected.selection},
+          () => resolvePlatformActor({ctx, headers, bearerToken, searchParams, method}).actor_id);
+      }
       const reopenAccepted = payload["reopen_accepted"] === true;
       if (annotations.length > 0) {
         const preCheckTask = ctx.store.assertCanControlWorkspaceTask(

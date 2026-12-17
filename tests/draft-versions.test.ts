@@ -9,10 +9,11 @@ let dir: string;
 let gateway: BotCampApiGateway;
 let responseText = "";
 const requests: string[] = [];
-function open() {
+function open(beforeReply?: (input: string) => void) {
   return new BotCampApiGateway({
     cloudLlmFetch: async (_, init) => {
       requests.push(String(init?.body));
+      beforeReply?.(String(init?.body));
       const chunk = (content: string) => "data: " + JSON.stringify({choices: [{delta: {content}}]}) + "\n\n";
       return new Response(chunk(responseText.slice(0, 2)) + chunk(responseText.slice(2)) + "data: [DONE]\n\n",
         {headers: {"content-type":"text/event-stream"}});
@@ -312,4 +313,127 @@ it("compares only corresponding files and preserves identical deliveries", async
   expect(compare(same.artifact_id).unified_diff).toBeNull();
   expect(() => compare(other.artifact_id)).toThrow();
   expect(store.getWorkspaceTask(taskId)).toEqual(task);
+});
+
+it("revises a single historical text range once, preserving other files and rejecting stale or foreign anchors", async () => {
+  const owner = account("editor");
+  const reader = account("reader");
+  const store = gateway.platformStore;
+  const bot = store.createBotActor({ ownerActorId: owner.id, displayName: "Writer", handle: "writer", botEngine: "builtin" });
+  const create = () => store.createWorkspaceTask({threadId: null, title: "Notes", goal: "Notes",
+    requestedByActorId: owner.id, assignedBotActorId: bot.actor_id, status: "running"}).task_id;
+  const taskId = create();
+  const other = create();
+  const phrase = "同一句。";
+  const draft = (n: number) => "✉️" + n + "序".repeat(4100) + "\n" + phrase + "🌙" + phrase + "\n完" + n;
+  const deliver = (id: string, n: number) => store.completeWorkspaceTaskDelivery({
+    taskId: id, expectedRevision: n, summary: "notes", artifacts: [
+      {filename: "test.md", language: "markdown", content: draft(n)},
+      {filename: "second.txt", language: "text", content: "keep " + n},
+    ],
+  }).task;
+  const foreign = deliver(other, 1);
+  for (let n = 1; n <= 5; n++) {
+    if (n > 1) store.beginWorkspaceTaskRevision({taskId, actorId: owner.id, feedback: "next"});
+    deliver(taskId, n);
+  }
+  const previous = store.getWorkspaceTask(taskId);
+  const third = previous.revision_history?.[2]?.artifacts[0];
+  if (!third) throw Error("Missing draft");
+  const start = draft(3).lastIndexOf(phrase);
+  const selection = {artifact_id: third.artifact_id, source_revision: 3, expected_revision: 5,
+    start, end: start + phrase.length, request_id: randomUUID()};
+  const annotation = {artifact_filename: third.filename, anchor_kind: "text_quote", instruction: "改为「已改！」", excerpt: phrase, selection};
+  const path = "workspace/tasks/" + taskId + "/revise";
+  const body = {annotations: [annotation]};
+  await reader.request(path, body, 403);
+  const {grant} = await owner.request<{grant:{grant_id:string}}>("ledger/grants", {
+    resource_kind:"task", resource_id:taskId, grantee_actor_id:reader.id, scope:"read",
+  }, 201);
+  await reader.request(path, body, 403);
+  await owner.request("ledger/grants/" + grant.grant_id + "/revoke", {});
+  await reader.request(path, body, 403);
+  for (const patch of [{start: -1}, {start: start-1}, {end: start}, {source_revision: 8},
+    {expected_revision: 4}, {artifact_id: foreign.artifacts[0]?.artifact_id}]) {
+    await owner.request(path, {annotations: [{...annotation, selection: {...selection, ...patch}}]}, 409);
+  }
+  await owner.request(path, {annotations: [{...annotation, selection: {}}], feedback: "next"}, 400);
+  await owner.request(path, {annotations: [annotation, annotation]}, 400);
+  await owner.request(path, {...body, expected_revision: 4}, 409);
+  const question = await owner.request<{answer:string}>(path, {annotations: [
+    {...annotation, instruction:"多少字？", selection:{...selection, request_id:randomUUID()}},
+  ]});
+  expect(question.answer).toContain("4 字");
+  expect(store.getWorkspaceTask(taskId)).toEqual(previous);
+  const edit = () => owner.request<{task: WorkspaceTaskView; replayed:boolean}>(path, body);
+  const pair = await Promise.all([edit(), edit()]);
+  expect(pair.filter(r => r.replayed)).toHaveLength(1);
+  const sixth = store.getWorkspaceTask(taskId);
+  expect(sixth.revision_history?.slice(0, 5)).toEqual(previous.revision_history);
+  expect(sixth.revision_history?.[5]).toMatchObject({source_revision: 3, byline:"Writer 改稿"});
+  expect(sixth.artifacts.map(a=>a.content)).toEqual([
+    draft(3).slice(0,start) + "已改！" + draft(3).slice(selection.end), "keep 3",
+  ]);
+  expect(sixth.previous_artifacts[0]?.content).toBe(draft(3));
+  expect(await owner.request(comparison(sixth, 3, 6))).toMatchObject({
+    from: {revision: 3, content: draft(3)},
+    to: {revision: 6, content: sixth.artifacts[0]?.content},
+  });
+  expect(sixth.revision).toBe(6);
+  await owner.request(path, {annotations: [{...annotation, instruction: "改为「冲突」"}]}, 409);
+  await owner.request(path, {annotations: [{...annotation, selection: {...selection, request_id: randomUUID()}}]}, 409);
+  gateway.close();
+  gateway = open();
+  expect((await edit()).replayed).toBe(true);
+  const span = {...selection, start: start-2, end: selection.end+2, expected_revision: 6, request_id: randomUUID()};
+  const cross = draft(3).slice(span.start,span.end);
+  const seventh = await owner.request<{task:WorkspaceTaskView}>(path, {annotations:[{...annotation, selection:span, excerpt:cross}]});
+  expect(seventh.task.artifacts[0]?.content).toBe(draft(3).slice(0,span.start)+"已改！"+draft(3).slice(span.end));
+});
+
+it("checks the session and draft again after generation and never stores a partial response", async () => {
+  gateway.close();
+  let duringGeneration = () => {};
+  let calls = 0;
+  gateway = open(input => {
+    expect(input).not.toContain("sensitive preface");
+    calls++;
+    duringGeneration();
+  });
+  const owner = account("owner");
+  await owner.request("ai/providers/prov_openai", {api_key:"sk-test-local"}, 200, true);
+  const store = gateway.platformStore;
+  const bot = store.createBotActor({ownerActorId:owner.id, displayName:"Writer", handle:"writer",
+    botEngine:"cloud_api", cloudProviderId:"prov_openai", cloudModel:"gpt-4o-mini"});
+  await owner.request("im/draft-agent", {bot_actor_id:bot.actor_id});
+  const {thread} = await owner.request<{thread:{thread_id:string}}>("im/main-agent", {client_thread_id:randomUUID(),title:"Task"});
+  const taskId = store.createWorkspaceTask({threadId:thread.thread_id, title:"Draft", goal:"Notes",
+    requestedByActorId:owner.id, assignedBotActorId:bot.actor_id, status:"running"}).task_id;
+  const content = "sensitive preface\nold";
+  const deliver = (n:number) => store.completeWorkspaceTaskDelivery({taskId, expectedRevision:n, summary:"note",
+    artifacts:[{filename:"test.md", language:"markdown", content}]}).task;
+  const first = deliver(1);
+  const path = "workspace/tasks/" + taskId + "/revise";
+  const selection = {source_revision:1, expected_revision:1, request_id:randomUUID(), artifact_id:first.artifacts[0]?.artifact_id,
+    start:content.indexOf("old"), end:content.length};
+  const request = (status:number, expected=1, id=selection.request_id, instruction="润色一下") =>
+    owner.request(path, {annotations:[{artifact_filename:"test.md", anchor_kind:"text_quote", excerpt:"old",
+      instruction, selection:{...selection, expected_revision:expected, request_id:id}}]},status);
+  responseText = '{"replacement":';
+  await request(502);
+  expect(store.getWorkspaceTask(taskId)).toEqual(first);
+  responseText = '{"answer":"原来的"}';
+  await request(200,1,randomUUID(),"这是什么意思？");
+  expect(store.getWorkspaceTask(taskId).revision).toBe(1);
+  responseText = '{"replacement":"new"}';
+  duringGeneration = () => {
+    store.beginWorkspaceTaskRevision({taskId,actorId:owner.id,feedback:"another edit"});
+    deliver(2);
+  };
+  await request(409);
+  expect(store.getWorkspaceTask(taskId).revision).toBe(2);
+  duringGeneration = () => { store.revokeAllSessionsForActor(owner.id); };
+  await request(401,2,randomUUID());
+  expect(store.getWorkspaceTask(taskId).revision).toBe(2);
+  expect(calls).toBe(4);
 });

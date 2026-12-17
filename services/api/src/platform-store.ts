@@ -1,3 +1,4 @@
+import {checkDraftAccess, locateDraft} from "./draft-excerpt.js";
 import type { ReviewConsent } from "@botcamp/contracts";
 import { draftByline, draftSelection, type DraftActivity } from "@botcamp/contracts";
 import { draftView, endDraft, startDraft, isWritingRequest, isEditingRequest, asksAboutDraft, explainDraft, type DraftRecord } from "./draft-activity.js";
@@ -27275,6 +27276,12 @@ export class PlatformStore {
     readonly annotations: readonly ArtifactAnnotationItem[];
     readonly effectiveFeedback: string;
   } {
+    const quote = params.annotations?.[0];
+    if (quote?.selection) {
+      const task = checkDraftAccess(this, params.taskId, params.actorId);
+      const {snapshot} = locateDraft(task, {...quote, selection: quote.selection});
+      return this.startRevision({...params, expectedRevision: quote.selection.expected_revision}, snapshot);
+    }
     return this.startRevision(params);
   }
 
