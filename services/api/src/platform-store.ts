@@ -1,3 +1,5 @@
+import type { DraftActivity } from "@botcamp/contracts";
+import { draftView, endDraft, startDraft, type DraftRecord } from "./draft-activity.js";
 import { ProjectReviews } from "./project-review.js";
 import {initSharedState, policiesReady, rankContext} from "./storage/pg-runtime.js";
 import {isPostgres, openPostgres, pgNative, prepareHotRead, type PostgresOptions} from "./storage/postgres.js";
@@ -1986,6 +1988,8 @@ export interface WorkspaceTaskView {
 }
 
 export interface PlatformMessageView {
+  readonly draft_count?: number;
+  readonly draft_activity?: DraftActivity;
   readonly message_id: string;
   readonly thread_id: string;
   readonly seq: number;
@@ -2442,6 +2446,7 @@ interface MemberRow {
 }
 
 interface MessageRow {
+  readonly draft_activity_json?: string | null;
   readonly message_id: string;
   readonly thread_id: string;
   readonly seq: number;
@@ -8300,6 +8305,7 @@ export class PlatformStore {
       { name: "pinned_message_id", definition: "TEXT DEFAULT NULL" },
     ]);
     ensureColumns("im_messages", [
+      { name: "draft_activity_json", definition: "TEXT DEFAULT NULL" },
       { name: "edited_at", definition: "TEXT DEFAULT NULL" },
       { name: "retracted_at", definition: "TEXT DEFAULT NULL" },
       { name: "client_intent_fingerprint", definition: "TEXT DEFAULT NULL" },
@@ -13916,12 +13922,20 @@ export class PlatformStore {
       taskCard = this.redactTaskForPublicChannelViewer(taskCard);
     }
 
+    const draft = !row.retracted_at && !row.edited_at && row.draft_activity_json
+      ? safeJsonParse<DraftRecord | null>(row.draft_activity_json, null) : null;
+    // Null is used internally for events to this DM. Explicit readers must own the turn.
+    const visibleDraft = draft && (!viewerActorId || viewerActorId === draft.owner) &&
+      !this.isBlockedEitherDirection(draft.owner, row.sender_actor_id) ? draftView(draft) : null;
     return Object.freeze({
       message_id: row.message_id,
       thread_id: row.thread_id,
       seq: row.seq,
       message_kind: row.message_kind,
       body: displayBody,
+      ...(row.message_id.startsWith("msg_draft_") && !row.retracted_at && row.streaming_state === "final"
+        ? {draft_count: row.body.match(/<draft>[^]*?<\/draft>/gu)?.length ?? 0} : {}),
+      ...(visibleDraft ? {draft_activity: visibleDraft} : {}),
       streaming_state: row.streaming_state,
       sender,
       reply_to: replyTo,
@@ -25162,7 +25176,20 @@ export class PlatformStore {
     return this.hydrateMessageRow(row, viewerActorId);
   }
 
+  draftForQuestion(request: PlatformMessageView, botId: string, privateReplyId?: string | null) {
+    const owner = request.sender.actor_id;
+    const target = privateReplyId === undefined ? request.reply_to?.message_id : privateReplyId;
+    if (privateReplyId === null) return null;
+    const row = this.db.prepare(`SELECT * FROM im_messages WHERE thread_id=? AND sender_actor_id=?
+      AND seq < ? AND draft_activity_json IS NOT NULL AND retracted_at IS NULL AND edited_at IS NULL
+      AND ${target ? "message_id=?" : "substr(message_id,1,10) <> 'msg_draft_'"}
+      ORDER BY seq DESC LIMIT 1`)
+      .get(request.thread_id, botId, request.seq, ...(target ? [target] : [])) as MessageRow | undefined;
+    return row ? this.hydrateMessageRow(row, owner).draft_activity : null;
+  }
+
   createBotPlaceholderMessage(params: {
+    readonly draft?: DraftRecord;
     readonly privateDraft?: boolean;
     readonly threadId: string;
     readonly botActorId: string;
@@ -25190,8 +25217,26 @@ export class PlatformStore {
         taskId: params.taskId ?? null,
         streamingState: params.streamingState ?? "streaming",
       });
+      let draft = params.draft;
+      const task = inserted.message.task_card;
+      if (!draft && task?.collab_execution_mode === "single" &&
+          (params.streamingState === "streaming" || params.attachments?.length) &&
+          this.getThreadRow(params.threadId)?.thread_kind === "direct" &&
+          this.projectReviews.main(task.requested_by.actor_id)?.actor_id === params.botActorId &&
+          task.assigned_bot.actor_id === params.botActorId) {
+        const writer = task.assigned_bot;
+        draft = startDraft(task.requested_by.actor_id, {actor_id: writer.actor_id, name: writer.display_name,
+          role: task.revision > 1 ? "revision" : "draft"}, task.revision);
+        draft = params.streamingState === "final" ? endDraft(draft, true) :
+          {...draft, progress: writer.bot_engine === "local_oar" ? "等待 " + writer.display_name + " 领取任务" :
+            writer.display_name + " 正在" + (task.revision > 1 ? "改稿" : "起草")};
+      }
+      if (draft) {
+        this.db.prepare("UPDATE im_messages SET draft_activity_json=? WHERE message_id=?")
+          .run(JSON.stringify(draft), inserted.message.message_id);
+      }
       return Object.freeze({
-        message: inserted.message,
+        message: draft ? {...inserted.message, draft_activity: draftView(draft)} : inserted.message,
         memberActorIds:
           this.filterNonBlockedTargetActorIds(
             params.botActorId,
@@ -25202,6 +25247,9 @@ export class PlatformStore {
   }
 
   updateMessageStreaming(params: {
+    readonly draft?: DraftRecord;
+    readonly delivered?: boolean;
+    readonly runnerPhase?: "claimed" | "running";
     readonly messageId: string;
     readonly body: string;
     readonly streamingState: PlatformStreamingState;
@@ -25221,6 +25269,18 @@ export class PlatformStore {
       );
     }
 
+    let draft = existing.draft_activity_json
+      ? safeJsonParse<DraftRecord | null>(existing.draft_activity_json, null) : null;
+    if (draft) {
+      if (!draft.progress) {
+        return {message: this.hydrateMessageRow(existing, null), memberActorIds: []};
+      }
+      draft = params.draft ?? draft;
+      if (params.runnerPhase === "claimed") draft = {...draft, progress: draft.writer.name + " 已领取任务"};
+      if (params.runnerPhase === "running") draft = {...draft, progress: draft.writer.name +
+        (draft.writer.role === "revision" ? " 正在改稿" : " 正在起草")};
+      if (params.streamingState !== "streaming") draft = endDraft(draft, params.delivered === true);
+    }
     const nowIso = new Date().toISOString();
     const attachmentsJson =
       params.attachments !== undefined
@@ -25231,7 +25291,7 @@ export class PlatformStore {
     this.db
       .prepare(
         `UPDATE im_messages
-         SET body = ?, streaming_state = ?, attachments_json = ?,
+         SET body = ?, streaming_state = ?, attachments_json = ?, draft_activity_json = ?,
              mentions_json = ?, updated_at = ?
          WHERE message_id = ?`,
       )
@@ -25239,6 +25299,7 @@ export class PlatformStore {
         params.body,
         params.streamingState,
         attachmentsJson,
+        draft ? JSON.stringify(draft) : null,
         JSON.stringify(mentions),
         nowIso,
         params.messageId,
@@ -28159,6 +28220,10 @@ export class PlatformStore {
             allowedUploadIds,
           });
 
+          if (mainDraft && row.bot_message_id) {
+            this.updateMessageStreaming({messageId: row.bot_message_id, body: "",
+              streamingState: "streaming", runnerPhase: "claimed"});
+          }
           const baseClaimed = this.requireRunnerBotJob(row.job_id);
           let reverseMcpToken: string | null = null;
           let effA2aOwnerId: string | null = null;
@@ -28857,7 +28922,8 @@ export class PlatformStore {
               : `⚡ ${safeSummary}`;
         const updated = this.updateMessageStreaming({
           messageId: job.bot_message_id,
-          body: displayBody,
+          body: !rawPartial && this.getMessageById(job.bot_message_id)?.draft_activity ? "" : displayBody,
+          runnerPhase: "running",
           streamingState: "streaming",
         });
         message = updated.message;
@@ -29819,7 +29885,9 @@ export class PlatformStore {
 
       const draft = job.bot_message_id ? this.db.prepare("SELECT receipt FROM im_main_drafts WHERE job_id=?")
         .get(job.job_id) as {receipt: string} | undefined : undefined;
-      let cleanText = draft?.receipt ? rawCleanText + "\n\n" + draft.receipt : rawCleanText;
+      const emptyDraft = draft && !params.assistantText.trim() && !params.artifacts?.length;
+      let cleanText = [emptyDraft ? "主 Agent 未返回正文或附件，未能交稿。" : rawCleanText, draft?.receipt]
+        .filter(Boolean).join("\n\n");
       let updatedScreeningSession: ScreeningSessionView | null = null;
       if (isScreeningJob) {
         const parsedEval = parseScreeningEvalOutput(rawCleanText);
@@ -29873,7 +29941,9 @@ export class PlatformStore {
 
       let task: WorkspaceTaskView | null = null;
       let attachments: readonly PlatformMessageAttachment[] = Object.freeze([]);
-      if (job.task_id) {
+      if (job.task_id && emptyDraft) {
+        task = this.failWorkspaceTask(job.task_id, cleanText);
+      } else if (job.task_id) {
         const delivery = this.completeWorkspaceTaskDelivery({
           taskId: job.task_id,
           summary: truncatePreview(cleanText, 180),
@@ -29901,7 +29971,8 @@ export class PlatformStore {
         const updated = this.updateMessageStreaming({
           messageId: job.bot_message_id,
           body: cleanText,
-          streamingState: "final",
+          delivered: Boolean(params.assistantText.trim() || mergedArtifacts.length),
+          streamingState: emptyDraft ? "error" : "final",
           attachments,
         });
         message = updated.message;

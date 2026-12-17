@@ -1,3 +1,4 @@
+import { DraftLine } from "./DraftLine.js";
 import { LockKeyhole, X } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { platformApi } from "../api.js";
@@ -186,17 +187,18 @@ export function PrivateDraftPanel({ source, title, messages, onClose, onOpen, on
         return <article key={t.id}>
           <b>我</b> {t.body}
           {reply && <p><b>我的 Agent</b>{"\n"}{reply.body}</p>}
-          {reply?.streaming_state === "final" && (reply.body.split("<draft>").length > 2 ? [0, 1] : [0])
+          {reply?.draft_activity && <DraftLine activity={reply.draft_activity} />}
+          {reply?.streaming_state === "final" && !!reply.draft_count && (reply.draft_count === 2 ? [0, 1] : [0])
             .map(version => <button key={version} disabled={busy} onClick={() => void run(async () => {
             const result = await timed(platformApi.draftBody(dm, {
               ...reference, forwarded_message_id: source.message_id, reply_id: reply.message_id, version,
             }));
             if (alive.current) adopt.current(result.body);
-          })}>{reply.body.split("<draft>").length > 2 ? `第${version + 1}版放入群草稿` : "放入群草稿"}</button>)}
+          })}>{reply.draft_count === 2 ? `第${version + 1}版放入群草稿` : "放入群草稿"}</button>)}
         </article>;
       })}
     </div>
-    {pending && !retry && <span role="status">生成中…</span>}
+    {pending && !retry && !(live ?? last?.reply)?.draft_activity && <span role="status">生成中…</span>}
     {error && <div role="alert">{error} {!agents
       ? <button onClick={() => setReload(n => n + 1)}>重试</button>
       : (retry || last?.reply?.streaming_state === "error") && <button disabled={busy} onClick={send}>重试</button>}</div>}

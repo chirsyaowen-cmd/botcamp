@@ -1,3 +1,4 @@
+import { DraftLine } from "./DraftLine.js";
 import { PrivateDraftPanel } from "./PrivateDraftPanel.js";
 import { getStoredApiBaseUrl } from "../api.js";
 import { buildAccountThreadScopeKey } from "../ux-state.js";
@@ -2518,6 +2519,9 @@ export function ImStage({
                     );
                   }
 
+                  // A task card follows the newest revision. Older replies retain their own attachments.
+                  const staleCard = msg.draft_activity && msg.task_card &&
+                    msg.draft_activity.revision !== msg.task_card.revision;
                   const hasHeroDeliverable = Boolean(
                     msg.task_card &&
                       msg.task_card.artifacts.length > 0 &&
@@ -2971,7 +2975,7 @@ export function ImStage({
 
                           {!isRetracted &&
                           msg.attachments.length > 0 &&
-                          !msg.task_card ? (
+                          (!msg.task_card || staleCard) ? (
                             <div
                               style={{
                                 marginTop: 8,
@@ -3188,6 +3192,7 @@ export function ImStage({
                           ) : null}
 
                           {!isRetracted &&
+                          !staleCard && !msg.draft_activity?.progress &&
                           msg.task_card &&
                           shouldRenderInlineTaskCard(msg.task_card)
                             ? renderInlineTaskCard(
@@ -3195,6 +3200,8 @@ export function ImStage({
                                 msg.streaming_state === "streaming",
                               )
                             : null}
+
+                          {!isRetracted && msg.draft_activity && <DraftLine activity={msg.draft_activity} />}
 
                           {!isRetracted && msg.reactions.length > 0 ? (
                             <div className="bc-reactions-row">

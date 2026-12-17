@@ -4903,6 +4903,15 @@ export class BotCampApiGateway {
             // Isolate CLI memory state tracking from job claim response
           }
         }
+        if (claimed.job?.main_draft && claimed.job.bot_message_id) {
+          const message = this.platformStore.getMessageById(claimed.job.bot_message_id);
+          if (message?.draft_activity) this.platformEvents.publish({
+            type: "im.message.updated", actorHandle: claimed.job.bot_handle,
+            targetActorIds: [claims.owner_principal_id],
+            payload: {thread_id: message.thread_id, message_id: message.message_id,
+              update_kind: "stream_delta", message, streaming_state: message.streaming_state},
+          });
+        }
         if (claimed.task) {
           if (claimed.job?.review_id) {
             const refreshedMsg = this.platformStore.findLatestBotMessageForTask(
@@ -5192,6 +5201,7 @@ export class BotCampApiGateway {
                 message_id: res.message.message_id,
                 update_kind: "stream_delta",
                 body: res.message.body,
+                ...(res.message.draft_activity ? { message: res.message } : {}),
                 streaming_state: "streaming",
               }),
             });
@@ -5430,9 +5440,9 @@ export class BotCampApiGateway {
                 payload: Object.freeze({
                   thread_id: res.message.thread_id,
                   message_id: res.message.message_id,
-                  update_kind: "stream_final",
+                  update_kind: res.message.streaming_state === "error" ? "stream_error" : "stream_final",
                   message: res.message,
-                  streaming_state: "final",
+                  streaming_state: res.message.streaming_state,
                 }),
               });
               this.platformEvents.publish({

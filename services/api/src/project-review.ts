@@ -29,7 +29,8 @@ export function planTurn(request: string) {
   };
 }
 
-type CheckResult = { completed: boolean; text: string };
+export type CheckResult = { completed: false; text: string } |
+  { completed: true; text: string; bot: PublicActorView; reviewId: string; verified: boolean };
 const incomplete = (text: string): CheckResult => ({completed: false, text});
 const unavailable = incomplete("未获有效的项目只读授权，未执行核对。");
 const timeout = incomplete("项目核对超时，未收到有效结果。");
@@ -88,8 +89,9 @@ export class ProjectReviews {
     const reply = row && this.store.getMessageByIdForViewer(String(row["message_id"]), owner);
     return {
       message_id: request.message_id, status: reply?.streaming_state ?? "pending",
+      ...(reply?.draft_activity ? {draft_activity: reply.draft_activity} : {}),
       body: reply && reply.streaming_state !== "streaming" ? reply.body : null,
-      reviews: reply?.task_card?.reviews.map(r => ({status: r.status, verdict: r.verdict})) ?? [],
+      reviews: reply?.task_card?.reviews.filter(r => !reply.draft_activity || r.revision === reply.draft_activity.revision).map(r => ({status: r.status, verdict: r.verdict})) ?? [],
     };
   }
 
@@ -136,7 +138,8 @@ export class ProjectReviews {
   }
 
   async verify(task: WorkspaceTaskView, message: PlatformMessageView, question: string,
-    ready: (bot: PublicActorView, device: string) => boolean) {
+    ready: (bot: PublicActorView, device: string) => boolean,
+    progress: (line: string) => void): Promise<CheckResult> {
     const owner = message.sender.actor_id;
     const { main, scopes } = this.settings(owner);
     if (main?.actor_id !== task.assigned_bot.actor_id || task.requested_by.actor_id !== owner ||
@@ -205,6 +208,8 @@ export class ProjectReviews {
         .run(queued.job_id, scope.grant_id, message.message_id, excerptId, new Date(deadline).toISOString());
       return queued;
     });
+    progress("等待 " + bot.display_name + " 领取核对任务");
+    let previous = job.status;
     for (;;) {
       const current = this.store.getRunnerBotJob(job.job_id);
       const binding = this.binding(current);
@@ -212,10 +217,15 @@ export class ProjectReviews {
       if (current.status === "completed" && job.review_id) {
         const review = this.store.getWorkspaceTaskReview(job.review_id);
         if (review.status !== "completed" || !review.summary.trim()) return incomplete("项目核对无有效回执。");
-        return { completed: true,
+        return { completed: true, bot, reviewId: review.review_id, verified: review.verdict === "approved",
           text: `@${bot.handle} 的核对结果（${review.verdict === "approved" ? "仅限下列证据" : "仍有内容未核实"}）\n${review.summary}` };
       }
       if (["failed", "stopped", "stop_requested"].includes(current.status)) return incomplete("项目核对失败或已停止。");
+      if (current.status !== previous) {
+        previous = current.status;
+        if (previous === "claimed") progress(bot.display_name + " 已领取核对任务");
+        if (previous === "running") progress(bot.display_name + " 正在核对功能");
+      }
       await new Promise(resolve => setTimeout(resolve, 350));
     }
   }

@@ -19,11 +19,11 @@ afterEach(() => {
 
 const goal = "请写两版 30 秒的 BotCamp 介绍，并核实功能是否上线";
 const result = "第一版：从找伙伴开始。第二版：从拍片开始。";
-async function setup() {
+async function setup(persist = false) {
   root = mkdtempSync(join(realpathSync(tmpdir()), "main-agent-"));
   const inputs: string[] = [];
   gateway = new BotCampApiGateway({
-    platformDbPath: ":memory:", allowDevImpersonation: false, defaultBrowserPrincipalId: null,
+    platformDbPath: persist ? join(root, "test.sqlite") : ":memory:", allowDevImpersonation: false, defaultBrowserPrincipalId: null,
     cleanWorkspaceBootstrap: true, autoSeedPlatform: true,
     cloudLlmFetch: async (_, init) => {
       inputs.push(String(init?.body));
@@ -137,6 +137,8 @@ it("uses the paired Runner, a read-only snapshot and a real review receipt befor
   const reply = await answer();
   expect(inputs[0]).toContain("邀请功能已上线");
   expect(reply.body).toContain("拍片未核实");
+  expect(reply.draft_activity).toMatchObject({review:"partial", progress:null,
+    contributors:[{role:"draft"},{role:"feedback"}]});
   expect(reply.task_card?.reviews[0]).toMatchObject({status: "completed", delegation_depth: 1});
   await send("核实第二个项目是否上线");
   expect((await answer()).body).toContain("尚未核实");
@@ -177,6 +179,7 @@ it.each(["queued", "claimed", "timeout"])("fences %s work and never accepts a la
   const reply = await answer();
   expect(reply.body).toContain(stage === "timeout" ? "超时" : "未获有效");
   expect(reply.body).not.toContain("伪造");
+  expect(reply.draft_activity).toMatchObject({review:"incomplete", contributors:[{role:"draft"}]});
   expect(reply.body).toContain(result);
 });
 
@@ -202,13 +205,15 @@ it("shares a single authorized turn over HTTP, CLI and a scoped MCP bridge, then
     };
     expect(await mcp({action:"grant"})).toHaveProperty("error");
     expect(await mcp({}, false)).toHaveProperty("error");
-    expect(await cli()).toMatchObject({ok:true,data:{status:"pending"}});
+    expect(await cli()).toMatchObject({ok:true,data:{status:"streaming",draft_activity:{progress:expect.stringContaining("等待")}}});
     const job = claim();
     expect(job?.project_review).toBe(true);
     if (!job) throw new Error("No review");
     store.completeRunnerJob({jobId:job.job_id,leaseEpoch:job.lease_epoch,assistantText:"[VERDICT:APPROVED] 版本记录显示已上线"});
     await gateway.botOrchestrator.waitForIdle();
     const first = await client("im/main-agent/turn", turn);
+    expect(first).toMatchObject({draft_activity:{progress:null, review:"verified",
+      contributors:[{role:"draft"},{role:"review"}]}});
     expect(first).toMatchObject({status:"final",body:expect.stringContaining("版本记录")});
     expect(await mcp()).toMatchObject({result:{structuredContent:first}});
     expect(inputs).toHaveLength(1);
@@ -246,6 +251,12 @@ it("keeps both versions private, transfers one and only lets the owner's main ag
     ...reference, reply_id:reply.message_id, forwarded_message_id:message.message_id, version:1,
   });
   expect(picked).toEqual({body:"第二版"});
+  expect(reply.draft_count).toBe(2);
+  expect(reply.draft_activity?.contributors).toMatchObject([{role:"draft"}]);
+  await client(path, {private_draft:reference, forwarded_message_id:message.message_id, reply_to_message_id:reply.message_id,
+    client_message_id:"private002", body:"谁写的？"});
+  await gateway.botOrchestrator.waitForIdle();
+  expect((await client<{messages:PlatformMessageView[]}>(path)).messages.at(-1)?.body).toContain("主笔负责起草");
   expect(await client(chat)).toEqual(before);
   const prior = inputs.length;
   await client(chat, {body:"@writer @other_codex 请公开回复"});
@@ -291,4 +302,106 @@ it("labels built-in drafts as templates, without inventing a reviewer or creatin
   expect(task?.summary).toContain("尚未核实");
   expect(inputs).toEqual([]);
   expect((await client("main-agent/turn", {main_id:"act_bot_doc_writer",client_message_id:"reader002",body:goal})).status).toBe(403);
+});
+
+it("updates a single reply from Runner state, then restores each revision and answers about the quoted one", async () => {
+  const {client, path, writer, codex, online, authorize, send, answer, claim, store, inputs, peer} = await setup();
+  const replies = async () => (await client<{messages:PlatformMessageView[]}>(path)).messages
+    .filter(m => m.sender.actor_id === writer.actor_id);
+  await online();
+  await authorize();
+  await send(goal);
+  const queued = await replies();
+  expect(queued).toHaveLength(1);
+  expect(queued[0]?.draft_activity?.progress).toContain("等待");
+  const job = claim();
+  if (!job) throw new Error("Missing review");
+  const lease = {jobId:job.job_id, leaseEpoch:job.lease_epoch};
+  store.reportRunnerJobProgress({...lease,summary:"核对中"});
+  await vi.waitFor(async () => expect((await replies())[0]?.draft_activity?.progress).toContain("正在核对"), {timeout:2500});
+  store.completeRunnerJob({...lease,assistantText:"[VERDICT:APPROVED] 已查到版本记录"});
+  const first = await answer();
+  expect(first.message_id).toBe(queued[0]?.message_id);
+  expect(await replies()).toHaveLength(1);
+  expect(first.draft_activity).toMatchObject({revision:1,progress:null,
+    contributors:[{actor_id:writer.actor_id,role:"draft"},{actor_id:codex.actor_id,role:"review"}]});
+  expect(store.getMessageByIdForViewer(first.message_id, peer.actor.actor_id)?.draft_activity).toBeUndefined();
+  const forbidden = await gateway.dispatch({method:"GET",path:"/v1/platform/"+path,
+    headers:{authorization:"Bearer "+peer.session_token}});
+  expect(forbidden.status).toBeGreaterThanOrEqual(400);
+  expect(JSON.stringify(forbidden.body)).not.toContain("draft_activity");
+  await client(path,{body:"把开头改短",reply_to_message_id:first.message_id});
+  const second = await answer();
+  expect(second.draft_activity).toMatchObject({revision:2,progress:null,contributors:[{role:"revision"}]});
+  expect((await replies())[0]?.draft_activity).toEqual(first.draft_activity);
+  await client(path,{body:"这版是谁核对的？",reply_to_message_id:first.message_id});
+  expect((await answer()).body).toContain("my_codex负责核对项目证据");
+  await send("谁写的？");
+  expect((await answer()).body).toContain("主笔负责修改");
+  expect(inputs).toHaveLength(2);
+  expect(claim()).toBeNull();
+});
+
+it("reports a failed review without attributing it or disclosing raw diagnostics", async () => {
+  const {store, send, answer, authorize, online, claim} = await setup();
+  await online();
+  await authorize();
+  await send(goal);
+  const job = claim();
+  if (!job) throw new Error("Missing review");
+  store.failRunnerJob({jobId:job.job_id,leaseEpoch:job.lease_epoch,errorMessage:"private-diagnostic"});
+  const reply = await answer();
+  expect(reply.draft_activity).toMatchObject({review:"incomplete",progress:null,contributors:[{role:"draft"}]});
+  expect(reply.body).toContain("尚未核实");
+  await send("为什么没有核对？");
+  const info = await answer();
+  expect(info.body).toContain("失败");
+  expect(info.body).not.toContain("private-diagnostic");
+});
+
+it.each(["success","empty","failed"])("tracks the local writer and signs only a delivered reply (%s)", async outcome => {
+  const {client, online, codex, store, claim} = await setup();
+  await online();
+  await client("im/draft-agent", {bot_actor_id: codex.actor_id});
+  const turn = {main_id:codex.actor_id,client_message_id:"localDraft01",body:"写两版简介"};
+  const read = () => client("im/main-agent/turn", turn);
+  await read();
+  await gateway.botOrchestrator.waitForIdle();
+  expect(await read()).toMatchObject({draft_activity:{progress:expect.stringContaining("等待")}});
+  const job = claim();
+  if (!job) throw new Error("Missing writer");
+  const lease = {jobId:job.job_id,leaseEpoch:job.lease_epoch};
+  expect(await read()).toMatchObject({draft_activity:{progress:expect.stringContaining("已领取")}});
+  store.reportRunnerJobProgress({...lease,summary:"processing",partialText:"第一版"});
+  expect(await read()).toMatchObject({draft_activity:{progress:expect.stringContaining("正在起草")}});
+  if (outcome === "failed") store.failRunnerJob({...lease,errorMessage:"断线"});
+  else store.completeRunnerJob({...lease,assistantText:outcome === "empty" ? "" : "第一版、第二版"});
+  expect(await read()).toMatchObject({status:outcome === "success" ? "final" : "error",
+    draft_activity:{progress:null,contributors:outcome === "success" ? [{actor_id:codex.actor_id,role:"draft"}] : []}});
+});
+
+it("restores the reply snapshot after a database restart, independently of the current task", async () => {
+  const {send,answer,client,path} = await setup(true);
+  await send("写两版开头");
+  const original = await answer();
+  expect(original.draft_activity?.contributors).toMatchObject([{role:"draft"}]);
+  gateway.close();
+  gateway = new BotCampApiGateway({platformDbPath: join(root,"test.sqlite"),allowDevImpersonation:false,
+    defaultBrowserPrincipalId:null,cleanWorkspaceBootstrap:true,autoSeedPlatform:true});
+  const page = await client<{messages:PlatformMessageView[]}>(path);
+  expect(page.messages.find(m => m.message_id === original.message_id)?.draft_activity).toEqual(original.draft_activity);
+});
+
+it("does not sign a stopped local draft even though IM closes its stream as final", async () => {
+  const {client,online,codex,claim,store} = await setup();
+  await online();
+  await client("im/draft-agent",{bot_actor_id:codex.actor_id});
+  const turn = {main_id:codex.actor_id,client_message_id:"stopDraft01",body:"写两版说明"};
+  await client("im/main-agent/turn",turn);
+  await gateway.botOrchestrator.waitForIdle();
+  const job = claim();
+  if (!job) throw new Error("Missing writer");
+  store.markRunnerJobStopped({jobId:job.job_id,leaseEpoch:job.lease_epoch,partialText:"未完成的开头"});
+  expect(await client("im/main-agent/turn",turn)).toMatchObject({
+    status:"final",draft_activity:{progress:null,contributors:[]}});
 });
