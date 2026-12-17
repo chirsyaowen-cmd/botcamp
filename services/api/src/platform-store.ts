@@ -1,5 +1,5 @@
 import type { ReviewConsent } from "@botcamp/contracts";
-import { draftByline, type DraftActivity } from "@botcamp/contracts";
+import { draftByline, draftSelection, type DraftActivity } from "@botcamp/contracts";
 import { draftView, endDraft, startDraft, isWritingRequest, type DraftRecord } from "./draft-activity.js";
 import { ProjectReviews } from "./project-review.js";
 import {initSharedState, policiesReady, rankContext} from "./storage/pg-runtime.js";
@@ -1950,6 +1950,7 @@ export interface WorkspaceTaskRevisionSnapshot {
 }
 
 export interface WorkspaceTaskView {
+  readonly final_revision?: number;
   readonly task_id: string;
   readonly thread_id: string | null;
   readonly thread_title: string | null;
@@ -1991,6 +1992,7 @@ export interface WorkspaceTaskView {
 }
 
 export interface PlatformMessageView {
+  readonly marked_revision?: number;
   readonly review_consent?: ReviewConsent;
   readonly recovery?: {task_id: string; revision: number; state: string};
   readonly draft_count?: number;
@@ -2451,6 +2453,7 @@ interface MemberRow {
 }
 
 interface MessageRow {
+  readonly marked_revision?: number | null;
   readonly draft_activity_json?: string | null;
   readonly message_id: string;
   readonly thread_id: string;
@@ -2796,6 +2799,7 @@ interface CommentRow {
 }
 
 interface WorkspaceTaskRow {
+  readonly final_revision?: number | null;
   readonly task_id: string;
   readonly thread_id: string | null;
   readonly message_id: string | null;
@@ -8313,12 +8317,14 @@ export class PlatformStore {
       { name: "pinned_message_id", definition: "TEXT DEFAULT NULL" },
     ]);
     ensureColumns("im_messages", [
+      { name: "marked_revision", definition: "INTEGER DEFAULT NULL" },
       { name: "draft_activity_json", definition: "TEXT DEFAULT NULL" },
       { name: "edited_at", definition: "TEXT DEFAULT NULL" },
       { name: "retracted_at", definition: "TEXT DEFAULT NULL" },
       { name: "client_intent_fingerprint", definition: "TEXT DEFAULT NULL" },
     ]);
     ensureColumns("workspace_tasks", [
+      { name: "final_revision", definition: "INTEGER DEFAULT NULL" },
       { name: "revision", definition: "INTEGER NOT NULL DEFAULT 1" },
       { name: "source_project_dir", definition: "TEXT DEFAULT NULL" },
       { name: "active_job_id", definition: "TEXT DEFAULT NULL" },
@@ -13973,6 +13979,7 @@ export class PlatformStore {
       body: displayBody,
       ...(row.message_id.startsWith("msg_draft_") && !row.retracted_at && row.streaming_state === "final"
         ? {draft_count: row.body.match(/<draft>[^]*?<\/draft>/gu)?.length ?? 0} : {}),
+      ...(row.marked_revision && !row.retracted_at && !row.edited_at ? {marked_revision: row.marked_revision} : {}),
       ...(visibleDraft ? {draft_activity: visibleDraft} : {}),
       streaming_state: row.streaming_state,
       sender,
@@ -14378,6 +14385,8 @@ export class PlatformStore {
   }
 
   sendMessage(params: {
+    readonly mainAgentTurn?: boolean;
+    readonly expectedDraftTaskId?: string | null;
     readonly threadId: string;
     readonly senderActorId: string;
     readonly body: string;
@@ -14391,6 +14400,7 @@ export class PlatformStore {
   }): {
     readonly message: PlatformMessageView;
     readonly deduplicated: boolean;
+    readonly selectionReply?: PlatformMessageView;
     readonly memberActorIds: readonly string[];
   } {
     const { thread, member } = this.requireThreadMembership(
@@ -14615,12 +14625,65 @@ export class PlatformStore {
         }
       }
 
+      // Keep the request, selection and acknowledgement in the same transaction.
+      // A replay must not move the marker back after a later selection.
+      const selection = !inserted.deduplicated && params.mainAgentTurn &&
+        thread.direct_pair_key?.startsWith(AGENT_TASK_PREFIX) && !params.replyToMessageId &&
+        !params.forwardedMessageId && !params.forwardedPostId && !params.taskId && !attachments.length
+        ? draftSelection(body) : null;
+      const selectionReply = selection && this.selectDraftRevision(
+        inserted.message, selection.revision, params.expectedDraftTaskId,
+      );
       return Object.freeze({
+        ...(selectionReply ? {selectionReply} : {}),
         message: inserted.message,
         deduplicated: inserted.deduplicated,
         memberActorIds: this.getThreadMemberActorIds(params.threadId),
       });
     });
+  }
+
+  private selectDraftRevision(request: PlatformMessageView, revision: number | null, expectedTaskId?: string | null) {
+    const owner = request.sender.actor_id;
+    const main = this.projectReviews.main(owner);
+    const thread = this.getThreadSummaryForActor(request.thread_id, owner);
+    if (!main || request.sender.kind !== "human" || !thread.is_agent_task ||
+        thread.peer_actor?.actor_id !== main.actor_id || thread.members.length !== 2) {
+      throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403, "仅本人可在当前主 Agent 的私人任务中定稿。");
+    }
+    const previous = this.previousDraft(request, main.actor_id, undefined, true);
+    const task = previous?.task_card;
+    if (expectedTaskId && task?.task_id !== expectedTaskId) {
+      throw new BotCampApiError(API_ERROR_CODES.INVALID_STATE_TRANSITION, 409, "稿件已变更，请重新查看当前任务。");
+    }
+    const reply = (body: string) => this.createBotPlaceholderMessage({
+      threadId: request.thread_id, botActorId: main.actor_id, body,
+      replyToMessageId: request.message_id, streamingState: "final",
+    }).message;
+    if (!task) return reply("当前任务还没有可定稿的稿件。");
+    if (task.thread_id !== request.thread_id || task.requested_by.actor_id !== owner ||
+        task.assigned_bot.actor_id !== main.actor_id) {
+      throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403, "无法标记其他任务的稿件。");
+    }
+    if (revision === null) {
+      return reply(task.final_revision ? "目前的定稿是 V" + task.final_revision + "。" : "目前还没有定稿。");
+    }
+    if (previous.streaming_state !== "final" || task.status !== "delivered") {
+      return reply("当前稿件尚不可定稿。");
+    }
+    if (!task.revision_history?.some(v => v.revision === revision && v.artifacts.length) || revision > task.revision) {
+      return reply("还没有这一版，目前最新的是 V" + task.revision + "。");
+    }
+    // Acceptance changes the lifecycle and expires task-scoped permissions.
+    // Selection is independent of both status and the latest delivered revision.
+    if (task.final_revision !== revision && !this.db.prepare(
+      "UPDATE workspace_tasks SET final_revision=? WHERE task_id=? AND thread_id=? AND revision=? AND status='delivered'",
+    ).run(revision, task.task_id, request.thread_id, task.revision).changes) {
+      throw new BotCampApiError(API_ERROR_CODES.INVALID_STATE_TRANSITION, 409, "稿件已变更，请重试。");
+    }
+    const receipt = reply("已把 V" + revision + " 标为定稿。");
+    this.db.prepare("UPDATE im_messages SET marked_revision=? WHERE message_id=?").run(revision, receipt.message_id);
+    return {...receipt, marked_revision: revision};
   }
 
   toggleMessageReaction(params: {
@@ -20833,6 +20896,7 @@ export class PlatformStore {
       artifacts: Object.freeze(artifacts),
       previous_artifacts: Object.freeze(previousArtifacts),
       revision_history: Object.freeze(revisionHistory),
+      ...(row.final_revision != null ? {final_revision: row.final_revision} : {}),
       last_annotations: lastAnnotations,
       authority_owner_handle: authorityInfo.authorityOwnerHandle,
       shared_bot_policy: "group_draft_owner_approve",

@@ -717,3 +717,75 @@ it.each(["online", "revoked", "canceled", "edited", "expired", "restart"] as con
     }
     expect(claim()).toBeNull();
   });
+
+it("marks a specific private delivery through IM, CLI and scoped MCP without accepting it", async () => {
+  const {client, mine, peer, writer, codex, inputs} = await setup(true);
+  const {thread} = await client<{thread:PlatformThreadSummary}>("im/main-agent", {
+    title:"脚本", client_thread_id:"script001",
+  });
+  const path = "im/threads/" + thread.thread_id + "/messages";
+  const read = async () => {
+    await gateway.botOrchestrator.waitForIdle();
+    return (await client<{messages:PlatformMessageView[]}>(path)).messages;
+  };
+  const task = async () => (await read()).findLast(m => m.task_card)?.task_card;
+  const send = async (body:string) => {
+    await client(path, {main_agent:true, body});
+    return task();
+  };
+  await send("帮我写一段口播");
+  await send("改得更自然");
+  const before = await send("再短一些");
+  expect(before?.revision).toBe(3);
+  expect(before?.final_revision).toBeUndefined();
+  const count = inputs.length;
+  const select = {main_agent:true, body:"第三版就定稿吧", client_message_id:"select003",
+    expected_draft_task_id:before?.task_id};
+  await client(path, {...select, expected_draft_task_id:"wrong"}, 409);
+  const other = await gateway.dispatch({method:"POST", path:"/v1/platform/" + path,
+    headers:{authorization:"Bearer " + peer.session_token}, body:select});
+  expect([403,404]).toContain(other.status);
+  const n = (await read()).length;
+  await client(path,select);
+  await client(path,select);
+  expect(await read()).toHaveLength(n+2);
+  expect((await read()).at(-1)).toMatchObject({marked_revision:3, body:"已把 V3 标为定稿。",task_card:null});
+  expect(await task()).toEqual({...before,final_revision:3});
+  for (const text of ["第二版先不要定稿", "第二版定稿吗？", "第九版定稿", "他说「第一版定稿」"]) {
+    expect(await send(text)).toEqual({...before,final_revision:3});
+  }
+  expect(inputs).toHaveLength(count);
+  const after = await send("再改短一些");
+  expect(after).toMatchObject({status:"delivered",revision:4,final_revision:3,published_post_id:null});
+  expect(after?.revision_history?.[2]).toEqual(before?.revision_history?.[2]);
+
+  const server = gateway.createNodeHttpServer();
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const addr = server.address();
+  if (!addr || typeof addr === "string") throw new Error("No test port");
+  const apiUrl = "http://127.0.0.1:" + addr.port;
+  const turn = {main_id:writer.actor_id,task_thread_id:thread.thread_id,client_message_id:"select002",body:"V2 定稿"};
+  try {
+    const cli = await runCollabCli(["main","--api-url",apiUrl,"--token",mine.session_token,"--json",JSON.stringify(turn)]);
+    expect(cli).toMatchObject({ok:true,data:{status:"final",marked_revision:2}});
+    const bridge = new LocalReverseMcpBridge({apiUrl,collaboration:{
+      sessionToken:mine.session_token,projectIds:[],personal:{mainTurn:turn},
+    }});
+    const mcp = (args:Record<string,string>) => bridge.handleMcpJsonRpcMessage({jsonrpc:"2.0",id:1,method:"tools/call",
+      params:{name:"personal.main_turn",arguments:args}});
+    expect(await mcp({body:"第一版定稿"})).toHaveProperty("error");
+    expect(await mcp({})).toMatchObject({result:{structuredContent:{status:"final",marked_revision:2}}});
+    await client(path, select);
+    expect((await task())?.final_revision).toBe(2);
+    await client("im/draft-agent", {bot_actor_id:codex.actor_id});
+    await client("im/main-agent/turn",turn,403);
+    await client(path,{...select,client_message_id:"revoked1"},403);
+  } finally {
+    server.close();
+  }
+  gateway.close();
+  gateway = new BotCampApiGateway({platformDbPath:join(root,"test.sqlite"),allowDevImpersonation:false,
+    defaultBrowserPrincipalId:null,cleanWorkspaceBootstrap:true,autoSeedPlatform:true});
+  expect(await task()).toMatchObject({status:"delivered",revision:4,final_revision:2});
+});

@@ -4038,10 +4038,14 @@ export async function handlePlatformRoute(
 
       const serviceConsent = (message: PlatformMessageView) =>
         ctx.store.projectReviews.consents.forMessage(me.actor_id, message.message_id);
+      const mainAgentTurn = mainTurn || payload["main_agent"] === true;
+      const expectedDraftTaskId = asOptionalString(payload["expected_draft_task_id"]) ?? null;
       const executeSendMessageCore = () => {
         const privateDraft = resolveDraft();
         const res = ctx.store.sendMessage({
           threadId,
+          mainAgentTurn,
+          expectedDraftTaskId,
           senderActorId: me.actor_id,
           body,
           replyToMessageId,
@@ -4095,6 +4099,17 @@ export async function handlePlatformRoute(
                 }
               : {}),
           });
+          const last = res.selectionReply ?? res.message;
+          if (res.selectionReply) {
+            ctx.events.publish({
+              type: "im.message.created",
+              actorHandle: last.sender.handle,
+              senderActorId: last.sender.actor_id,
+              threadId,
+              targetActorIds: deliveryTargets,
+              payload: Object.freeze({thread_id: threadId, message: last}),
+            });
+          }
           ctx.events.publish({
             type: "im.thread.updated",
             actorHandle: me.handle,
@@ -4103,12 +4118,12 @@ export async function handlePlatformRoute(
             targetActorIds: deliveryTargets,
             payload: Object.freeze({
               thread_id: threadId,
-              last_message_seq: res.message.seq,
-              last_message_at: res.message.created_at,
+              last_message_seq: last.seq,
+              last_message_at: last.created_at,
               reason: "new_message",
             }),
           });
-          ctx.orchestrator?.onHumanThreadMessage({
+          if (!res.selectionReply) ctx.orchestrator?.onHumanThreadMessage({
             threadId,
             message: res.message,
             ...(privateDraft ? { privateDraft } : {}),
@@ -4146,6 +4161,7 @@ export async function handlePlatformRoute(
           businessParams: {
             thread_id: threadId,
             body: body.trim(),
+            ...(expectedDraftTaskId ? {expected_draft_task_id: expectedDraftTaskId} : {}),
             ...(draft ? { private_draft: draft } : {}),
             ...(reviewed ? { reviewed_group_draft: true } : {}),
             reply_to_message_id: replyToMessageId,
