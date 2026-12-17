@@ -1,6 +1,7 @@
 import type { ReviewConsent } from "@botcamp/contracts";
 import { draftByline, draftSelection, type DraftActivity } from "@botcamp/contracts";
 import { draftView, endDraft, startDraft, isWritingRequest, type DraftRecord } from "./draft-activity.js";
+import { SocialInbox } from "./social-inbox.js";
 import { ProjectReviews } from "./project-review.js";
 import {initSharedState, policiesReady, rankContext} from "./storage/pg-runtime.js";
 import {isPostgres, openPostgres, pgNative, prepareHotRead, type PostgresOptions} from "./storage/postgres.js";
@@ -5463,6 +5464,10 @@ export class PlatformStore {
   readonly distribution: DistributionService;
   readonly cloudSync: CloudSyncService;
   readonly a2a: A2AKernelService;
+  readonly inbox: SocialInbox;
+  inboxAction(me:string,input:Record<string,unknown>) {
+    return this.runInTransaction(()=>this.inbox.apply(me,input));
+  }
   readonly projectReviews: ProjectReviews;
   readonly v55Execution: V55Execution;
   private a2aRuntimeHooks: {
@@ -5557,6 +5562,7 @@ export class PlatformStore {
     if (options?.postgres) initSharedState(this.db);
     if (options?.regionConfig) this.admission = new RegionalAdmission(this.db, options.regionConfig);
     this.v55Execution = new V55Execution(this);
+    this.inbox = new SocialInbox(this,this.db);
     this.projectReviews = new ProjectReviews(this);
     this.ledger = new BcTaskLedger({
       db: this.db,
@@ -12622,6 +12628,7 @@ export class PlatformStore {
   }
 
   createGroupThread(params: {
+    readonly consent?: SocialInbox;
     readonly creatorActorId: string;
     readonly clientThreadId?: string;
     readonly title: string;
@@ -12640,6 +12647,9 @@ export class PlatformStore {
     readonly created: false;
     readonly thread: PlatformThreadSummary;
   } {
+    if (this.inbox.enabled && params.consent !== this.inbox) {
+      throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,403,"请通过邀请加入群聊。");
+    }
     const creator = this.requireActorRowById(params.creatorActorId);
     const clientId = params.clientThreadId;
     if (clientId !== undefined && !/^[A-Za-z0-9_.:-]{1,128}$/u.test(clientId)) {
@@ -12871,6 +12881,7 @@ export class PlatformStore {
   }
 
   addMembersToThread(params: {
+    readonly consent?: SocialInbox;
     readonly threadId: string;
     readonly actorId: string;
     readonly handles: readonly string[];
@@ -12881,6 +12892,9 @@ export class PlatformStore {
     readonly systemMessage: PlatformMessageView | null;
     readonly memberActorIds: readonly string[];
   } {
+    if (this.inbox.managed(params.threadId) && params.consent !== this.inbox) {
+      throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,403,"请通过邀请加入群聊。");
+    }
     const inviter = this.requireActorRowById(params.actorId);
     const isSelfSubscribe =
       params.selfSubscribeOnly === true &&
@@ -13094,6 +13108,14 @@ export class PlatformStore {
         .prepare("DELETE FROM im_members WHERE thread_id = ? AND actor_id = ?")
         .run(thread.thread_id, targetRow.actor_id);
 
+      if(this.inbox.managed(thread.thread_id)) {
+        this.inbox.removed(thread.thread_id,targetRow.actor_id);
+        const bot=this.projectReviews.main(targetRow.actor_id);
+        if(targetRow.kind==="human" && bot && !this.getThreadMemberActorIds(thread.thread_id).some(id=>
+          this.getActorById(id)?.kind==="human" && this.projectReviews.main(id)?.actor_id===bot.actor_id)){
+          this.db.prepare("DELETE FROM im_members WHERE thread_id=? AND actor_id=?").run(thread.thread_id,bot.actor_id);
+        }
+      }
       const revokedGrants = this.ledger.revokeActorGrantsForThread({
         threadId: thread.thread_id,
         targetActorId: targetRow.actor_id,
@@ -14304,10 +14326,16 @@ export class PlatformStore {
     const saved = this.prepareStmt(
       "SELECT bot_actor_id FROM im_draft_agents WHERE owner_actor_id = ?",
     ).get(ownerId) as { bot_actor_id: string } | undefined;
-    return { agents, selected: saved?.bot_actor_id ?? (agents.length === 1 ? agents[0]?.actor_id : null) };
+    return { agents, selected: saved?.bot_actor_id ?? (!this.inbox.enabled && agents.length === 1 ? agents[0]?.actor_id : null) };
   }
 
   openDraftAgent(ownerId: string, botId: string) {
+    if(this.inbox.enabled && botId==="act_bot_doc_writer" && this.getActorById(ownerId)?.kind==="human"){
+      const thread=this.createOrGetDirectThread(ownerId,"doc_helper").thread;
+      if(thread.peer_actor?.actor_id!==botId)throw new BotCampApiError(API_ERROR_CODES.VALIDATION_FAILED,409,"内置助手不可用。");
+      this.prepareStmt("DELETE FROM im_draft_agents WHERE owner_actor_id=?").run(ownerId);
+      return thread;
+    }
     const bot = this.draftAgents(ownerId).agents.find(a => a.actor_id === botId);
     if (!bot || this.getBotOwnerActorId(botId) !== ownerId) {
       throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403, "请选择自己的 Agent。");
@@ -14424,6 +14452,9 @@ export class PlatformStore {
       ).get(thread.thread_id, params.senderActorId) as
         | { readonly actor_id: string }
         | undefined;
+      if(this.inbox.enabled && peerRow && this.getActorById(params.senderActorId)?.kind==="human" &&
+        this.getActorById(peerRow.actor_id)?.kind==="bot" && this.projectReviews.main(params.senderActorId)?.actor_id!==peerRow.actor_id)
+        throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,403,"只能向本人当前主 Agent 发起请求。");
       if (thread.direct_pair_key?.startsWith(AGENT_TASK_PREFIX) &&
           (params.senderActorId !== thread.created_by_actor_id || !peerRow ||
            this.projectReviews.main(params.senderActorId)?.actor_id !== peerRow.actor_id)) {
@@ -14616,6 +14647,9 @@ export class PlatformStore {
         clientMessageId: params.clientMessageId ?? null,
       });
 
+      if (this.inbox.enabled && !inserted.deduplicated && thread.thread_kind==="direct" && thread.is_saved_messages!==1) {
+        this.inbox.checkDirect(thread.thread_id,params.senderActorId);
+      }
       if (!inserted.deduplicated && uploadsToBind.length > 0) {
         const bindStmt = this.db.prepare(
           "UPDATE platform_uploads SET thread_id = ? WHERE upload_id = ? AND thread_id IS NULL",
@@ -27049,6 +27083,7 @@ export class PlatformStore {
   }
 
   beginWorkspaceTaskRevision(params: {
+    readonly expectedRevision?: number;
     readonly taskId: string;
     readonly actorId: string;
     readonly feedback: string;
@@ -27139,6 +27174,15 @@ export class PlatformStore {
     const nowIso = new Date().toISOString();
 
     return this.runInTransaction(() => {
+      if (params.expectedRevision!==undefined) {
+        const live=this.db.prepare("SELECT revision,status FROM workspace_tasks WHERE task_id=?").get(params.taskId);
+        if (live?.["revision"]!==params.expectedRevision || live["status"]!==current.status || prevRevision!==params.expectedRevision)
+          throw new BotCampApiError(API_ERROR_CODES.INVALID_STATE_TRANSITION,409,"版本已更新，请核对新稿。");
+      }
+      if(this.inbox.enabled && prevTask.thread_id &&
+        this.getThreadSummaryForActor(prevTask.thread_id,actor.actor_id).is_agent_task &&
+        this.projectReviews.main(actor.actor_id)?.actor_id!==botRow.actor_id)
+        throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,403,"请先恢复任务的主 Agent。");
       const logs = safeJsonParse<WorkspaceTaskLogEntry[]>(current.logs_json, []);
       const nextLogs: WorkspaceTaskLogEntry[] = [
         ...logs,

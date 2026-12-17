@@ -64,7 +64,7 @@ export function blocked(db:DatabaseSync,a:string,b:string,scope:string) {
 }
 export interface IntentRow {
   id:string;owner:string;scope:string;version:number;status:string;expires:number;structured:string;
-  alias:string;summary:string;disclosed:string;capability:string;previous:string;form:string;
+  alias:string;summary:string;disclosed:string;capability:string;previous:string;form:string;fingerprint:string;
 }
 export const decode=(row:IntentRow)=>JSON.parse(row.structured) as BotRankIntent;
 export const capabilityOf=(row:IntentRow)=>row.capability?JSON.parse(row.capability) as CapabilityProfile:undefined;
@@ -157,7 +157,7 @@ export function migrate(db:DatabaseSync) {
     INSERT OR IGNORE INTO br_versions(name,version) VALUES ('core',1);
   `));
 }
-function stopUnsigned(db:DatabaseSync,id:string) {
+export function stopUnsigned(db:DatabaseSync,id:string) {
   if(!table(db,"botrank_negotiations"))return;
   const rows=db.prepare("SELECT id FROM br_matches WHERE (a=? OR b=?) AND negotiation IS NOT NULL").all(id,id);
   if(!rows.length)return;

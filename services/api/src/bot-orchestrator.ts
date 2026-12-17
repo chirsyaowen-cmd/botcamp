@@ -5840,6 +5840,13 @@ export class BotOrchestrator {
       const isInstantHelpOrStatus =
         firstCommand === "/help" || firstCommand === "/status";
 
+      const managed = this.store.inbox.managed(threadId);
+      if(managed){
+        const main=this.store.projectReviews.main(message.sender.actor_id);
+        if(params.reviewedGroupDraft || !main || !message.mentions.includes(main.handle) ||
+          !thread.members.some(m=>m.actor_id===main.actor_id) || !this.canUseAssistant(main,message.sender.actor_id))return;
+        return this.executeBotForThread({bot:main,thread,triggerMessage:message,collabExecutionMode:"single"});
+      }
       const resolved = this.resolveTargetBotsForThread(
         thread,
         message,
@@ -9093,14 +9100,14 @@ export class BotOrchestrator {
       firstCmd !== null && READ_ONLY_SLASH_COMMANDS.has(firstCmd);
 
     const boundThreadDir = thread?.source_project_dir ?? null;
-    const sourceProjectDir = params.mainReceipt !== undefined ? null :
+    const sourceProjectDir = this.store.inbox.enabled || params.mainReceipt !== undefined ? null :
       boundThreadDir ??
       existingTask?.source_project_dir ??
       this.defaultSourceProjectDir ??
       runner.activeWorkspaceRoots[0] ??
       null;
 
-    const permissionProfile: PlatformPermissionProfile = params.mainReceipt !== undefined ? "read_only_probe" : existingTask
+    const permissionProfile: PlatformPermissionProfile = this.store.inbox.enabled || params.mainReceipt !== undefined ? "read_only_probe" : existingTask
       ? sourceProjectDir
         ? "managed_workspace"
         : existingTask.permission_profile

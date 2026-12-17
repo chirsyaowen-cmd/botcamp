@@ -44,7 +44,7 @@ export function questions(db:DatabaseSync,matchId:string,recipient:string,labels
   const insert=db.prepare("INSERT OR IGNORE INTO br_questions(match_id,recipient,label,created) VALUES(?,?,?,?)");
   for(const label of labels.slice(0,6))insert.run(matchId,recipient,label,Date.now());
 }
-function project(row:IntentRow):RankListing {
+export function project(row:IntentRow):RankListing {
   const {domain,role,autonomy,organizationName}=decode(row);
   return {intentId:row.id,domain,role,autonomy,...(organizationName?{organizationName}:{}),summary:row.summary,alias:row.alias,disclosed:disclosedKeys(row),expiresAt:row.expires};
 }

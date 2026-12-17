@@ -1,5 +1,6 @@
 import { mobileRemoteEnabled } from "./mobile-remote.js";
 import { mobileNotifyFor } from "./mobile-notify.js";
+import { memberProfile } from "./member-profile.js";
 import { botRankFor } from "./botrank/service.js";
 import type { RegionService } from "./a2a/region.js";
 import { collaborationFor } from "./a2a/v55-projects.js";
@@ -227,6 +228,7 @@ export interface PlatformRouteContext {
     readonly runnerOnline: boolean;
     readonly inspections: readonly ConnectionInspection[];
   };
+  readonly revokeOwnedDevice?: (deviceId:string)=>{readonly revoked:boolean};
   readonly getRunnerStatus: (ownerActorId?: string) => PlatformRunnerStatusView;
   readonly getRunnerDeviceHeartbeatStatus?: (
     deviceId: string | null,
@@ -3836,6 +3838,30 @@ export async function handlePlatformRoute(
       status: 200,
       body: Object.freeze({ thread: res.thread, subscribed: true }),
     };
+  }
+
+  const portfolio = /^\/v1\/platform\/portfolio\/([\w-]+)$/.exec(pathname);
+  if (ctx.store.inbox.enabled && (portfolio || pathname==="/v1/platform/runner/unpair") && (method==="GET" || method==="POST")) {
+    const token=resolvePlatformSessionToken({method,headers,bearerToken,searchParams});
+    if(!token || me.kind!=="human" || searchParams.size || ctx.store.resolveActorBySessionToken(token)?.actor_id!==me.actor_id)
+      throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,403,"请使用本人会话。");
+    if(method==="POST")assertJsonContentTypeForAuth(headers,req.rawBody);
+    if(portfolio){
+      botRankFor(ctx.store);
+      return {status:200,body:memberProfile(ctx.store,me.actor_id,portfolio[1]??"",method==="POST"?asObject(req.body):undefined)};
+    }
+    const id=asOptionalString(asObject(req.body)["device_id"]);
+    if(method!=="POST" || !id || !ctx.revokeOwnedDevice || !ctx.store.v55Execution.listDevices(me.actor_id).some(d=>d.device_id===id))
+      throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,403,"只能断开自己的电脑。");
+    return {status:200,body:{revoked:ctx.revokeOwnedDevice(id).revoked}};
+  }
+
+  if (ctx.store.inbox.enabled && pathname==="/v1/platform/im/inbox" && (method==="GET" || method==="POST")) {
+    const token=resolvePlatformSessionToken({method,headers,bearerToken,searchParams});
+    if (!token || searchParams.size || me.kind!=="human" || ctx.store.resolveActorBySessionToken(token)?.actor_id!==me.actor_id)
+      throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,403,"请使用本人登录会话。");
+    if(method==="POST")assertJsonContentTypeForAuth(headers,req.rawBody);
+    return {status:200,body:method==="GET"?ctx.store.inbox.state(me.actor_id):ctx.store.inboxAction(me.actor_id,asObject(req.body))};
   }
 
   if (pathname === "/v1/platform/im/main-agent" && method === "POST") {
@@ -8175,7 +8201,11 @@ export async function handlePlatformRoute(
         payload["force_supersede_base_contract"],
         "force_supersede_base_contract",
       );
+      const expected = payload["expected_revision"];
+      if (expected!==undefined && (typeof expected!=="number" || !Number.isSafeInteger(expected) || expected<1))
+        throw new BotCampApiError(API_ERROR_CODES.VALIDATION_FAILED,400,"请核对修改版本。");
       const res = ctx.store.beginWorkspaceTaskRevision({
+        ...(expected!==undefined?{expectedRevision:expected}:{}),
         taskId,
         actorId: me.actor_id,
         feedback,
