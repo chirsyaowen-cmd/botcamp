@@ -8632,6 +8632,17 @@ export async function handlePlatformRoute(
     };
   }
 
+  const compareDrafts = /^\/v1\/platform\/workspace\/tasks\/([^/]+)\/compare$/.exec(pathname);
+  if (method === "GET" && compareDrafts) {
+    return {
+      status: 200,
+      body: ctx.store.compareWorkspaceDrafts(
+        decodeSegment(compareDrafts[1]), me.actor_id,
+        searchParams.get("from_artifact_id") ?? "", searchParams.get("to_artifact_id") ?? "",
+      ),
+    };
+  }
+
   const wsTaskDetailMatch = /^\/v1\/platform\/workspace\/tasks\/([^/]+)$/.exec(
     pathname,
   );
