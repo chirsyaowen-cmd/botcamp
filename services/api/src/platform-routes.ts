@@ -5,6 +5,7 @@ import { lookupArtifacts } from "./artifact-lookup.js";
 import { mobileRemoteEnabled } from "./mobile-remote.js";
 import { mobileNotifyFor } from "./mobile-notify.js";
 import { memberProfile } from "./member-profile.js";
+import { privacyRequest } from "./privacy.js";
 import { botRankFor } from "./botrank/service.js";
 import type { RegionService } from "./a2a/region.js";
 import { collaborationFor } from "./a2a/v55-projects.js";
@@ -2884,6 +2885,15 @@ export async function handlePlatformRoute(
     return {status:200,headers:{"cache-control":"private, no-store"},body};
   }
 
+  if ((pathname === "/v1/platform/privacy" || pathname === "/v1/platform/privacy/assistant") && method === "POST") {
+    const token = resolvePlatformSessionToken({method,headers,bearerToken,searchParams});
+    if (me.kind !== "human" || searchParams.size || !token || ctx.store.resolveActorBySessionToken(token)?.actor_id !== me.actor_id)
+      throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,403,"需要本人登录会话。");
+    assertJsonContentTypeForAuth(headers,req.rawBody);
+    const body = privacyRequest(ctx.store,me.actor_id,asObject(req.body),pathname.endsWith("/assistant"));
+    return {status:200,headers:{"cache-control":"private, no-store"},body};
+  }
+
   if ((pathname === "/v1/platform/personal-agent" || pathname === "/v1/platform/mobile-notify" ||
        pathname === "/v1/platform/memory-sync") && method === "POST") {
     const token = resolvePlatformSessionToken({method,headers,bearerToken,searchParams});
@@ -2900,14 +2910,15 @@ export async function handlePlatformRoute(
   }
 
   if ((pathname === "/v1/platform/botrank" || pathname === "/v1/platform/botrank/assistant") && method === "POST") {
-    if (me.kind !== "human" || searchParams.has("token")) {
+    const token=resolvePlatformSessionToken({method,headers,bearerToken,searchParams});
+    if (me.kind !== "human" || searchParams.size || !token || ctx.store.resolveActorBySessionToken(token)?.actor_id !== me.actor_id) {
       throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,403,"需要有效的个人会话。");
     }
     assertJsonContentTypeForAuth(headers,req.rawBody);
-    const current = () => resolvePlatformActor({ctx,headers,bearerToken,searchParams,method}).actor_id === me.actor_id;
-    const body = await botRankFor(ctx.store).request(me.actor_id,asObject(req.body),current,pathname.endsWith("/assistant"));
-    if (!current()) throw new BotCampApiError(API_ERROR_CODES.UNAUTHORIZED,401,"登录已改变，请重新登录。");
+    const current = () => ctx.store.resolveActorBySessionToken(token)?.actor_id === me.actor_id;
     const action=asObject(req.body);
+    const body = await botRankFor(ctx.store).request(me.actor_id,action,current,pathname.endsWith("/assistant"));
+    if (!current()) throw new BotCampApiError(API_ERROR_CODES.UNAUTHORIZED,401,"登录已改变，请重新登录。");
     if(action["kind"]==="list" && action["circleId"]===undefined && !pathname.endsWith("/assistant"))
       ctx.store.notices.matches(me.actor_id,body);
     return {status:200, headers:{"cache-control":"private, no-store"},body};
@@ -3868,7 +3879,7 @@ export async function handlePlatformRoute(
     if(method==="POST")assertJsonContentTypeForAuth(headers,req.rawBody);
     if(portfolio){
       botRankFor(ctx.store);
-      return {status:200,body:memberProfile(ctx.store,me.actor_id,portfolio[1]??"",method==="POST"?asObject(req.body):undefined)};
+      return {status:200,headers:{"cache-control":"private, no-store"},body:memberProfile(ctx.store,me.actor_id,portfolio[1]??"",method==="POST"?asObject(req.body):undefined)};
     }
     const id=asOptionalString(asObject(req.body)["device_id"]);
     if(method!=="POST" || !id || !ctx.revokeOwnedDevice || !ctx.store.v55Execution.listDevices(me.actor_id).some(d=>d.device_id===id))

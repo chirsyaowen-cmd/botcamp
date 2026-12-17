@@ -6,7 +6,19 @@ import type { PersonalRef } from "./personal-agent.js";
 import type { CapabilityProfile } from "./botrank-capability.js";
 
 export interface RankReference { recommendationId: string; matchId: string }
+/** Explicit, owner-only approval. None of these values belong in a RankView. */
+export interface RankPrivacy {
+  chat: boolean;
+  group: boolean;
+  project: string;
+  ceiling: string;
+  notes: string;
+}
 export interface RankCard extends RankReference {
+  /** At least one side uses separate grants, so legacy negotiation is unavailable. */
+  managed?: true;
+  /** A profile link requires both participants to opt into current identity. */
+  peer?: {id:string;name:string;hue:number};
   organizationName?: string;
   alias: string;
   summary: string;
@@ -25,6 +37,7 @@ export interface RankCard extends RankReference {
   questions?: string[];
 }
 export interface RankListing {
+  managed?: true;
   personalBound?: true;
   organizationName?: string;
   intentId: string;
@@ -64,8 +77,10 @@ export type RankAction = {circleId?:string} & (
   | {kind:"list";intentId?:string;weights?:BotRankWeights}
   | {kind:"preview";text:string;personalRef?:PersonalRef;agentId?:string;organization?:true;domain?:BotRankDomain;role?:BotRankRole;previousId?:string;fields?:Record<string,string>;
       constraints?:BotRankConstraint[];preferences?:BotRankPreference[];model?:"local"|"cloud";confirmed?:true;capability?:CapabilityProfile}
-  | {kind:"publish";draftId:string;summary:string;alias:string;disclosed:string[];expiresAt?:number;autonomy?:BotRankIntent["autonomy"];confirmed:true}
-  | {kind:"suggestion";id:string;confirmed:true;decision:"dismiss"|"confirm";fields?:CollaborationFields}
+  | {kind:"publish";draftId:string;summary:string;alias?:string;privacy?:RankPrivacy;
+      /** Required when replacing a profile-based listing. Use the revision shown to the approving owner. */
+      previousRevision?:number;disclosed:string[];expiresAt?:number;autonomy?:BotRankIntent["autonomy"];confirmed:true}
+  | {kind:"suggestion";id:string;confirmed:true;decision:"dismiss"|"confirm";fields?:Omit<CollaborationFields,"alias"> & {alias?:string};privacy?:RankPrivacy}
   | {kind:"pause"|"resume";intentId:string;confirmed:true}
   | {kind:"withdraw";intentId:string;confirmed:true}
   | {kind:"consent";enabled:boolean;confirmed:true}

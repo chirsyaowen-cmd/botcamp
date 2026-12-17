@@ -9,6 +9,7 @@ import { runCollabCli } from "../services/api/src/cli.js";
 import { CloudLlmDriver } from "../services/api/src/cloud-llm-driver.js";
 import { BotCampApiGateway } from "../services/api/src/index.js";
 import { botRankFor } from "../services/api/src/botrank/service.js";
+import { privacyRequest } from "../services/api/src/privacy.js";
 import type { RankView, BotRankNegotiationAction, CollaborationMcpScope } from "../packages/contracts/src/index.js";
 import { previewCapabilities } from "../packages/contracts/src/index.js";
 
@@ -63,6 +64,124 @@ async function network(){
 const request="采购500个保温杯，必须定制包装，正常情况下单价不能超过20元，如果10天以内可以交货，可以接受23元，最晚30天交货。";
 const fast="供应保温杯，单价22元，8天交货，支持定制包装，100个起订";
 const forbid={error:{data:{http_status:403}}};
+
+it("uses live account identity only on approved listings and projects the same cards to assistants",async()=>{
+  const {user,db,store}=await network();
+  const owner=user("public_identity"),partner=user("same_name_a"),legacy=user("same_name_b");
+  const name="同名剪辑师";
+  for(const account of [partner,legacy])store.updateMyProfile(account.id,{display_name:name,avatar_hue:171});
+  const privacy={chat:false,group:false,project:"",ceiling:"",notes:""};
+  const offer="我是剪辑师，周末可以剪短片";
+  await partner.post(offer,offer,{},{privacy,alias:"伪造昵称"});
+  await legacy.post(offer,offer,{},{alias:"保留化名",autonomy:"clarify"});
+  const summary="想找剪辑师，剪一条短片";
+  const visible=await owner.post(summary,summary,{fields:{draft:"unreviewed-118"}},
+    {privacy:{...privacy,project:"secret-518",ceiling:"ceiling-297",notes:"instruction-724"}});
+  const redacted=/unreviewed-118|secret-518|ceiling-297|instruction-724|伪造昵称/;
+  expect(JSON.stringify(visible)).not.toMatch(redacted);
+  expect(JSON.stringify(db.prepare("SELECT * FROM br_intents").all())).not.toMatch(redacted);
+  expect(visible.cards).toHaveLength(2);
+  const chosen=visible.cards.find(c=>c.peer);
+  expect(chosen).toMatchObject({managed:true,alias:name,peer:{id:partner.id,name,hue:171},facts:{}});
+  const old=visible.cards.find(c=>!c.peer);
+  expect(old).toMatchObject({managed:true,alias:"保留化名"});
+  expect(JSON.stringify(visible)).not.toContain(legacy.id);
+  const matchId=chosen?.matchId;
+  const updated="新昵称".repeat(14);
+  store.updateMyProfile(partner.id,{display_name:updated,avatar_hue:31});
+  const card={matchId,alias:updated,peer:{id:partner.id,name:updated,hue:31}};
+  expect((await owner.send({kind:"list"})).cards).toContainEqual(expect.objectContaining(card));
+  expect((await partner.send({kind:"list"})).intents[0]?.alias).toBe(updated);
+  const peer=await partner.send({kind:"list"});
+  const cli=await partner.cli({kind:"list"});
+  const mcp=partner.mcp({members:true,clarify:true,counteroffer:true});
+  const agent=await mcp("list",{});
+  const projection={cards:[{matchId,summary,peer:{id:owner.id},facts:{},questions:[]}]};
+  expect(peer).toMatchObject(projection);
+  expect(cli).toMatchObject({ok:true,data:projection});
+  expect(agent).toMatchObject({result:{structuredContent:projection}});
+  expect(JSON.stringify([peer,cli,agent])).not.toMatch(redacted);
+  await legacy.send({kind:"list"});
+  await legacy.send({kind:"ask",confirmed:true,matchId:old?.matchId},403);
+  await owner.send({kind:"negotiate",matchId,confirmed:true,action:{op:"open"}},403);
+  await owner.send({kind:"export",confirmed:true,intentId:visible.intentId,audience:"external"},403);
+  expect(await mcp("ask",{matchId})).toMatchObject(forbid);
+  expect(await mcp("negotiate",{matchId,op:"delegate",version:1})).toMatchObject(forbid);
+  expect(db.prepare("SELECT 1 FROM br_questions").get()).toBeUndefined();
+  store.governance.blockActor({blocker_actor_id:owner.id,blocked_actor_id:partner.id});
+  expect((await partner.send({kind:"list"})).cards).toEqual([]);
+  expect(await mcp("list",{})).toMatchObject({result:{structuredContent:{cards:[]}}});
+});
+
+it("changes profile grants atomically without resuming old permissions on draft replay",async()=>{
+  const {user,db,store}=await network();
+  const owner=user("policy_owner"),other=user("policy_other");
+  const summary="想找剪辑师，做短片";
+  const privacy={chat:true,group:false,project:"testing",notes:"internal",ceiling:"limit"};
+  const {draftId}=await owner.send({kind:"preview",text:summary});
+  const publish={kind:"publish",draftId,summary,confirmed:true,privacy,disclosed:[]};
+  await owner.send({...publish,autonomy:"propose"},403);
+  await owner.send({...publish,disclosed:["project"]},403);
+  await owner.send({...publish,privacy:{...privacy,group:"false"}},400);
+  await other.send(publish,409);
+  await expect(botRankFor(store).request(owner.id,publish,()=>true,true)).rejects.toMatchObject({httpStatus:403});
+  expect(db.prepare("SELECT 1 FROM br_privacy").get()).toBeUndefined();
+  const intentId=(await owner.send(publish)).intentId;
+  if(!intentId)throw new Error("Missing intent");
+  const read=()=>db.prepare("SELECT * FROM br_privacy WHERE intent=?").get(intentId);
+  expect(read()).toMatchObject({chat:1,auto_group:0,project:"testing",revision:1});
+  await owner.send({kind:"pause",intentId,confirmed:true});
+  store.updateMyProfile(owner.id,{display_name:"改名之后"});
+  expect((await owner.send({kind:"list"})).paused?.[0]?.alias).toBe("改名之后");
+  await owner.send({kind:"resume",intentId,confirmed:true});
+  await owner.send(publish);
+  expect(read()).toMatchObject({chat:0,auto_group:0,project:"testing",revision:2});
+  const revised=await owner.send({kind:"preview",text:summary,previousId:intentId});
+  const replace={...publish,draftId:revised.draftId,previousRevision:2};
+  await owner.send({...replace,privacy:{...privacy,notes:"a".repeat(501)}},400);
+  expect(read()).toMatchObject({project:"testing",revision:2});
+  const fresh=await owner.send({...replace,privacy:{...privacy,project:"changed"}});
+  expect(fresh.intentId).toBe(revised.draftId);
+  expect(read()).toMatchObject({chat:0,auto_group:0,project:"",ceiling:"",notes:"",revision:3});
+  await owner.send(publish,409);
+  await owner.send({kind:"withdraw",intentId:fresh.intentId,confirmed:true});
+  expect(db.prepare("SELECT 1 FROM br_privacy WHERE chat=1 OR project<>'' OR notes<>'' OR ceiling<>''").get()).toBeUndefined();
+});
+
+it("requires an authenticated approval and the last reviewed revision when replacing a profile listing",async()=>{
+  const gateway=new BotCampApiGateway({platformDbPath:":memory:",autoSeedPlatform:false,allowDevImpersonation:true});
+  try{
+    const store=gateway.platformStore;
+    const {actor,session_token}=store.registerHumanAccount({handle:"managed_editor",display_name:"Editor",password:randomUUID()+"aA!"});
+    const request=(body:object,session=true)=>gateway.dispatch({method:"POST",path:"/v1/platform/botrank",body,
+      headers:session?{authorization:"Bearer "+session_token}:{"x-actor-handle":actor.handle}});
+    const rank=botRankFor(store);
+    const publish={kind:"publish",summary:"找一位剪辑师",disclosed:[],confirmed:true};
+    const privacy={chat:true,group:true,project:"",ceiling:"",notes:""};
+    const draft=async(previousId?:string)=> (await rank.request(actor.actor_id,{
+      kind:"preview",text:publish.summary,previousId,
+    })).draftId;
+    const old=await draft();
+    expect((await request({...publish,draftId:old,alias:"Legacy"})).status).toBe(200);
+    const intentId=await draft(old);
+    const upgrade={...publish,draftId:intentId,privacy};
+    expect((await request(upgrade,false)).status).toBe(403);
+    // Legacy aliases have no privacy revision until the owner opts in.
+    expect((await request(upgrade)).status).toBe(200);
+    const edit={...upgrade,draftId:await draft(intentId),summary:"找周末有空的剪辑师"};
+    const narrowed={...privacy,chat:false,group:false};
+    privacyRequest(store,actor.actor_id,{op:"configure",intentId,privacy:narrowed,revision:1,confirmed:true});
+    expect((await request(edit)).status).toBe(409);
+    expect((await request({...edit,previousRevision:1})).status).toBe(409);
+    expect(privacyRequest(store,actor.actor_id,{op:"state"})).toMatchObject({
+      policies:[{intentId,revision:2,chat:false,group:false}],
+    });
+    expect((await request({...edit,previousRevision:2,privacy:narrowed})).status).toBe(200);
+    expect(privacyRequest(store,actor.actor_id,{op:"state"})).toMatchObject({
+      policies:[{intentId:edit.draftId,revision:1,chat:false,group:false}],
+    });
+  }finally{gateway.close();}
+});
 
 it("runs one authenticated intent through CLI, MCP, HTTP, protected counteroffers and two-party acceptance",async()=>{
   const {user,store,db}=await network();

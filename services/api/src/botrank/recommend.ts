@@ -5,6 +5,7 @@ import { matchDrafts } from "../circle-rules.js";
 import { effectiveFacts, evaluatePair } from "./constraints.js";
 import { comparePlans } from "./market.js";
 import { rankPair } from "./ranking.js";
+import { currentIdentity } from "./privacy-policy.js";
 import type { BotRankIndex } from "./retrieval.js";
 import type { Introduction } from "./exchange.js";
 import {
@@ -36,8 +37,11 @@ export function resolveMatch(db:DatabaseSync,owner:string,g:Access,id:string) {
   const mine=rows.find(r=>r.owner===owner),peer=rows.find(r=>r.owner!==owner);
   if(!mine || !peer || !validAgent(db,mine) || !validAgent(db,peer) || blocked(db,owner,peer.owner,g.scope))unavailable();
   access(db,peer.owner,g.circle,true);
-  const decision=evaluatePair(decode(mine),decode(peer));
+  const left=decode(mine),right=decode(peer);
+  const decision=evaluatePair(left,right);
   if(decision.status==="VIOLATED")unavailable();
+  if(left.profileIdentity)mine.alias=currentIdentity(db,mine.owner).name;
+  if(right.profileIdentity)peer.alias=currentIdentity(db,peer.owner).name;
   return {mine,peer,decision};
 }
 export function questions(db:DatabaseSync,matchId:string,recipient:string,labels:string[]) {
@@ -45,8 +49,9 @@ export function questions(db:DatabaseSync,matchId:string,recipient:string,labels
   for(const label of labels.slice(0,6))insert.run(matchId,recipient,label,Date.now());
 }
 export function project(row:IntentRow):RankListing {
-  const {domain,role,autonomy,organizationName}=decode(row);
-  return {intentId:row.id,domain,role,autonomy,...(organizationName?{organizationName}:{}),summary:row.summary,alias:row.alias,disclosed:disclosedKeys(row),expiresAt:row.expires};
+  const {domain,role,autonomy,organizationName,profileIdentity}=decode(row);
+  return {intentId:row.id,domain,role,autonomy,...(profileIdentity?{managed:true}:{}),
+    ...(organizationName?{organizationName}:{}),summary:row.summary,alias:row.alias,disclosed:disclosedKeys(row),expiresAt:row.expires};
 }
 export function subjectFor(candidate:BotRankIntent,person:string,listing:string,scope:string) {
   if(candidate.organizationName)return {subjectKind:"organization" as const,peerId:"org:"+digest(scope)};
@@ -74,7 +79,8 @@ function planFor(card:RankCard,mine:BotRankIntent,reliability?:number):BotRankPl
 // Revalidate all candidates in one statement against the current authorities,
 // including creators who changed, revoked agents and both block directions.
 function visibleCandidates(db:DatabaseSync, owner:string, grant:Access, ids:string[], now:number) {
-  if(!ids.length)return new Map<string,IntentRow>();
+  type Candidate=IntentRow & {display_name:string;avatar_hue:number};
+  if(!ids.length)return new Map<string,Candidate>();
   const args:(string|number)[]=[...ids,owner,grant.scope,grant.version,now];
   const filters=[
     "i.id IN ("+ids.map(()=>"?").join(",")+")",
@@ -106,8 +112,8 @@ function visibleCandidates(db:DatabaseSync, owner:string, grant:Access, ids:stri
         AND ((f.owner=? AND f.peer=i.owner) OR (f.owner=i.owner AND f.peer=?)))`);
     args.push(now,grant.circle??"",owner,owner);
   }
-  const rows=db.prepare(`SELECT i.* FROM br_intents i JOIN platform_actors a ON a.actor_id=i.owner
-    AND a.kind='human' WHERE ${filters.join(" AND ")}`).all(...args) as unknown as IntentRow[];
+  const rows=db.prepare(`SELECT i.*,a.display_name,a.avatar_hue FROM br_intents i JOIN platform_actors a ON a.actor_id=i.owner
+    AND a.kind='human' WHERE ${filters.join(" AND ")}`).all(...args) as unknown as Candidate[];
   return new Map(rows.map(row=>[row.id,row]));
 }
 
@@ -120,7 +126,7 @@ function saveMatches(db: DatabaseSync, owner:string, id:string, scope:string,
   db.prepare("INSERT OR IGNORE INTO br_matches(id,scope,a,b) VALUES "+
     local.map(()=>"(?,?,?,?)").join(",")).run(...local.flatMap(({row,card})=>[card.matchId,scope,...[id,row.id].sort()]));
   if(clarify){
-    const prompts=local.flatMap(({row,card})=>card.status==="UNKNOWN"?
+    const prompts=local.flatMap(({row,card})=>!card.managed && card.status==="UNKNOWN"?
       card.missing.slice(0,6).map(label=>[card.matchId,row.owner,label,now]):[]);
     if(prompts.length)db.prepare("INSERT OR IGNORE INTO br_questions(match_id,recipient,label,created) VALUES "+
       prompts.map(()=>"(?,?,?,?)").join(",")).run(...prompts.flat());
@@ -213,6 +219,15 @@ export function recommendations(db:DatabaseSync,index:BotRankIndex,owner:string,
     const card:RankCard={matchId,recommendationId:"",status,score:Math.round(score*100),alias:row.alias,summary:row.summary,facts,
       satisfied:pair.satisfied,missing:external?["外部介绍，需另行核对双方条件"]:pair.missing,reasons,samples:left.samples,
       next:external?"请通过原介绍渠道核对":status==="UNKNOWN"?"先核对缺失条件":negotiationId?"查看协商进度":"可以发起协商"};
+    if(!external && (mine.profileIdentity||other.profileIdentity)){
+      card.managed=true;
+      card.next="双方核对预聊授权后可沟通";
+      const current=selectedRows.get(row.id);
+      if(other.profileIdentity && current){
+        card.alias=current.display_name;
+        if(mine.profileIdentity)card.peer={id:row.owner,name:current.display_name,hue:current.avatar_hue};
+      }
+    }
     if(other.organizationName)card.organizationName=other.organizationName;
     if(profile){const safe={...profile};delete safe.projectId;card.capability=safe;}
     if(negotiationId)card.negotiationId=negotiationId;

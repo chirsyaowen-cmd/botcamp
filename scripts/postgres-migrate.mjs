@@ -199,7 +199,8 @@ function sqliteToPg({ mode, url, namespace, bundle, blobs, trusted }) {
       assert.ok(!personal.length || (hasRank && personal.length === 2), "Incomplete personal archive");
       const sync = model.tables.filter(t => ["br_sync_inbox","br_sync_sources"].includes(t.name));
       assert.ok(!sync.length || (personal.length === 2 && sync.length === 2), "Incomplete memory sync schema");
-      if (hasRank) initRankPolicies(pg,personal.length === 2,sync.length === 2,model.tables.some(t=>t.name==="br_preference_receipts"));
+      if (hasRank) initRankPolicies(pg,personal.length === 2,sync.length === 2,
+        model.tables.some(t=>t.name==="br_preference_receipts"),model.tables.some(t=>t.name==="br_privacy"));
       analyzeRankImport(pg);
     }
     const protectedTables = checkPolicies(run);

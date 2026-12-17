@@ -51,6 +51,8 @@ export interface BotRankCapability {
   verified: boolean;
 }
 export interface BotRankIntent {
+  /** Only set by the server on explicitly confirmed, profile-based listings. */
+  profileIdentity?: true;
   domain: BotRankDomain;
   role: BotRankRole;
   actorId?: string;

@@ -106,6 +106,10 @@ export function migrate(db:DatabaseSync) {
       id TEXT PRIMARY KEY,owner TEXT NOT NULL REFERENCES platform_actors(actor_id) ON DELETE CASCADE,
       version INTEGER NOT NULL,updated INTEGER NOT NULL,expires INTEGER NOT NULL,
       entry_json TEXT NOT NULL, fingerprint TEXT NOT NULL,UNIQUE(owner,fingerprint));
+    CREATE TABLE IF NOT EXISTS br_privacy(
+      intent TEXT PRIMARY KEY REFERENCES br_intents(id) ON DELETE CASCADE,
+      chat INTEGER NOT NULL CHECK(chat IN (0,1)),auto_group INTEGER NOT NULL CHECK(auto_group IN (0,1)),
+      project TEXT NOT NULL,ceiling TEXT NOT NULL,notes TEXT NOT NULL,revision INTEGER NOT NULL DEFAULT 1);
     CREATE TABLE IF NOT EXISTS br_preference_receipts(
       owner TEXT NOT NULL REFERENCES platform_actors(actor_id) ON DELETE CASCADE,
       request_id TEXT NOT NULL,memory TEXT NOT NULL,version INTEGER NOT NULL,created INTEGER NOT NULL,PRIMARY KEY(owner,request_id));
@@ -170,6 +174,8 @@ export function stopUnsigned(db:DatabaseSync,id:string) {
 export function withdraw(db:DatabaseSync,index:BotRankIndex,row:IntentRow) {
   stopUnsigned(db,row.id);
   index.remove("rank:"+row.scope,row.id);
+  db.prepare(`UPDATE br_privacy SET revision=revision+1,chat=0,auto_group=0,
+    project='',ceiling='',notes='' WHERE intent=?`).run(row.id);
   db.prepare(`UPDATE br_intents SET status='withdrawn', structured='{}',capability='',form='{}',disclosed='[]',
     summary='',alias='',fingerprint='' WHERE id=?`).run(row.id);
 }

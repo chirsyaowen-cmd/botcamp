@@ -42,6 +42,8 @@ export function inferDomain(text:string):BotRankDomain {
 export function inferRole(text:string,domain:BotRankDomain):BotRankRole|undefined {
   if (domain==="sport") return "buddy";
   if (/而是|instead/i.test(text)) text=text.split(/而是|instead/i).at(-1) ?? text;
+  if (domain==="custom" && /^\s*我是(?:一名|一位|视频|短视频)?剪辑师(?:[，,。\s]|$)/u.test(text)
+      && !buyer.test(text)) return "supply";
   if (domain==="investment" && /找投资人|寻[找求]投资|寻求融资/.test(text)) return "demand";
   if (domain==="investment" && /投资人|投资方|可投|investor/i.test(text)) return "supply";
   const demand=buyer.exec(text), supply=supplier.exec(text);

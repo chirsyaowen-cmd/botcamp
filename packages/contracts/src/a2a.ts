@@ -352,6 +352,9 @@ export type ReverseMcpToolName =
   | "personal.specialist_turn"
   | "personal.main_turn"
   | "personal.schedule_run"
+  | "personal.prechat"
+  | "personal.file_preview"
+  | "personal.share_public_work"
   | "personal.compare_drafts"
   | "personal.publish_confirmed"
   | "personal.sync"
@@ -368,6 +371,13 @@ export type ReverseMcpToolName =
   | "region.status"
   | "region.suggest"
   | "region.search";
+
+/** The host selects a single match, a recipient-bound link or an exact public revision.
+ * These operations never carry an owner confirmation or a download grant. */
+export type DelegatedPrivacyAction =
+  | {op: "view"; matchId: string}
+  | {op: "access"; token: string}
+  | {op: "share"; matchId: string; clientId: string; peerId: string; workId: string; revision: number};
 
 /** Explicit local delegation. A V54 task grant never implies access to a project. */
 export interface CollaborationMcpScope {
@@ -389,6 +399,9 @@ export interface CollaborationMcpScope {
     };
     /** A read-only grant for one run, never a schedule listing or a confirmation. */
     readonly scheduleRun?: ScheduleRunSelection;
+    readonly prechat?: {readonly matchId: string};
+    readonly filePreview?: {readonly token: string};
+    readonly publicWork?: Omit<Extract<DelegatedPrivacyAction, {op:"share"}>, "op">;
     /** The host fixes both deliveries. Does not grant task history access. */
     readonly compareDrafts?: DraftComparisonInput;
     /** The trusted host supplies only the exact post already confirmed by the owner. */

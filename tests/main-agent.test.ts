@@ -1167,6 +1167,28 @@ it("keeps chat suggestions private until the owner approves only the reviewed li
   }
 });
 
+it("binds a reviewed chat suggestion to the current profile while keeping private details off the listing",async()=>{
+  const {client,writer,store,mine,path}=await setup();
+  const {suggestion}=await client<{suggestion:{id:string}}>("im/main-agent/turn",{
+    main_id:writer.actor_id,client_message_id:"private-collaboration",body:"想找剪辑师一起做未公开的电影",
+  });
+  const action={kind:"suggestion",decision:"confirm",id:suggestion.id,confirmed:true,
+    fields:{who:"剪辑师",goal:"剪一条短片",requirements:"周末可合作"},
+    privacy:{chat:true,group:false,project:"test-project",ceiling:"test-ceiling",notes:"test-notes"}};
+  await client("botrank/assistant",action,403);
+  await client("botrank",{...action,privacy:{...action.privacy,chat:1}},400);
+  const result=await client<{intentId:string}>("botrank",action);
+  const summary="找剪辑师，一起剪一条短片，周末可合作";
+  expect(result).toMatchObject({intents:[{summary,managed:true,alias:mine.actor.display_name}]});
+  expect(JSON.stringify(result)).not.toMatch(/未公开的电影|test-project|test-ceiling|test-notes/);
+  expect(store.getDatabaseHandle().prepare("SELECT chat,auto_group,project FROM br_privacy WHERE intent=?")
+    .get(result.intentId)).toMatchObject({chat:1,auto_group:0,project:"test-project"});
+  store.updateMyProfile(mine.actor.actor_id,{display_name:"已更新的昵称"});
+  const {messages}=await client<{messages:PlatformMessageView[]}>(path);
+  expect(messages.find(m=>m.suggestion)?.suggestion).toMatchObject({summary,alias:"已更新的昵称"});
+  await client("botrank",action,409);
+});
+
 it("declines once without starting ranking and rejects a revoked session",async()=>{
   const {client,writer,store,inputs,mine} = await setup();
   const send = (body:string, client_message_id:string) => client<{suggestion?:{id:string}}>(

@@ -5,6 +5,7 @@ import {
 } from "@botcamp/contracts";
 import type { PlatformStore } from "../platform-store.js";
 import { clean, invalid } from "../circle-rules.js";
+import { currentIdentity } from "./privacy-policy.js";
 import { denied, digest, stale, table } from "./store.js";
 
 const fingerprint = (fields: CollaborationFields) => digest(collaborationKey(fields));
@@ -51,11 +52,11 @@ export function suggestionFor(store: PlatformStore, owner: string, id: string): 
   if (!fields) return;
   if (!row.intent) return {...fields, id, status:row.dismissed ? "dismissed" : "pending"};
   const intentId = String(row.intent);
-  const listing = db.prepare(`SELECT status,expires,summary,alias FROM br_intents
+  const listing = db.prepare(`SELECT status,expires,summary,alias,json_extract(structured,'$.profileIdentity') AS managed FROM br_intents
     WHERE id=? AND owner=? AND scope='members' AND fingerprint<>''`).get(intentId, owner);
   if (!listing || listing.status === "withdrawn" || Number(listing.expires) <= Date.now())
     return {...fields, id, status:"ended"};
-  return {...fields, id, intentId, summary:String(listing.summary), alias:String(listing.alias),
+  return {...fields, id, intentId, summary:String(listing.summary), alias:listing.managed?currentIdentity(db,owner).name:String(listing.alias),
     status:listing.status === "active" ? "matching" : "paused"};
 }
 
@@ -77,7 +78,7 @@ export function decideSuggestion(store: PlatformStore, owner: string,
     who:clean(action.fields.who,32,"合作对象"),
     goal:clean(action.fields.goal,64,"合作内容"),
     requirements:clean(action.fields.requirements,56,"具体要求",true),
-    alias:clean(action.fields.alias,32,"化名"),
+    alias:action.privacy===undefined?clean(action.fields.alias,32,"化名"):currentIdentity(db,owner).name,
   };
   const key = fingerprint(fields);
   const summary = collaborationSummary(fields);

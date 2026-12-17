@@ -462,6 +462,20 @@ async function collabCommand(args: readonly string[], stdinFd: number) {
     const source=args[2]??"AI";
     return args[1]==="prompt"?{prompt:personalPrompt(source)}:{items:parsePersonalSummary(fs.readFileSync(stdinFd,"utf8"),source)};
   }
+  if (args[0] === "privacy" && ["--help","-h"].includes(args[1]??"")) return {
+    usage: "collab privacy --api-url URL [--json -] (BOTCAMP_SESSION_TOKEN)",
+    input: "Use stdin for private JSON. Omit input for state. Review each decision before supplying confirmed=true.",
+    matching: "Use collab botrank to preview and publish the public summary with privacy, disclosed=[] and autonomy=none.",
+    state: "Lists your policies, conversations, private questions, access requests and grants.",
+    configure: "Supply intentId, revision, confirmed=true and privacy {chat, group, project, ceiling, notes}. Chat and group permissions are independent.",
+    view: {op:"view", matchId:"…"},
+    chat: "Supply matchId, clientId and confirmed=true for ask (topic project, terms or other), guide (private text), say (send text and take over) or resume.",
+    disclosure: "Use id for each step. For decide supply confirmed=true and scope peer, all or deny. Use deliver to send an approved answer or cancel with confirmed=true to revoke it.",
+    group: "Supply matchId, current group version, confirmed=true and decision ready (preauthorized), agree (one match), decline or withdraw.",
+    introductions: "Use pauseIntroductions with an optional ISO until or resumeIntroductions. Supply the current revision and confirmed=true.",
+    share: "Supply matchId, peerId, clientId and workId with its revision, or filename with a file data URL. Private shares require expiresAt and default to preview only.",
+    files: "Use a token for access, request or download. Manage one id at a time with approve, deny, extend or revoke. Supply an ISO expiresAt for approval or extension and download=true only for an explicit download grant.",
+  };
   if (args[0] === "schedules" && ["--help","-h"].includes(args[1]??"")) return {
     usage: "collab schedules --api-url URL [--json -] (BOTCAMP_SESSION_TOKEN)",
     actions: ["list", "propose", "draft", "trial", "confirm", "runs", "pause", "resume", "revoke", "end", "delete"],
@@ -474,6 +488,7 @@ async function collabCommand(args: readonly string[], stdinFd: number) {
   };
   if (args[0] === "botrank" && ["--help","-h"].includes(args[1]??"")) return {
     usage:"collab botrank (--db-path FILE | --api-url URL | --postgres) [--json RankAction] (BOTCAMP_SESSION_TOKEN)",
+    privacy:"For current identity and separate permissions see collab privacy --help.",
     actions:["list","preview","suggestion","publish","pause","resume","withdraw","consent","ask","negotiate","feedback","trace","allocate","arrange","sample","agreements","agreement","attest","credentials","revokeAttestation","identity","export","import","revokeExport"],
     example:{kind:"preview",text:"周六上午在杭州找网球搭子，只打单打，水平3.5"},
   };
@@ -498,9 +513,10 @@ async function collabCommand(args: readonly string[], stdinFd: number) {
     main: "collab main --api-url URL --json '{\"main_id\":\"…\",\"client_message_id\":\"…\",\"body\":\"…\"}' (repeat unchanged to read the reply)",
     review: "collab review-consent --api-url URL --json '{\"action\":\"allow\",\"consent_id\":\"…\",\"limit_reads\":3}' (owner only, decline or revoke without limit_reads)",
     schedules: "collab schedules --help",
+    privacy: "collab privacy --help",
     compare: 'collab compare-drafts --api-url URL --json \'{"task_id":"…","from_artifact_id":"…","to_artifact_id":"…"}\'',
     publish: "collab publish-confirmed --api-url URL --json - (human-approved author_actor_id, client_post_id, body, confirmed:true and draft_source:null or {task_id,artifact_id,revision,content}; retry unchanged)",
-    actions: ["home", "review-consent", "main", "specialists","schedules", "compare-drafts", "publish-confirmed", ...collabActions, "shelf","personal","mobile-notify"],
+    actions: ["home", "review-consent", "main", "specialists","schedules","privacy", "compare-drafts", "publish-confirmed", ...collabActions, "shelf","personal","mobile-notify"],
     privateTask: "For main, add task_title to start a task. To continue, pass the returned thread_id as task_thread_id with a new client_message_id. Pass a prior draft_message_id as reply_to_message_id to refer to that version. For a selected passage add draft_source {task_id,revision,expected_revision,artifact_id,selection:{start,text}} (UTF-16 offset).",
     regional: "collab region --help",
     circles: "collab circle --help",
@@ -524,7 +540,7 @@ async function collabCommand(args: readonly string[], stdinFd: number) {
   const apiUrl = values["api-url"]?.trim().replace(/\/+$/, "");
   const file = values["shelf-file"]?.trim();
   const token = (values.token ?? process.env["BOTCAMP_SESSION_TOKEN"])?.trim();
-  if (!action || !(regional ? [...regionalReads,...regionActions] : ["home","main","specialists","schedules","compare-drafts","publish-confirmed","review-consent","shelf","circle","botrank","personal","mobile-notify",...collabActions]).includes(action)) invalidCli("Unknown action. See collab --help.");
+  if (!action || !(regional ? [...regionalReads,...regionActions] : ["home","main","specialists","schedules","privacy","compare-drafts","publish-confirmed","review-consent","shelf","circle","botrank","personal","mobile-notify",...collabActions]).includes(action)) invalidCli("Unknown action. See collab --help.");
   if ([apiUrl, dbPath, values.postgres].filter(Boolean).length !== 1)
     invalidCli("Choose exactly one of --api-url, --db-path and --postgres.");
   const pg=values.postgres ? postgresFromEnv(process.env) : undefined;
@@ -532,7 +548,7 @@ async function collabCommand(args: readonly string[], stdinFd: number) {
   if (regional && !apiUrl) invalidCli("Regional commands require the home gateway --api-url.");
   if (apiUrl) {
     const url = new URL(apiUrl);
-    if ((regional || ["main","specialists","schedules","compare-drafts","publish-confirmed","review-consent","botrank","personal","mobile-notify","submit-step"].includes(action)) && url.protocol !== "https:" && !["localhost","127.0.0.1","[::1]"].includes(url.hostname)) {
+    if ((regional || ["main","specialists","schedules","privacy","compare-drafts","publish-confirmed","review-consent","botrank","personal","mobile-notify","submit-step"].includes(action)) && url.protocol !== "https:" && !["localhost","127.0.0.1","[::1]"].includes(url.hostname)) {
       invalidCli("Regional commands require HTTPS outside loopback.");
     }
     if (!["https:", "http:"].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
@@ -567,6 +583,7 @@ async function collabCommand(args: readonly string[], stdinFd: number) {
       result = await response.json();
     } catch {
       throw new BotCampApiError(API_ERROR_CODES.OUTCOME_UNKNOWN_RECONCILE_REQUIRED, 502,
+        action === "privacy" ? "Check collab privacy and the selected conversation before retrying." :
         action === "schedules" && method !== "GET" ? "Check the schedule and its history before retrying." :
         payload ? (regional ? "Check collab region home before retrying." : "Check collab home before repeating this action.") : "Unable to read the collaboration API.", method === "GET");
     }
@@ -578,6 +595,10 @@ async function collabCommand(args: readonly string[], stdinFd: number) {
     return result;
   }
 
+  if (action === "privacy") {
+    if (!apiUrl) invalidCli("Privacy operations require --api-url.");
+    return request("/v1/platform/privacy", values.json === undefined ? {op:"state"} : input);
+  }
   if (action === "schedules") {
     if (!apiUrl) invalidCli("Schedules require --api-url.");
     const {schedule_id, ...data} = input;

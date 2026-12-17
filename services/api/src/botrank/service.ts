@@ -1,8 +1,10 @@
 import { decideSuggestion } from "./suggestions.js";
+import { currentIdentity, savePrivacy } from "./privacy-policy.js";
 import { parseIntent } from "./intent.js";
 import {preferenceTurn} from "./private-preference.js";
 import type {PersonalAction} from "@botcamp/contracts";
 import {initRankPolicies,rankContext} from "../storage/pg-runtime.js";
+import {isPostgres,pgNative} from "../storage/postgres.js";
 import {forgetLearnedPreferences, matchingSource, personalRequest, messageMemory, sourceFor} from "./personal.js";
 import {memorySyncRequest, receiveMemorySync, submitMemorySync} from "./memory-sync.js";
 import {sampleProgress} from "./sampling.js";
@@ -160,7 +162,7 @@ export class BotRankService {
         // that silently carries removed details into the next match.
         const fromChat = a.previousId && this.db.prepare(
           "SELECT 1 FROM im_match_suggestions WHERE owner=? AND intent=?").get(owner,a.previousId);
-        const options=optionsFor(owner,a,fromChat ? undefined : previous,cap);
+        const options=optionsFor(owner,a,fromChat || previous?.profileIdentity ? undefined : previous,cap);
         if(fromChat)options.role="demand";
         if(a.agentId!==undefined)options.agentId=this.agent(owner,a.agentId);
         const draft=await draftIntent(this.store,owner,a,options);
@@ -203,6 +205,10 @@ export class BotRankService {
           .all(owner,g.scope,g.version,Date.now()) as unknown as IntentRow[];
         if(paused.length)result.paused=paused.map(project);
       }
+      if(result.intents.some(i=>i.managed)||result.paused?.some(i=>i.managed)){
+        const {name}=currentIdentity(this.db,owner);
+        for(const item of [...result.intents,...(result.paused??[])])if(item.managed)item.alias=name;
+      }
       if(!delegated && (result.intents.length || a.kind==="list"||a.kind==="publish")){
         if(result.intents.length){
           const bound=new Set(this.db.prepare(`SELECT p.intent FROM br_personal_links p JOIN br_intents i ON i.id=p.intent
@@ -230,7 +236,18 @@ export class BotRankService {
     const sourceExpiry=source?matchingSource(db,owner,source,g.circle,true).expiresAt:undefined;
     if(row.status==="draft" && row.fingerprint)stale("请通过恢复操作继续匹配。");
     if(row.status==="active")return recommendations(db,this.index,owner,g,row.id);
-    const i=decode(row);
+    let i=decode(row);
+    const summary=clean(a.summary,180,"公开简介");
+    if(a.privacy!==undefined){
+      if(g.circle || source || row.capability || i.agentId || i.organizationName ||
+        (a.autonomy!==undefined && a.autonomy!=="none") || !Array.isArray(a.disclosed) || a.disclosed.length)
+        denied("只允许使用本次确认的对外简介，预聊需单独授权。");
+      // Rebuild from the approved public copy. Never reuse draft evidence,
+      // unapproved custom fields or a previous revision's private conditions.
+      i=parseIntent(summary,{actorId:owner,domain:i.domain,role:i.role});
+      i.profileIdentity=true;
+      row.form="{}";
+    }
     if(i.agentId)this.agent(owner,i.agentId);
     if(i.organizationName && i.organizationName!==organizationName(this.db,owner,g.scope))denied();
     if(row.capability)checkedCapability(db,owner,JSON.parse(row.capability));
@@ -244,11 +261,12 @@ export class BotRankService {
     }
     if(a.autonomy!==undefined && !["none","clarify","propose"].includes(a.autonomy))invalid("请核对助手权限。");
     i.expiresAt=expires;i.autonomy=a.autonomy??"none";i.disclosure="scope";i.confirmed=true;
-    row.alias=clean(a.alias,32,"化名");row.summary=clean(a.summary,180,"公开简介");
+    row.alias=i.profileIdentity?currentIdentity(db,owner).name:clean(a.alias,32,"化名");
+    row.summary=summary;
     row.disclosed=JSON.stringify([...new Set(a.disclosed)].sort());
     row.expires=expires;row.structured=JSON.stringify(i);
     enforcePolicy(row,g);
-    const fingerprint=digest(g.scope,String(g.version),row.summary,row.alias,row.disclosed,row.capability,
+    const fingerprint=digest(g.scope,String(g.version),row.summary,i.profileIdentity?owner:row.alias,row.disclosed,row.capability,
       JSON.stringify({...i,expiresAt:a.expiresAt}));
     for(const old of db.prepare("SELECT * FROM br_intents WHERE owner=? AND status='active' AND expires<=?").all(owner,now))
       withdraw(db,this.index,old as unknown as IntentRow);
@@ -259,12 +277,28 @@ export class BotRankService {
       if(existing?.id!==source.id || existing.version!==source.version)
         stale("已有来自其他资料的相同需求，请先核对原需求。");
     }
-    if(duplicate && (!row.previous || row.previous===duplicate.id))return recommendations(db,this.index,owner,g,String(duplicate.id));
-    if(duplicate)stale("已有相同的需求。");
-    if(row.previous)withdraw(db,this.index,active(db,owner,g,row.previous));
-    const updated=db.prepare(`UPDATE br_intents SET status='active',expires=?,structured=?,alias=?,summary=?,disclosed=?,fingerprint=?,created=?
-      WHERE id=? AND status='draft'`).run(expires,row.structured,row.alias,row.summary,row.disclosed,fingerprint,now,row.id);
+    // Only replaying the very same draft can reuse its private grants.
+    // A replacement starts a new grant scope even if only private text changed.
+    if(duplicate && !i.profileIdentity && (!row.previous || row.previous===duplicate.id))
+      return recommendations(db,this.index,owner,g,String(duplicate.id));
+    if(duplicate && row.previous!==duplicate.id)stale("已有相同的需求。");
+    if(row.previous){
+      const previous=active(db,owner,g,row.previous);
+      if(decode(previous).profileIdentity){
+        if(!i.profileIdentity)denied("请重新核对隐私设置。");
+        // Editing public text must not restore permissions revoked from a
+        // second session. Serialize the revision check with policy changes.
+        const policy=isPostgres(db)
+          ? pgNative(db,"SELECT revision FROM br_privacy WHERE intent=$1 FOR UPDATE",[previous.id]).rows[0]
+          : db.prepare("SELECT revision FROM br_privacy WHERE intent=?").get(previous.id);
+        if(!policy || a.previousRevision!==policy.revision)stale("隐私设置已变化，请刷新后重新核对。");
+      }
+      withdraw(db,this.index,previous);
+    }
+    const updated=db.prepare(`UPDATE br_intents SET status='active',expires=?,structured=?,alias=?,summary=?,disclosed=?,fingerprint=?,created=?,form=?
+      WHERE id=? AND status='draft'`).run(expires,row.structured,row.alias,row.summary,row.disclosed,fingerprint,now,row.form,row.id);
     if(updated.changes!==1)stale();
+    if(a.privacy!==undefined)savePrivacy(db,row.id,a.privacy);
     if(row.previous)db.prepare("UPDATE im_match_suggestions SET intent=? WHERE owner=? AND intent=?")
       .run(row.id,owner,row.previous);
     this.index.put(indexDocument(row));
@@ -341,7 +375,8 @@ export class BotRankService {
         const draft=parseIntent(summary,{actorId:owner,role:"demand"});
         db.prepare(`INSERT INTO br_intents(id,owner,scope,version,status,expires,structured,created)
           VALUES(?,?,?,?,'draft',?,?,?)`).run(draftId,owner,g.scope,g.version,now+30*60_000,JSON.stringify(draft),now);
-        return this.publish(owner,g,{kind:"publish",draftId,summary,alias,confirmed:true,disclosed:[],autonomy:"none"});
+        return this.publish(owner,g,{kind:"publish",draftId,summary,alias,confirmed:true,disclosed:[],autonomy:"none",
+          ...(a.privacy===undefined?{}:{privacy:a.privacy})});
       });
     }
     if(a.kind==="publish")return this.publish(owner,g,a);
@@ -360,6 +395,7 @@ export class BotRankService {
         active(db,owner,g,id);
         stopUnsigned(db,id);
         this.index.remove("rank:"+scope,id);
+        db.prepare("UPDATE br_privacy SET chat=0,auto_group=0,revision=revision+1 WHERE intent=?").run(id);
         db.prepare("UPDATE br_intents SET status='draft' WHERE id=? AND owner=?").run(id,owner);
       }else{
         const row=db.prepare(`SELECT * FROM br_intents WHERE id=? AND owner=? AND scope=? AND version=?
@@ -392,6 +428,7 @@ export class BotRankService {
         return {...empty(),envelope:revoked.envelope,issuer:ident.issuer};
       }
       const row=active(db,owner,g,id),i=decode(row);
+      if(i.profileIdentity)denied("本人资料只用于平台内匹配。");
       const letter=issue(ident,audience,{alias:row.alias,summary:row.summary,domain:i.domain,role:i.role,facts:publicFacts(row),expiresAt:row.expires});
       if(prior)stale("已为该接收方签发过介绍信，请先更新意图。");
       db.prepare("INSERT INTO br_outbox VALUES(?,?,?)").run(id,audience,letter.id);
@@ -409,6 +446,7 @@ export class BotRankService {
       const matchId=clean(a.matchId,128,"匹配");
       const {mine,peer,decision}=resolveMatch(db,owner,g,matchId);
       const left=decode(mine),right=decode(peer);
+      if(left.profileIdentity||right.profileIdentity)denied("请通过已授权的预聊沟通。");
       if(a.kind==="ask"){
         if(delegated&&left.autonomy==="none")denied();
         if(decision.status!=="UNKNOWN")stale("没有需要补充的问题。");

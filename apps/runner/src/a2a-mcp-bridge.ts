@@ -14,6 +14,7 @@ import type {
   CircleHubAction,
   CircleHubView,
   CollaborationMcpScope,
+  DelegatedPrivacyAction,
   ReverseMcpToolCallInput,
   ReverseMcpToolCallResult,
   ReverseMcpToolName,
@@ -207,6 +208,12 @@ const personalTools: readonly ReverseMcpToolDescriptor[] = Object.freeze([
   {name:"personal.specialist_turn",description:"Submit the exact writing request authorized by the owner. Returns only a receipt.",
     inputSchema:{type:"object",additionalProperties:false,properties:{}}},
   {name:"personal.schedule_run",description:"Read the one scheduled result selected by the owner. Cannot schedule or send anything.",
+    inputSchema:{type:"object",additionalProperties:false,properties:{}}},
+  {name:"personal.prechat",description:"Read the shared conversation for the selected match without private guidance or approval requests.",
+    inputSchema:{type:"object",additionalProperties:false,properties:{}}},
+  {name:"personal.file_preview",description:"Preview the selected share with the current recipient's permission. Cannot download or approve access.",
+    inputSchema:{type:"object",additionalProperties:false,properties:{}}},
+  {name:"personal.share_public_work",description:"Send the selected public portfolio revision to one prechat participant. Never shares private files.",
     inputSchema:{type:"object",additionalProperties:false,properties:{}}},
   {name:"personal.main_turn",description:"Submit or recheck the exact private request delegated by the owner.",
     inputSchema:{type:"object",additionalProperties:false,properties:{}}},
@@ -828,6 +835,9 @@ class CollaborationTools {
         ...(scope.personal?.specialistTurn ? {specialistTurn: {...scope.personal.specialistTurn}} : {}),
         ...(scope.personal?.scheduleRun && scheduleRunEndpoint(scope.personal.scheduleRun)
           ? {scheduleRun: {...scope.personal.scheduleRun}} : {}),
+        ...(scope.personal?.prechat ? {prechat: {...scope.personal.prechat}} : {}),
+        ...(scope.personal?.filePreview ? {filePreview: {...scope.personal.filePreview}} : {}),
+        ...(scope.personal?.publicWork ? {publicWork: {...scope.personal.publicWork}} : {}),
         ...(scope.personal?.mainTurn ? {mainTurn: {...scope.personal.mainTurn}} : {}),
         drafts:scope.personal?.drafts===true,pendingCount:scope.personal?.pendingCount===true,
         ...(isSyncWriteKey(scope.personal?.syncWriteKey) ? {syncWriteKey:scope.personal.syncWriteKey} : {})},
@@ -851,7 +861,7 @@ class CollaborationTools {
 
   // Resolve the session on every request. Never forward caller-supplied action objects.
   async #request(path: string, message?: {action:"delegated";id:string;client_id:string;text:string} | ConfirmedPostInput | {kind:"status"} | NonNullable<CollaborationMcpScope["personal"]>["mainTurn"] | Extract<V55Action, { kind: "message" }> | RegionAction | RankAction |
-    Extract<CircleHubAction, { kind: "view" | "suggest" }>) {
+    DelegatedPrivacyAction | Extract<CircleHubAction, { kind: "view" | "suggest" }>) {
     let response: Response;
     let result: unknown;
     try {
@@ -885,6 +895,9 @@ class CollaborationTools {
       t.name === "personal.specialist_turn" ? !!personal?.specialistTurn :
       t.name === "personal.publish_confirmed" ? !!personal?.confirmedPost :
       t.name === "personal.schedule_run" ? !!personal?.scheduleRun :
+      t.name === "personal.prechat" ? !!personal?.prechat :
+      t.name === "personal.file_preview" ? !!personal?.filePreview :
+      t.name === "personal.share_public_work" ? !!personal?.publicWork :
       t.name === "personal.compare_drafts" ? !!personal?.compareDrafts :
       t.name === "personal.pending" ? personal?.pendingCount :
       t.name === "personal.sync" ? !!personal?.syncWriteKey : personal?.drafts));
@@ -1020,6 +1033,20 @@ class CollaborationTools {
     if (tool_name.startsWith("personal.")) {
       checkCollaborationArguments(input);
       const done=(data:Record<string,unknown>):ReverseMcpToolCallResult=>({ok:true,tool_name,trace_id:"trc_"+randomUUID(),data});
+      if (tool_name === "personal.prechat" || tool_name === "personal.file_preview" || tool_name === "personal.share_public_work") {
+        const selection = this.#scope.personal;
+        // Rebuild the exact request. Never relay owner-only flags, file bytes or caller-supplied arguments.
+        let action: DelegatedPrivacyAction;
+        if (tool_name === "personal.prechat" && selection?.prechat) {
+          action = {op:"view", matchId:selection.prechat.matchId};
+        } else if (tool_name === "personal.file_preview" && selection?.filePreview) {
+          action = {op:"access", token:selection.filePreview.token};
+        } else if (tool_name === "personal.share_public_work" && selection?.publicWork) {
+          const {matchId, clientId, peerId, workId, revision} = selection.publicWork;
+          action = {op:"share", matchId, clientId, peerId, workId, revision};
+        } else throw humanOnly();
+        return done(await this.#request("/v1/platform/privacy/assistant", action) as Record<string, unknown>);
+      }
       if (tool_name === "personal.publish_confirmed") {
         const approved = this.#scope.personal?.confirmedPost;
         if (!approved) throw humanOnly();
