@@ -1,3 +1,5 @@
+import { activeItem, timingDefaults, reminderPlan, briefingMinute, hhmm, observeStart, reminderAt, timingDetails, timingTurn, newTiming, type Timing } from "@botcamp/contracts";
+import { timingAdvice, timingPrompt, type TimingInference, readTiming,saveTiming,applySettings } from "./agent-timing.js";
 import { randomUUID } from "node:crypto";
 import { API_ERROR_CODES, BotCampApiError, type RankView } from "@botcamp/contracts";
 import { resolveMatch } from "./botrank/recommend.js";
@@ -33,6 +35,14 @@ export class PrivateNotices {
         owner TEXT REFERENCES im_notice_settings(owner) ON DELETE CASCADE, source TEXT, room TEXT, main TEXT,
         version TEXT, kind TEXT, due INTEGER, state TEXT, created INTEGER, PRIMARY KEY(owner,source));
       CREATE INDEX IF NOT EXISTS im_notice_pending ON im_notice_items(owner,state,due);
+      CREATE TABLE IF NOT EXISTS im_notice_policy(
+        owner TEXT PRIMARY KEY REFERENCES im_notice_settings(owner) ON DELETE CASCADE, policy TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS im_notice_override(
+        owner TEXT, source TEXT, lead INTEGER, smart INTEGER, PRIMARY KEY(owner,source),
+        FOREIGN KEY(owner,source) REFERENCES im_notice_items(owner,source) ON DELETE CASCADE);
+      CREATE TABLE IF NOT EXISTS im_notice_inference(
+        job TEXT PRIMARY KEY REFERENCES runner_bot_jobs(job_id) ON DELETE CASCADE, owner TEXT, source TEXT,
+        due INTEGER, FOREIGN KEY(owner,source) REFERENCES im_notice_items(owner,source) ON DELETE CASCADE);
       CREATE TABLE IF NOT EXISTS im_notice_delivery(
         owner TEXT REFERENCES im_notice_settings(owner) ON DELETE CASCADE, slot TEXT, message TEXT UNIQUE,
         sources TEXT, due INTEGER, PRIMARY KEY(owner,slot));
@@ -42,7 +52,10 @@ export class PrivateNotices {
   settings(owner:string,input?:Record<string,unknown>):Settings {
     const stored=this.db.prepare("SELECT timezone,lead_minutes,brief_time FROM im_notice_settings WHERE owner=?")
       .get(owner) as Settings|undefined;
-    if(!input || (stored && input["initialize"]===true))return stored??noticeDefaults;
+    const config=stored??noticeDefaults;
+    if(!input)return config;
+    const policy=readTiming(this.db,owner,config,Date.now());
+    if(stored && input["initialize"]===true)return this.display(config,policy);
     if(Object.keys(input).some(key=>!["timezone","lead_minutes","brief_time","initialize"].includes(key)))
       throw new BotCampApiError(API_ERROR_CODES.VALIDATION_FAILED,400,"请检查提醒设置。");
     const {timezone,lead_minutes,brief_time}={...noticeDefaults,...stored,...input};
@@ -52,7 +65,134 @@ export class PrivateNotices {
     this.db.prepare(`INSERT INTO im_notice_settings VALUES(?,?,?,?,?) ON CONFLICT(owner) DO UPDATE SET
       timezone=excluded.timezone,lead_minutes=excluded.lead_minutes,brief_time=excluded.brief_time`)
       .run(owner,timezone.trim(),lead_minutes,brief_time,Date.now());
-    return {timezone:timezone.trim(),lead_minutes,brief_time};
+    if(config.timezone!==timezone.trim())policy.starts={};
+    applySettings(policy,input);
+    saveTiming(this.db,owner,policy);
+    return this.display({timezone:timezone.trim(),lead_minutes,brief_time},policy);
+  }
+
+  private display(config:Settings,s:Timing){
+    return {...config,lead_minutes:s.leads.meeting??s.habits?.meeting??noticeDefaults.lead_minutes,
+      brief_time:hhmm(briefingMinute(s,""))};
+  }
+
+  current(owner:string){
+    const settings=this.settings(owner);
+    return this.display(settings,readTiming(this.db,owner,settings,Date.now()));
+  }
+
+  hasMeeting(owner:string){
+    return !!this.db.prepare("SELECT 1 FROM im_notice_items WHERE owner=? AND state='open' AND kind='meeting' AND due>?")
+      .get(owner,Date.now());
+  }
+
+  needsEstimate(owner:string,thread:string,client:string,text:string){
+    if(this.db.prepare("SELECT 1 FROM im_messages WHERE thread_id=? AND sender_actor_id=? AND client_message_id=?")
+      .get(thread,owner,client))return false;
+    const now=Date.now();
+    const s=readTiming(this.db,owner,this.settings(owner),now);
+    timingTurn(s,text,now,"candidate");
+    const item=s.items[0];
+    return !!item && item.at===undefined && item.lead===undefined &&
+      s.leads[item.kind]===undefined && s.habits?.[item.kind]===undefined;
+  }
+
+  queueEstimate(m:PlatformMessageView,reply:string){
+    const owner=m.sender.actor_id;
+    const bot=this.store.projectReviews.main(owner);
+    const row=this.db.prepare("SELECT due FROM im_notice_items WHERE owner=? AND source=?").get(owner,m.message_id);
+    if(!row || bot?.bot_engine!=="local_oar" || !bot.oar_runtime_family)return;
+    const job=this.store.enqueueRunnerBotJob({
+      threadId:m.thread_id,botMessageId:reply,botActorId:bot.actor_id,botHandle:bot.handle,
+      ownerActorId:owner,oarRuntimeFamily:bot.oar_runtime_family,permissionProfile:"read_only_probe",
+      mainReceipt:"",prompt:timingPrompt+"\n"+JSON.stringify({text:m.body})
+    });
+    this.db.prepare("INSERT INTO im_notice_inference VALUES(?,?,?,?)").run(job.job_id,owner,m.message_id,Number(row["due"]));
+  }
+
+  inference(job:string){
+    return this.db.prepare(`SELECT i.* FROM im_notice_inference j JOIN im_notice_items i
+      ON i.owner=j.owner AND i.source=j.source WHERE j.job=?`).get(job) as Item|undefined;
+  }
+
+  validEstimate(job:string,i:Item){
+    return i.state==="open" && Number(i.due)>Date.now() && !!this.db.prepare(`SELECT 1 FROM im_notice_inference
+      WHERE job=? AND due=?`).get(job,i.due) && !!this.resolve(i);
+  }
+
+  finishEstimate(job:string,output:string){
+    const row=this.inference(job);
+    if(!row)return;
+    const link=this.resolve(row);
+    if(!link || !this.validEstimate(job,row))return "事项已变化，未调整提醒。";
+    const s=readTiming(this.db,row.owner,this.settings(row.owner),Date.now());
+    const item=this.project(row,link);
+    if(this.db.prepare("SELECT 1 FROM im_notice_delivery WHERE owner=? AND slot=?")
+      .get(row.owner,row.source+":"+String(row.due)))return "已提醒，不会重复发送。";
+    const advice=timingAdvice(output);
+    if(advice && item.lead===undefined && s.leads[item.kind]===undefined && s.habits?.[item.kind]===undefined){
+      if(advice.kind!==item.kind){
+        this.db.prepare("UPDATE im_notice_items SET kind=? WHERE owner=? AND source=?")
+          .run(advice.kind==="meeting"?"meeting":"promise",row.owner,row.source);
+        item.kind=advice.kind;
+        item.title=timingDetails(item.kind,link.label).title;
+      }
+      item.smart=advice.minutes;
+      this.db.prepare(`INSERT INTO im_notice_override VALUES(?,?,NULL,?)
+        ON CONFLICT(owner,source) DO UPDATE SET smart=excluded.smart`).run(row.owner,row.source,item.smart);
+    }
+    return (advice?"已安排。":"已按现有设置安排。")+reminderPlan(s,item,Date.now())+"。";
+  }
+
+  private project(i:Item,link:Link){
+    const kind=i.kind==="meeting"?"meeting":"delivery";
+    const override=this.db.prepare("SELECT lead,smart FROM im_notice_override WHERE owner=? AND source=?").get(i.owner,i.source);
+    const result:Timing["items"][number]={id:i.source,kind,due:Number(i.due),...timingDetails(kind,link.label)};
+    if(override && override["lead"]!==null)result.lead=Number(override["lead"]);
+    if(override && override["smart"]!==null)result.smart=Number(override["smart"]);
+    return result;
+  }
+
+  // Project only currently authorized commitments. Keep a single source of truth
+  // for their deadlines, completion state and idempotent delivery slots.
+  private turn(m:PlatformMessageView,main:string,now:number,inference?:TimingInference){
+    const owner=m.sender.actor_id;
+    const s=readTiming(this.db,owner,this.settings(owner),now);
+    const day=wallTime(now,s.zone).day;
+    const first=s.starts[day]===undefined;
+    observeStart(s,now);
+    if(first && s.starts[day]!==undefined)saveTiming(this.db,owner,s);
+    if(!/提醒|简报|晨报|开工|上班|工作|提前|准时|智能|点|时|[:：]|天|周|星期|改|取消|完成|发完|交完|开完/u.test(m.body))return;
+    const rows=this.db.prepare(`SELECT * FROM im_notice_items WHERE owner=? AND main=? AND state='open'
+      AND due>? ORDER BY due`).all(owner,main,now) as unknown as Item[];
+    const delivered=this.db.prepare("SELECT 1 FROM im_notice_delivery WHERE owner=? AND slot=?");
+    for(const row of rows){
+      const link=this.resolve(row);
+      if(!link)continue;
+      const item=this.project(row,link);
+      if(delivered.get(owner,row.source+":"+String(row.due)))item.sent=item.due;
+      s.items.push(item);
+    }
+    const before=s.items;
+    const advice=inference==="runner"?undefined:inference;
+    const answer=timingTurn(s,m.body,now,m.message_id,!!delivered.get(owner,"brief:"+day),advice);
+    if(!answer)return;
+    for(const old of before){
+      if(!s.items.some(i=>i.id===old.id))
+        this.db.prepare("UPDATE im_notice_items SET state=? WHERE owner=? AND source=?")
+          .run(m.body.includes("取消")?"cancelled":"done",owner,old.id);
+    }
+    for(const item of s.items){
+      if(before.includes(item))continue;
+      if(item.id===m.message_id)
+        this.add(owner,main,item.kind==="meeting"?"meeting":"promise",item.id,m.thread_id,m.updated_at,now,item.due);
+      else this.db.prepare("UPDATE im_notice_items SET due=? WHERE owner=? AND source=?").run(item.due,owner,item.id);
+      const lead=item.at===undefined?item.lead:(item.due-item.at)/60000;
+      if(lead!==undefined||advice)this.db.prepare(`INSERT INTO im_notice_override VALUES(?,?,?,?)
+        ON CONFLICT(owner,source) DO UPDATE SET lead=excluded.lead`).run(owner,item.id,lead??null,advice?.minutes??null);
+    }
+    saveTiming(this.db,owner,s);
+    return answer;
   }
 
   private add(owner:string,main:string,kind:Item["kind"],source:string,room:string,version:string,created:number,due:number|null=null){
@@ -79,7 +219,17 @@ export class PrivateNotices {
     const row=this.db.prepare("SELECT main FROM im_notice_items WHERE owner=? AND source=? AND state='open' AND due IS NOT NULL")
       .get(owner,m.message_id);
     if(!row)return;
-    const event=classify(m.body,Date.parse(m.updated_at),this.settings(owner).timezone);
+    const now=Date.parse(m.updated_at), zone=this.settings(owner).timezone;
+    const check= newTiming(zone);
+    timingTurn(check,m.body,now,m.message_id);
+    const direct=this.db.prepare("SELECT 1 FROM im_threads WHERE thread_id=? AND thread_kind='direct'").get(m.thread_id);
+    const planned=direct && check.items[0];
+    const event=planned?{kind:planned.kind==="meeting"?"meeting":"promise",due:planned.due}:classify(m.body,now,zone);
+    if(planned && (planned.at!==undefined || planned.lead!==undefined)){
+      this.db.prepare(`INSERT INTO im_notice_override VALUES(?,?,?,NULL)
+        ON CONFLICT(owner,source) DO UPDATE SET lead=excluded.lead,smart=NULL`)
+        .run(owner,m.message_id,(planned.due-reminderAt(check,planned))/60000);
+    }
     if(event && row["main"]===this.store.projectReviews.main(owner)?.actor_id && this.members(m.thread_id,owner,String(row["main"])))
       this.db.prepare("UPDATE im_notice_items SET version=?,kind=?,due=? WHERE owner=? AND source=?")
         .run(m.updated_at,event.kind,event.due,owner,m.message_id);
@@ -87,11 +237,15 @@ export class PrivateNotices {
   }
 
   // Runs inside the existing IM insert transaction, after deduplication.
-  observe(m:PlatformMessageView,direct:boolean){
+  observe(m:PlatformMessageView,direct:boolean,inference?:TimingInference){
     if(m.sender.kind!=="human" || m.message_kind!=="text" || !m.body.trim())return;
     const owner=m.sender.actor_id, room=m.thread_id, text=m.body.trim(), now=Date.parse(m.created_at);
-    if(!/点|[:：]|天|周|星期|今日|月|取消|推迟|改到|已|发了|发过了|完成了|提交了|交了|交稿/u.test(text))return;
+    if(!direct && !/点|[:：]|天|周|星期|今日|月|取消|推迟|改到|已|发了|发过了|完成了|提交了|交了|交稿/u.test(text))return;
     let config=this.db.prepare("SELECT timezone FROM im_notice_settings WHERE owner=?").get(owner);
+    if(!config && direct){
+      const agent=this.store.projectReviews.main(owner)?.actor_id;
+      if(agent && this.members(room,owner,agent))config={timezone:this.settings(owner,{}).timezone};
+    }
     if(!config && this.store.inbox.enabled && this.store.inbox.managed(room) && classify(text,now,noticeDefaults.timezone)){
       config={timezone:this.settings(owner,{}).timezone};
     }
@@ -102,6 +256,10 @@ export class PrivateNotices {
     }
     const zone=String(config["timezone"]);
     const change=/^(?:会议|设计会|脚本|稿件|这件事|我)?((?:已(?:经)?)?(?:发了|发过了|完成了|提交了|交了)|已完成|已提交|取消了?|改到.+|推迟到.+)[。！!]?$/u.exec(text);
+    if(direct && !m.reply_to && !change){
+      const answer=this.turn(m,main,now,inference);
+      if(answer)return answer;
+    }
     if(change){
       let candidates:Item[]=[];
       const ref=m.reply_to?.message_id;
@@ -133,6 +291,14 @@ export class PrivateNotices {
     const timed=classify(text,now,zone);
     if(timed){
       this.add(owner,main,timed.kind,m.message_id,room,m.updated_at,now,timed.due);
+      if(!direct){
+        const check=newTiming(zone);
+        timingTurn(check,text,now,m.message_id);
+        const item=check.items[0];
+        if(item && (item.lead!==undefined || item.at!==undefined) && item.due===timed.due)
+          this.db.prepare("INSERT INTO im_notice_override VALUES(?,?,?,NULL)")
+            .run(owner,item.id,(item.due-reminderAt(check,item))/60000);
+      }
       return direct?"已记下，到时只在这里提醒你。":undefined;
     }
     if(!direct)this.progress(m,now);
@@ -163,7 +329,8 @@ export class PrivateNotices {
     }
     if(!this.members(room,owner,main))return;
     if(i.kind==="task"){
-      const task=this.db.prepare(`SELECT title FROM workspace_tasks WHERE task_id=? AND requested_by_actor_id=? AND thread_id=?
+      const task=this.db.prepare(`SELECT COALESCE(NULLIF((SELECT title FROM im_threads WHERE thread_id=workspace_tasks.thread_id),''),title) AS title
+        FROM workspace_tasks WHERE task_id=? AND requested_by_actor_id=? AND thread_id=?
         AND revision=? AND status='delivered'`).get(source.split(":")[1]??"",owner,room,i.version);
       if(task)return {task_thread_id:room,label:"《"+short(String(task["title"]))+"》已交稿，可以核对新版。"};
       return;
@@ -194,7 +361,7 @@ export class PrivateNotices {
       links:entries.map(e=>e.link),actionable:timed && item.state==="open" && item.due===d["due"]};
     if(!timed)return {body:briefLabel+" · "+entries.length+" 条更新",notice};
     if(!notice.actionable)return {body:item.state==="done"?"已完成":item.state==="cancelled"?"已取消":"已改期"};
-    if(Number(d["due"])<=Date.now())return {body:"约定时间已过"};
+    if(Number(d["due"])+60000<=Date.now())return {body:"约定时间已过"};
     const due=wallTime(Number(d["due"]),zone);
     const when=(at.day===due.day?"":due.day+" ")+due.time;
     const body=item.kind==="meeting"?"会议将在 "+when+" 开始。":
@@ -219,8 +386,11 @@ export class PrivateNotices {
     const main=this.store.projectReviews.main(owner)?.actor_id;
     const sent:string[]=[];
     if(!main)return sent;
-    const {timezone,lead_minutes,brief_time}=this.settings(owner);
+    const settings=this.settings(owner);
+    const {timezone}=settings;
+    const policy=readTiming(this.db,owner,settings,now);
     const at=wallTime(now,timezone);
+    const brief_time=hhmm(briefingMinute(policy,at.day));
     const exists=(slot:string)=>this.db.prepare("SELECT 1 FROM im_notice_delivery WHERE owner=? AND slot=?").get(owner,slot);
     const deliver=(slot:string,items:Item[],due:number|null)=>{
       const id="msg_notice_"+randomUUID().replaceAll("-","");
@@ -230,18 +400,22 @@ export class PrivateNotices {
       sent.push(id);
     };
     const pending=this.db.prepare(`SELECT * FROM im_notice_items WHERE owner=? AND main=? AND state='open'
-      AND due>? AND due<=? ORDER BY due`).all(owner,main,now,now+lead_minutes*60000) as unknown as Item[];
+      AND due>? AND due<=? ORDER BY due`).all(owner,main,now-60000,now+(timingDefaults.maxLeadDays+1)*86400000) as unknown as Item[];
     for(const i of pending){
       const slot=i.source+":"+String(i.due);
-      if(!exists(slot) && this.resolve(i))deliver(slot,[i],i.due);
+      if(exists(slot))continue;
+      const link=this.resolve(i);
+      if(!link)continue;
+      const item=this.project(i,link);
+      if(activeItem(policy,item,now) && reminderAt(policy,item)<=now)deliver(slot,[i],i.due);
     }
     const day="brief:"+at.day;
     if(at.time>=brief_time && !exists(day)){
-      const cutoff=deadline("今天"+brief_time,now,timezone);
-      if(!cutoff)return sent;
+      // Spring-forward can skip the configured minute. Use the first available check.
+      const cutoff=deadline("今天"+brief_time,now,timezone)??now;
       const since=Number(this.db.prepare("SELECT since FROM im_notice_settings WHERE owner=?").get(owner)?.["since"]);
       if(since>cutoff)return sent;
-      this.collect(owner,main,since,cutoff);
+      this.collect(owner,main,since-1,cutoff);
       const rows=this.db.prepare(`SELECT * FROM im_notice_items WHERE owner=? AND main=? AND state='open'
         AND due IS NULL AND created<=? ORDER BY created`).all(owner,main,cutoff) as unknown as Item[];
       const items:Item[]=[];

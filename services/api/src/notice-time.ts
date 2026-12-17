@@ -1,6 +1,7 @@
+import {timingDefaults} from "@botcamp/contracts";
 import { getZonedDateTimeParts as local, zonedWallClockToUtcMs } from "./platform-store.js";
 
-export const noticeDefaults = {timezone:"Asia/Shanghai", lead_minutes:15, brief_time:"09:00"};
+export const noticeDefaults = {timezone:timingDefaults.zone, lead_minutes:timingDefaults.meeting, brief_time:"09:00"};
 const pad = (n:number) => String(n).padStart(2,"0");
 export function wallTime(ms:number, zone:string) {
   const p=local(ms,zone);
@@ -45,10 +46,10 @@ export function classify(text:string,now:number,zone:string) {
   const meeting=/开会|会议|设计会|讨论会|评审会|例会|见面/u.test(s);
   if(meeting && !/\d\s*(?:点|[:：]\d)/u.test(s))return;
   const implicit=s.replace(/^(?:今天|今日|明天|后天|(?:本|下)?(?:周|星期)[一二三四五六日]|(?:\d{4}[-年])?\d{1,2}[月-]\d{1,2}[日号]?)?(?:上午|早上|中午|下午|晚上)?(?:\d{1,2}(?:点(?:半|\d{1,2}分?)?|[:：]\d{2}))?(?:之前|之内|前|内)?[，,]?/u,"");
-  const personal=/^(?:我|把|提交|交付|发给|发你|开会|和.{1,12}(?:开会|见面)|要交|交稿|交脚本|发脚本|截止|设计会|会议|例会|评审会)/u.test(implicit);
+  const personal=/^(?:我|把|提交|交付|发给|发你|开会|和.{1,12}(?:开会|见面)|要交|交稿|交方案|交脚本|发脚本|截止|设计会|会议|例会|评审会)/u.test(implicit);
   if(!personal && !/^(?:项目|报告|稿件|报名|材料|申请|脚本).{0,18}(?:截止|到期)/u.test(s))return;
   if(/(?:他|她|对方|你)(?:会|将|答应|负责|要)|说|转发|答应我|不发|还没定|暂定|要求|转告|我猜|我觉得|我以为|我听/u.test(s))return;
-  const kind=meeting?"meeting":/截止|到期/u.test(s)?"deadline":/发给|发你|交给|提交|交付|发出|完成|交稿|交脚本|发脚本|发送|答应|承诺/u.test(s)?"promise":null;
+  const kind=meeting?"meeting":/截止|到期/u.test(s)?"deadline":/发给|发你|交给|提交|交付|交方案|发出|完成|交稿|交脚本|发脚本|发送|答应|承诺/u.test(s)?"promise":null;
   const due=kind && deadline(s,now,zone);
   if(kind && due && due>now)return {kind,due} as const;
 }

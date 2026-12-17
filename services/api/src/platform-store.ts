@@ -1,3 +1,4 @@
+import type { TimingInference } from "./agent-timing.js";
 import { PrivateNotices, type PrivateNotice } from "./private-notices.js";
 import {checkDraftAccess, locateDraft} from "./draft-excerpt.js";
 import { isConfirmedPost, type ReviewConsent } from "@botcamp/contracts";
@@ -5576,12 +5577,12 @@ export class PlatformStore {
       PRAGMA temp_store = MEMORY;
     `);
     this.initSchema();
-    if (options?.postgres) initSharedState(this.db);
     if (options?.regionConfig) this.admission = new RegionalAdmission(this.db, options.regionConfig);
     this.v55Execution = new V55Execution(this);
     this.inbox = new SocialInbox(this,this.db);
     this.projectReviews = new ProjectReviews(this);
     this.notices = new PrivateNotices(this);
+    if (options?.postgres) initSharedState(this.db);
     this.ledger = new BcTaskLedger({
       db: this.db,
       runInTransaction: (fn) => this.runInTransaction(fn),
@@ -14520,6 +14521,7 @@ export class PlatformStore {
   sendMessage(params: {
     readonly excerptReceipt?: boolean;
     readonly mainAgentTurn?: boolean;
+    readonly timingInference?: TimingInference;
     readonly expectedDraftTaskId?: string | null;
     readonly draftSource?: Record<string, unknown>;
     readonly threadId: string;
@@ -14790,13 +14792,14 @@ export class PlatformStore {
       if (!privateTask && !inserted.deduplicated && !params.excerptReceipt && !attachments.length &&
           !params.taskId && !params.forwardedMessageId && !params.forwardedPostId &&
           (thread.thread_kind==="group" || (thread.thread_kind==="direct" && !thread.is_saved_messages))) {
-        const receipt=this.notices.observe(inserted.message,thread.thread_kind==="direct");
+        const receipt=this.notices.observe(inserted.message,thread.thread_kind==="direct",params.timingInference);
         if(receipt){
           const main=this.projectReviews.main(params.senderActorId);
           if(!main || thread.direct_pair_key!==buildDirectPairKey(params.senderActorId,main.actor_id))
             throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,403,"请检查主 Agent。");
           const selectionReply=this.createBotPlaceholderMessage({threadId:params.threadId,botActorId:main.actor_id,
             body:receipt,replyToMessageId:inserted.message.message_id,streamingState:"final"}).message;
+          if(params.timingInference==="runner")this.notices.queueEstimate(inserted.message,selectionReply.message_id);
           return {...inserted,selectionReply,memberActorIds:this.getThreadMemberActorIds(params.threadId)};
         }
       }
@@ -28561,6 +28564,11 @@ export class PlatformStore {
             !ownerPrincipalId || ownerPrincipalId !== row.owner_actor_id)) {
           return { job: null, task: null, memberActorIds: null };
         }
+        const estimate=mainDraft && this.notices.inference(row.job_id);
+        if(estimate && !this.notices.validEstimate(row.job_id,estimate)){
+          this.requestStopRunnerJob({jobId:row.job_id,runnerOnline:false});
+          continue;
+        }
         if (project) {
           if (!project.valid) {
             this.requestStopRunnerJob({jobId: row.job_id, runnerOnline: false});
@@ -29566,7 +29574,8 @@ export class PlatformStore {
               : `⚡ ${safeSummary}`;
         const updated = this.updateMessageStreaming({
           messageId: job.bot_message_id,
-          body: !rawPartial && this.getMessageById(job.bot_message_id)?.draft_activity ? "" : displayBody,
+          body: this.notices.inference(job.job_id)?"正在估算准备时间…":
+            !rawPartial && this.getMessageById(job.bot_message_id)?.draft_activity ? "" : displayBody,
           runnerPhase: "running",
           streamingState: "streaming",
         });
@@ -30537,8 +30546,9 @@ export class PlatformStore {
 
       const draft = job.bot_message_id ? this.db.prepare("SELECT receipt FROM im_main_drafts WHERE job_id=?")
         .get(job.job_id) as {receipt: string} | undefined : undefined;
-      const emptyDraft = draft && !params.assistantText.trim() && !params.artifacts?.length;
-      let cleanText = [emptyDraft ? "主 Agent 未返回正文或附件，未能交稿。" : rawCleanText, draft?.receipt]
+      const estimate = draft ? this.notices.finishEstimate(job.job_id,rawCleanText) : undefined;
+      const emptyDraft = !estimate && draft && !params.assistantText.trim() && !params.artifacts?.length;
+      let cleanText = estimate ?? [emptyDraft ? "主 Agent 未返回正文或附件，未能交稿。" : rawCleanText, draft?.receipt]
         .filter(Boolean).join("\n\n");
       let updatedScreeningSession: ScreeningSessionView | null = null;
       if (isScreeningJob) {
@@ -31100,8 +31110,8 @@ export class PlatformStore {
       if (job.bot_message_id) {
         const updated = this.updateMessageStreaming({
           messageId: job.bot_message_id,
-          body: friendlyText,
-          streamingState: "error",
+          body: this.notices.finishEstimate(job.job_id,"")??friendlyText,
+          streamingState: this.notices.inference(job.job_id)?"final":"error",
         });
         message = updated.message;
         memberActorIds = updated.memberActorIds;

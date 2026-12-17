@@ -1,3 +1,4 @@
+import { timingPrompt, timingAdvice, type TimingInference } from "./agent-timing.js";
 import {checkDraftAccess, locateDraft, isDraftQuestion, commitDraftReply, type SelectedQuote} from "./draft-excerpt.js";
 import { isEditingRequest, isWritingRequest, asksAboutDraft, explainDraft, startDraft, type DraftRecord } from "./draft-activity.js";
 import { planTurn, type CheckResult } from "./project-review.js";
@@ -6152,6 +6153,24 @@ export class BotOrchestrator {
   private canUseAssistant(bot: PublicActorView, owner: string) {
     const id = this.store.getBotOwnerActorId(bot.actor_id);
     return id === null || id === owner;
+  }
+
+  // Use only the owner's selected assistant and only the current DM. Do not
+  // attach calendar data, thread context, preferences, tools or project access.
+  async estimatePreparation(bot:PublicActorView,owner:string,text:string):Promise<TimingInference|undefined>{
+    if(bot.bot_engine==="builtin" || this.store.getBotOwnerActorId(bot.actor_id)!==owner)return;
+    if(bot.bot_engine==="local_oar")return this.isBotReady(bot,owner)?"runner":undefined;
+    if(bot.bot_engine!=="cloud_api" || !bot.cloud_provider_id)return;
+    try{
+      const provider=this.resolveCloudProviderForBot(bot,owner);
+      if(!provider?.api_key)return;
+      const result=await this.cloudLlmDriver.streamCompletion({
+        protocol:provider.protocol,baseUrl:provider.base_url,apiKey:provider.api_key,
+        model:bot.cloud_model||provider.default_model,systemPrompt:timingPrompt,
+        messages:[{role:"user",content:JSON.stringify({text})}],timeoutMs:8000,signal:AbortSignal.timeout(8000)
+      });
+      return timingAdvice(result.fullText);
+    }catch{return;}
   }
 
   private isBotReady(

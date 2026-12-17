@@ -1275,3 +1275,44 @@ it("uses only visible contact evidence on demand, without grants, delegation or 
     await client("im/main-agent/turn",ask,401);
   } finally {server.close();}
 });
+
+it("uses the selected main model for estimates and keeps explicit choices and unrelated context out of inference",async()=>{
+  const {client,writer,inputs}=await setup(false,[
+    '{"kind":"meeting","minutes":77}',
+    '{"kind":"delivery","minutes":-9,"owner":"unrelated"}'
+  ]);
+  const post=(body:string,id:string)=>client<{body:string}>("im/main-agent/turn",{body,main_id:writer.actor_id,client_message_id:id});
+  await post("我通常十点开始工作","work");
+  const turn=await post("明天10点开会，去外地现场参加","estimate");
+  expect(turn.body).toContain("08:43");
+  expect(await post("明天10点开会，去外地现场参加","estimate")).toEqual(turn);
+  expect((await post("查看提醒安排","read")).body).toContain("08:43");
+  expect((await post("后天10点开会，提前40分钟提醒我","exact")).body).toContain("09:20");
+  expect(inputs).toHaveLength(1);
+  expect(inputs[0]).toContain("去外地现场参加");
+  expect(inputs[0]).not.toContain("十点开始工作");
+  expect((await post("后天交方案","fallback")).body).toContain("18:00 提醒");
+  expect(inputs).toHaveLength(2);
+});
+
+it("binds preparation estimates to the selected local assistant and ignores stale results",async()=>{
+  const {client,codex,online,claim,store}=await setup();
+  await online();
+  await client("im/draft-agent",{bot_actor_id:codex.actor_id});
+  const post=(body:string,id:string)=>client<{body:string}>("im/main-agent/turn",{body,main_id:codex.actor_id,client_message_id:id});
+  await post("明天10点开会","estimate");
+  const job=claim();
+  if(!job)throw Error("Missing estimate");
+  expect(job).toMatchObject({permission_profile:"read_only_probe",task_id:null,source_project_dir:null});
+  expect(job.prompt).toContain("明天10点开会");
+  const answer='{"kind":"meeting","minutes":51}';
+  store.completeRunnerJob({jobId:job.job_id,leaseEpoch:job.lease_epoch,assistantText:answer});
+  expect((await post("明天10点开会","estimate")).body).toContain("09:09");
+  expect((await post("查看提醒安排","read")).body).toContain("09:09");
+  await post("后天11点开会","another");
+  const next=claim();
+  if(!next)throw Error("Missing estimate");
+  await post("这次提前一小时","explicit");
+  store.completeRunnerJob({jobId:next.job_id,leaseEpoch:next.lease_epoch,assistantText:answer});
+  expect((await post("查看提醒安排","final")).body).toContain("10:00 提醒");
+});

@@ -1,3 +1,4 @@
+import type { TimingInference } from "./agent-timing.js";
 import { preferencePlan } from "@botcamp/contracts";
 import { lookupArtifacts } from "./artifact-lookup.js";
 import { mobileRemoteEnabled } from "./mobile-remote.js";
@@ -3888,7 +3889,7 @@ export async function handlePlatformRoute(
       throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,403,"请使用本人登录会话。");
     if(method==="POST")assertJsonContentTypeForAuth(headers,req.rawBody);
     return {status:200,headers:{"cache-control":"private, no-store"},
-      body:ctx.store.notices.settings(me.actor_id,method==="POST"?asObject(req.body):undefined)};
+      body:method==="POST"?ctx.store.notices.settings(me.actor_id,asObject(req.body)):ctx.store.notices.current(me.actor_id)};
   }
 
   const consentPath = "/v1/platform/im/review-consent";
@@ -4063,6 +4064,7 @@ export async function handlePlatformRoute(
           ctx.store.getThreadSummaryForActor(threadId, me.actor_id).is_agent_task) {
         throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403, "私人任务由主 Agent 安排分工。");
       }
+      let timingInference:TimingInference|undefined;
       if (payload["main_agent"] === true || mainTurn) {
         const current = ctx.store.projectReviews.main(me.actor_id);
         const thread = ctx.store.getThreadSummaryForActor(threadId, me.actor_id);
@@ -4072,7 +4074,10 @@ export async function handlePlatformRoute(
         if (me.kind === "human" && !thread.is_agent_task && !replyToMessageId && !forwardedPostId &&
             !forwardedMessageId && !taskId && !payload["private_draft"] && !payload["draft_source"] &&
             (!payload["attachments"] || (Array.isArray(payload["attachments"]) && !payload["attachments"].length))) {
-          if (preferencePlan(body,[])) {
+          const preferenceIntent=preferencePlan(body,[]);
+          const adjustMeeting=preferenceIntent?.status==="ignored" &&
+            (/提醒|提前.+(?:分钟|小时|天)/u.test(body) || ctx.store.notices.hasMeeting(me.actor_id));
+          if (preferenceIntent && !adjustMeeting) {
             const token=resolvePlatformSessionToken({method,headers,bearerToken,searchParams});
             if (searchParams.size || !token || ctx.store.resolveActorBySessionToken(token)?.actor_id!==me.actor_id)
               throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,403,"需要本人登录会话。");
@@ -4084,6 +4089,16 @@ export async function handlePlatformRoute(
           }
           const lookup = lookupArtifacts(ctx.store, me.actor_id, body);
           if (lookup) return { status: 200, body: lookup };
+          if (current.bot_engine!=="builtin" && ctx.orchestrator && clientMessageId &&
+              ctx.store.notices.needsEstimate(me.actor_id,threadId,clientMessageId,body)) {
+            const token=resolvePlatformSessionToken({method,headers,bearerToken,searchParams});
+            if(token && ctx.store.resolveActorBySessionToken(token)?.actor_id===me.actor_id){
+              timingInference=await ctx.orchestrator.estimatePreparation(current,me.actor_id,body);
+              if(ctx.store.resolveActorBySessionToken(token)?.actor_id!==me.actor_id ||
+                  ctx.store.projectReviews.main(me.actor_id)?.actor_id!==current.actor_id)
+                throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,403,"请重新确认当前主 Agent。");
+            }
+          }
         }
       }
       const reviewed = payload["reviewed_group_draft"] === true;
@@ -4118,6 +4133,7 @@ export async function handlePlatformRoute(
         const res = ctx.store.sendMessage({
           threadId,
           mainAgentTurn,
+          ...(timingInference?{timingInference}:{}),
           ...(draftSource ? {draftSource} : {}),
           expectedDraftTaskId,
           senderActorId: me.actor_id,
