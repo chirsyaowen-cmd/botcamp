@@ -13049,6 +13049,9 @@ export class PlatformStore {
       );
     }
 
+    if (this.inbox.managed(thread.thread_id) && targetRow.kind==="bot") {
+      throw new BotCampApiError(API_ERROR_CODES.POLICY_VIOLATION,403,"助手随本人加入或退出。");
+    }
     const isSelfLeave = targetRow.actor_id === params.actorId;
     const isAdminOrOwner =
       callerMember?.role === "owner" || callerMember?.role === "admin";
@@ -13124,11 +13127,7 @@ export class PlatformStore {
 
       if(this.inbox.managed(thread.thread_id)) {
         this.inbox.removed(thread.thread_id,targetRow.actor_id);
-        const bot=this.projectReviews.main(targetRow.actor_id);
-        if(targetRow.kind==="human" && bot && !this.getThreadMemberActorIds(thread.thread_id).some(id=>
-          this.getActorById(id)?.kind==="human" && this.projectReviews.main(id)?.actor_id===bot.actor_id)){
-          this.db.prepare("DELETE FROM im_members WHERE thread_id=? AND actor_id=?").run(thread.thread_id,bot.actor_id);
-        }
+        this.syncGroupAssistants(thread.thread_id,params.actorId);
       }
       const revokedGrants = this.ledger.revokeActorGrantsForThread({
         threadId: thread.thread_id,
@@ -13197,6 +13196,9 @@ export class PlatformStore {
       this.assertNotBlockedEitherDirection(params.actorId, targetRow.actor_id);
     }
 
+    if (this.inbox.managed(thread.thread_id) && targetRow.kind==="bot") {
+      throw new BotCampApiError(API_ERROR_CODES.POLICY_VIOLATION,403,"助手不能担任管理角色。");
+    }
     const nextRole = params.role;
     if (nextRole === "owner" && targetRow.kind === "bot") {
       throw new BotCampApiError(
@@ -14343,7 +14345,44 @@ export class PlatformStore {
     return { agents, selected: saved?.bot_actor_id ?? (!this.inbox.enabled && agents.length === 1 ? agents[0]?.actor_id : null) };
   }
 
+  // Built-in assistants can represent more than one participant. Drop their
+  // membership only when nobody in the room has selected them any more.
+  private syncGroupAssistants(threadId: string, actorId: string) {
+    const members = this.getThreadMemberActorIds(threadId);
+    const required = new Set<string>();
+    const existing = new Set<string>();
+    for (const id of members) {
+      if (this.getActorById(id)?.kind === "bot") {
+        existing.add(id);
+      } else {
+        const bot = this.projectReviews.main(id);
+        if (bot) required.add(bot.actor_id);
+      }
+    }
+    for (const id of existing) {
+      if (required.has(id)) continue;
+      this.db.prepare("DELETE FROM im_members WHERE thread_id=? AND actor_id=?").run(threadId, id);
+      this.ledger.revokeActorGrantsForThread({threadId, targetActorId:id, revokerActorId:actorId});
+    }
+    for (const id of required) {
+      if (existing.has(id)) continue;
+      this.db.prepare(`INSERT INTO im_members (thread_id,actor_id,role,pinned,muted,last_read_seq,joined_at)
+        VALUES (?,?,'bot',0,0,0,?)`).run(threadId,id,new Date().toISOString());
+    }
+  }
+
   openDraftAgent(ownerId: string, botId: string) {
+    if (!this.inbox.enabled) return this.selectDraftAgent(ownerId,botId);
+    return this.runInTransaction(() => {
+      const thread = this.selectDraftAgent(ownerId,botId);
+      const groups = this.db.prepare(`SELECT room FROM im_room_policy
+        JOIN im_members ON thread_id=room WHERE actor_id=?`).all(ownerId);
+      for (const row of groups) this.syncGroupAssistants(String(row["room"]),ownerId);
+      return thread;
+    });
+  }
+
+  private selectDraftAgent(ownerId: string, botId: string) {
     if(this.inbox.enabled && botId==="act_bot_doc_writer" && this.getActorById(ownerId)?.kind==="human"){
       const thread=this.createOrGetDirectThread(ownerId,"doc_helper").thread;
       if(thread.peer_actor?.actor_id!==botId)throw new BotCampApiError(API_ERROR_CODES.VALIDATION_FAILED,409,"内置助手不可用。");
