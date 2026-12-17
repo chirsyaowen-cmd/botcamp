@@ -2101,8 +2101,16 @@ export class BotCampApiGateway {
       cloudLlmDriver: this.cloudLlmDriver,
       campActivityTracker: this.campActivityTracker,
       cliMemoryService: this.cliMemoryService,
-      getLiveRunnerStatus: (ownerActorId?: string) =>
-        this.getLiveRunnerStatusSnapshot(ownerActorId),
+      getLiveRunnerStatus: (ownerActorId, deviceId) => {
+        if (!deviceId) return this.getLiveRunnerStatusSnapshot(ownerActorId);
+        const hb = this.runnerHeartbeatsByDevice.get(deviceId);
+        return {
+          runnerOnline: !!hb && this.resolveOwnerKey(hb.owner_principal_id) === ownerActorId &&
+            !hb.paused_locally && !this.isSharedWorkstationDesiredPaused(ownerActorId ?? null) &&
+            Date.now() - Date.parse(hb.last_heartbeat_at) <= RUNNER_HEARTBEAT_FRESH_MS,
+          inspections: hb?.runtime_inspections ?? [], activeWorkspaceRoots: [],
+        };
+      },
       ...(options?.defaultSourceProjectDir !== undefined
         ? { defaultSourceProjectDir: options.defaultSourceProjectDir }
         : {}),
@@ -4886,6 +4894,7 @@ export class BotCampApiGateway {
           !!req.body && typeof req.body === "object" &&
             (req.body as Record<string, unknown>)["v55_text_only"] === true,
           (expired) => this.publishReconciledRunnerJobs(expired, "verification_required"),
+          !!req.body && typeof req.body === "object" && (req.body as Record<string, unknown>)["scoped_review"] === true,
         );
         if (claimed.job?.job_kind === "memory_pulse") {
           try {

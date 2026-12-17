@@ -67,7 +67,6 @@ import type {
   CliIntentStatus,
   CliMemoryHubTab,
   CliMemoryOverviewResponse,
-  CollabExecutionMode,
   MessageAttachment,
   MessageView,
   OnboardingActionKind,
@@ -100,32 +99,6 @@ import { SavedNotesQuickPicker } from "./SavedNotesQuickPicker.js";
 import { TaskReviewsPanel } from "./TaskReviewsPanel.js";
 
 const QUICK_EMOJIS = ["👍", "❤️", "🔥", "🚀", "👀"] as const;
-
-const COLLAB_MODE_OPTIONS: readonly {
-  readonly mode: CollabExecutionMode;
-  readonly shortLabel: string;
-  readonly chipLabel: string;
-  readonly description: string;
-}[] = [
-  {
-    mode: "single",
-    shortLabel: "单助手",
-    chipLabel: "单助手完成",
-    description: "一位合适的助手直接为你起草并交付成果（默认，最省用量）",
-  },
-  {
-    mode: "split_roles",
-    shortLabel: "分工完成",
-    chipLabel: "当前：分工完成 · 起草 + 核对",
-    description: "一位助手负责主笔起草，另一位助手自动核对要点与疏漏",
-  },
-  {
-    mode: "compare_two",
-    shortLabel: "比较两方案",
-    chipLabel: "当前：比较两个方案 · 约双倍用量",
-    description: "两位助手独立产出方案 A / B 供你挑选（约消耗双倍用量）",
-  },
-];
 
 function shouldCollapseTaskMessageBody(body: string): boolean {
   const trimmed = body.trim();
@@ -212,7 +185,6 @@ export interface ImStageProps {
     readonly body: string;
     readonly replyToMessageId?: string;
     readonly attachments?: readonly MessageAttachment[];
-    readonly collab_execution_mode?: CollabExecutionMode;
   }) => Promise<void>;
   readonly onReactMessage: (messageId: string, emoji: string) => void;
   readonly onTyping: (threadId: string) => void;
@@ -561,8 +533,6 @@ export function ImStage({
   const [publishingDealTaskId, setPublishingDealTaskId] = useState<
     string | null
   >(null);
-  const [collabMode, setCollabMode] = useState<CollabExecutionMode>("single");
-  const [collabMenuOpen, setCollabMenuOpen] = useState(false);
   const [hoverMoreMsgId, setHoverMoreMsgId] = useState<string | null>(null);
   useEffect(() => {
     if (!hoverMoreMsgId) return;
@@ -617,8 +587,6 @@ export function ImStage({
       setHeaderMoreOpen(false);
       setHeaderMenuTopPx(null);
       setDevHeaderOpen(false);
-      setCollabMode("single");
-      setCollabMenuOpen(false);
       setCoachOverlayVisible(false);
       setCliThreadEventFilter("all");
       setBusyCliThreadIntentId(null);
@@ -903,7 +871,6 @@ export function ImStage({
       return;
     }
     sendingRef.current = true;
-    const effectiveCollabMode = isSavedMessagesThread ? "single" : collabMode;
     setSending(true);
     try {
       const attachments = pendingUploads.map(uploadedAttachment);
@@ -913,9 +880,6 @@ export function ImStage({
         ...(clickOnly ? { reviewed_group_draft: true } : {}),
         ...(replyTarget ? { replyToMessageId: replyTarget.message_id } : {}),
         ...(attachments.length > 0 ? { attachments } : {}),
-        ...(effectiveCollabMode !== "single"
-          ? { collab_execution_mode: effectiveCollabMode }
-          : {}),
       });
       requireClick(false);
       onChangeDraft(thread.thread_id, "");
@@ -924,8 +888,6 @@ export function ImStage({
         ...prev,
         files: prev.files.filter((file) => !pendingUploads.includes(file)),
       }));
-      setCollabMode("single");
-      setCollabMenuOpen(false);
     } catch (err) {
       onNotifyError?.(
         err instanceof Error ? err.message : "消息发送失败，草稿与重试入口已保留",
@@ -1020,11 +982,7 @@ export function ImStage({
       variants[0] ??
       null;
 
-    const checkedText = (
-      task.checked_items && task.checked_items.length > 0
-        ? task.checked_items
-        : ["章节结构完整性", "核心要点核对"]
-    ).join(" · ");
+    const checkedText = task.checked_items?.join(" · ");
 
     const hasPendingConfirmations = Boolean(
       task.pending_confirmations &&
@@ -1161,10 +1119,10 @@ export function ImStage({
             </dd>
           </div>
 
-          <div className="bc-deliverable-row">
+          {checkedText && <div className="bc-deliverable-row">
             <dt className="bc-deliverable-label">已核对</dt>
             <dd className="bc-deliverable-value bc-deliverable-muted">{checkedText}</dd>
-          </div>
+          </div>}
 
           {hasPendingConfirmations ||
           (task.status === "waiting_approval" && isBlockedNonOwnerApproval) ? (
@@ -1655,10 +1613,6 @@ export function ImStage({
       setBusyCliThreadIntentId(null);
     }
   };
-
-  const selectedCollabMeta =
-    COLLAB_MODE_OPTIONS.find((opt) => opt.mode === collabMode) ??
-    COLLAB_MODE_OPTIONS[0];
 
   return (
     <main
@@ -2569,8 +2523,9 @@ export function ImStage({
                       msg.task_card.artifacts.length > 0 &&
                       msg.streaming_state !== "streaming",
                   );
+                  // The main reply can contain qualifications absent from the attached draft.
                   const collapseBodyAboveCard =
-                    hasHeroDeliverable &&
+                    hasHeroDeliverable && thread.thread_kind !== "direct" &&
                     shouldCollapseTaskMessageBody(msg.body);
                   const isBodyExpanded = expandedBodyMsgIds.has(msg.message_id);
 
@@ -3680,7 +3635,6 @@ export function ImStage({
             if ((draft || replyTarget || pendingUploads.length) &&
                 !window.confirm("群里已有未发送的草稿、引用或附件。确定替换为这版正文吗？")) return;
             setReplyTarget(null);
-            setCollabMode("single");
             onChangeUploads(() => ({ busy: false, files: [] }));
             requireClick(true);
             onChangeDraft(thread.thread_id, body);
@@ -3765,23 +3719,6 @@ export function ImStage({
                 onClick={() => setReplyTarget(null)}
               >
                 <X size={15} />
-              </button>
-            </div>
-          ) : null}
-
-          {!isSavedMessagesThread && collabMode !== "single" && selectedCollabMeta ? (
-            <div
-              className="bc-composer-mode-chip"
-              data-testid="composer-collab-active-chip"
-            >
-              <span>{selectedCollabMeta.chipLabel}</span>
-              <button
-                type="button"
-                className="bc-hover-btn"
-                title="恢复单助手默认模式"
-                onClick={() => setCollabMode("single")}
-              >
-                <X size={12} />
               </button>
             </div>
           ) : null}
@@ -3875,63 +3812,6 @@ export function ImStage({
               >
                 <Paperclip size={16} />
               </button>
-
-              {!isSavedMessagesThread ? (
-                <div className="bc-composer-mode-wrap">
-                  <button
-                    type="button"
-                    className={`bc-composer-mode-btn ${
-                      collabMode !== "single" || collabMenuOpen ? "active" : ""
-                    }`}
-                    data-testid="composer-collab-mode-btn"
-                    aria-expanded={collabMenuOpen}
-                    title="选择本次任务由一位还是多位助手配合完成"
-                    onClick={() => setCollabMenuOpen((prev) => !prev)}
-                  >
-                    <span>{selectedCollabMeta?.shortLabel ?? "单助手"}</span>
-                    <ChevronDown size={13} />
-                  </button>
-
-                  {collabMenuOpen ? (
-                    <>
-                      <div
-                        style={{ position: "fixed", inset: 0, zIndex: 80 }}
-                        onClick={() => setCollabMenuOpen(false)}
-                      />
-                      <div
-                        className="bc-composer-mode-popover"
-                        data-testid="composer-collab-mode-popover"
-                      >
-                        {COLLAB_MODE_OPTIONS.map((opt) => (
-                          <button
-                            key={opt.mode}
-                            type="button"
-                            className={`bc-composer-mode-option ${
-                              collabMode === opt.mode ? "selected" : ""
-                            }`}
-                            data-testid={`collab-option-${opt.mode}`}
-                            onClick={() => {
-                              setCollabMode(opt.mode);
-                              setCollabMenuOpen(false);
-                              textareaRef.current?.focus();
-                            }}
-                          >
-                            <div className="bc-composer-mode-opt-title">
-                              <span>{opt.shortLabel}</span>
-                              {collabMode === opt.mode ? (
-                                <Check size={14} color="var(--text-primary)" />
-                              ) : null}
-                            </div>
-                            <div className="bc-composer-mode-opt-desc">
-                              {opt.description}
-                            </div>
-                          </button>
-                        ))}
-                      </div>
-                    </>
-                  ) : null}
-                </div>
-              ) : null}
 
               {!isSavedMessagesThread ? (
                 <SavedNotesQuickPicker

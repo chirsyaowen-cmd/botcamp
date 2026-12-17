@@ -921,7 +921,7 @@ describe("Round 4 Audit Fixes (all 31 findings across r04_a, r04_b, r04_c)", () 
     });
     const groupId = (grpRes.body as { thread: { thread_id: string } }).thread.thread_id;
 
-    // Bob drafts using Alice's shared bot -> waiting_approval (authority_owner = alice)
+    // A mention no longer lets Bob run Alice's bot.
     await gw.dispatch({
       method: "POST",
       path: `/v1/platform/im/threads/${groupId}/messages`,
@@ -930,6 +930,16 @@ describe("Round 4 Audit Fixes (all 31 findings across r04_a, r04_b, r04_c)", () 
     });
     await gw.botOrchestrator.waitForIdle();
 
+    expect(gw.platformStore.listWorkspaceTasks({threadId: groupId})).toHaveLength(0);
+    // Preserve governance checks on a pre-existing shared draft.
+    const historical = gw.platformStore.createWorkspaceTask({
+      threadId: groupId, title: "群方案", goal: "起草群方案", requestedByActorId: bob.actor_id,
+      assignedBotActorId: sharedBot.actor_id, status: "running",
+    });
+    gw.platformStore.completeWorkspaceTaskDelivery({
+      taskId: historical.task_id, summary: "群方案初稿",
+      artifacts: [{filename: "draft.md", language: "markdown", content: "初稿", summary: "群方案初稿"}],
+    });
     const charlieTasksRes = await gw.dispatch({
       method: "GET",
       path: `/v1/platform/workspace/tasks?thread_id=${encodeURIComponent(groupId)}`,

@@ -1,3 +1,4 @@
+import { ProjectReviews } from "./project-review.js";
 import {initSharedState, policiesReady, rankContext} from "./storage/pg-runtime.js";
 import {isPostgres, openPostgres, pgNative, prepareHotRead, type PostgresOptions} from "./storage/postgres.js";
 import { commercialEvent, inquiryRecommendation } from "./botrank/market-commerce.js";
@@ -2168,6 +2169,8 @@ export interface RunnerBotJobView {
   readonly v55_expires_at?: string;
   readonly v55_provider?: V55Provider;
   readonly job_id: string;
+  readonly main_draft?: boolean;
+  readonly project_review?: boolean;
   readonly job_kind: RunnerBotJobKind;
   readonly task_id: string | null;
   readonly thread_id: string | null;
@@ -5443,6 +5446,7 @@ export class PlatformStore {
   readonly distribution: DistributionService;
   readonly cloudSync: CloudSyncService;
   readonly a2a: A2AKernelService;
+  readonly projectReviews: ProjectReviews;
   readonly v55Execution: V55Execution;
   private a2aRuntimeHooks: {
     readonly resolveSessionActorId?: (params: {
@@ -5536,6 +5540,7 @@ export class PlatformStore {
     if (options?.postgres) initSharedState(this.db);
     if (options?.regionConfig) this.admission = new RegionalAdmission(this.db, options.regionConfig);
     this.v55Execution = new V55Execution(this);
+    this.projectReviews = new ProjectReviews(this);
     this.ledger = new BcTaskLedger({
       db: this.db,
       runInTransaction: (fn) => this.runInTransaction(fn),
@@ -14300,20 +14305,22 @@ export class PlatformStore {
       history.unshift({ request: request.body, reply: reply.body });
       id = request.reply_to?.message_id ?? null;
     }
-    return { bot, material: message.body, history, previousId: params.previousId };
+    return { bot, material: message.body, history, previousId: params.previousId, source: params };
   }
 
-  draftBody(params: Parameters<PlatformStore["privateDraftContext"]>[0]): string {
+  draftBody(params: Parameters<PlatformStore["privateDraftContext"]>[0], version = 0): string {
     const { previousId } = this.privateDraftContext(params);
     const row = previousId ? this.prepareStmt(
       "SELECT body FROM im_messages WHERE message_id = ? AND retracted_at IS NULL",
     ).get(previousId) as { body: string } | undefined : undefined;
     const parts = row?.body.split(/(<\/?draft>)/u);
-    if (!parts || parts.length !== 5 || parts[1] !== "<draft>" || parts[3] !== "</draft>" || !parts[2]?.trim()) {
+    const selected = parts?.[version * 4 + 2]?.trim();
+    if (!parts || ![5, 9].includes(parts.length) || !Number.isInteger(version) || version < 0 || !selected ||
+        parts.some((part, index) => (index % 4 === 1 && part !== "<draft>") || (index % 4 === 3 && part !== "</draft>"))) {
       throw new BotCampApiError(API_ERROR_CODES.VALIDATION_FAILED, 400, "回复没有独立正文，请让 Agent 重新生成。");
     }
     // Neutralize actionable mentions and commands, preserving email addresses and URLs.
-    return parts[2].trim()
+    return selected
       .replace(/(^|[^\w@])@(?=[a-zA-Z0-9_]{2})/gu, "$1＠")
       .replace(/(^|\s)\/(?=[a-zA-Z0-9_\u4e00-\u9fff-])/gu, "$1／");
   }
@@ -21100,7 +21107,7 @@ export class PlatformStore {
           let updatedChecked = baseChecked.filter(
             (c) => c !== "分工起草与交叉审校完成",
           );
-          if (nextStatus === "completed" && nextVerdict !== "changes_requested") {
+          if (nextStatus === "completed" && nextVerdict === "approved") {
             updatedChecked = ["分工起草与交叉审校完成", ...updatedChecked];
           }
           nextMetaJson = JSON.stringify({
@@ -27220,6 +27227,7 @@ export class PlatformStore {
   // ─── Runner Bot Jobs Queue (`local_oar` Control Plane) ───────────────────
 
   enqueueRunnerBotJob(params: {
+    readonly mainReceipt?: string;
     readonly jobKind?: RunnerBotJobKind;
     readonly taskId?: string | null;
     readonly threadId?: string | null;
@@ -27343,6 +27351,9 @@ export class PlatformStore {
         nowIso,
       );
 
+    if (params.mainReceipt !== undefined) {
+      this.db.prepare("INSERT INTO im_main_drafts(job_id,receipt) VALUES (?,?)").run(jobId, params.mainReceipt);
+    }
     if (reviewId !== null) {
       this.db
         .prepare(
@@ -27362,6 +27373,11 @@ export class PlatformStore {
 
   getRunnerBotJob(jobId: string): RunnerBotJobView {
     const job = this.requireRunnerBotJob(jobId);
+    if ((job.status === "queued" || job.status === "claimed" || job.status === "running") &&
+        this.projectReviews.binding(job)?.valid === false) {
+      this.requestStopRunnerJob({jobId, runnerOnline: false});
+      return this.requireRunnerBotJob(jobId);
+    }
     if (job.job_kind === "v55_text" &&
         (job.status === "queued" || job.status === "claimed" || job.status === "running") &&
         !this.v55Execution.activeGrant(job)) {
@@ -27672,6 +27688,7 @@ export class PlatformStore {
     allowBotOwnerMatchForDevBootstrap = false,
     supportsV55Text = false,
     onExpired?: (jobs: ReturnType<PlatformStore["sweepExpiredRunnerJobLeases"]>) => void,
+    supportsScopedReview = true,
   ): {
     readonly job: RunnerBotJobView | null;
     readonly task: WorkspaceTaskView | null;
@@ -27833,6 +27850,19 @@ export class PlatformStore {
         const jobKind: RunnerBotJobKind = row.job_kind ?? "execute";
         let a2aClaimDeadlineAt: string | null = null;
 
+        const project = row.review_id ? this.projectReviews.binding(mapRunnerBotJobRow(row)) : null;
+        const mainDraft = row.bot_message_id && this.db.prepare("SELECT 1 FROM im_main_drafts WHERE job_id=?").get(row.job_id);
+        if ((mainDraft || project) && (!supportsScopedReview || allowBotOwnerMatchForDevBootstrap ||
+            !ownerPrincipalId || ownerPrincipalId !== row.owner_actor_id)) {
+          return { job: null, task: null, memberActorIds: null };
+        }
+        if (project) {
+          if (!project.valid) {
+            this.requestStopRunnerJob({jobId: row.job_id, runnerOnline: false});
+            continue;
+          }
+          a2aClaimDeadlineAt = project.deadline;
+        }
         const textGrant = jobKind === "v55_text"
           ? this.v55Execution.activeGrant(mapRunnerBotJobRow(row)) : null;
         if (jobKind === "v55_text") {
@@ -28158,6 +28188,8 @@ export class PlatformStore {
           }
           const claimed: RunnerBotJobView = Object.freeze({
             ...baseClaimed,
+            ...(project ? { project_review: true } : {}),
+            ...(mainDraft ? {main_draft: true} : {}),
             ...(textGrant
               ? { v55_expires_at: textGrant.expiresAt, v55_provider: textGrant.provider } : {}),
             // Strip raw bytes from input_files_json so /claim strictly exposes manifests + scoped grant
@@ -29445,6 +29477,11 @@ export class PlatformStore {
 
       // 0. Single-hop depth=1 read-only review job completion (`review_id !== null`)
       if (job.review_id) {
+        const project = this.projectReviews.binding(job);
+        if (project && (!project.valid || !params.assistantText.replace(/\[VERDICT:\w+\]/gi, "").trim() ||
+            params.artifacts?.length || params.hasSourceChanges || params.unifiedDiff)) {
+          throw new BotCampApiError(API_ERROR_CODES.POLICY_VIOLATION, 409, "授权已失效或没有有效的只读核对结果。");
+        }
         const parsed = parseReviewVerdictAndSummary(params.assistantText);
         const verdictZh =
           parsed.verdict === "approved"
@@ -29452,7 +29489,7 @@ export class PlatformStore {
             : parsed.verdict === "changes_requested"
               ? "⚠️ 建议修改"
               : "💬 复核意见";
-        commitComplete();
+        commitComplete(project?.deadline ?? null);
 
         const updatedReview = this.updateWorkspaceTaskReview({
           reviewId: job.review_id,
@@ -29780,7 +29817,9 @@ export class PlatformStore {
             )
         : null;
 
-      let cleanText = rawCleanText;
+      const draft = job.bot_message_id ? this.db.prepare("SELECT receipt FROM im_main_drafts WHERE job_id=?")
+        .get(job.job_id) as {receipt: string} | undefined : undefined;
+      let cleanText = draft?.receipt ? rawCleanText + "\n\n" + draft.receipt : rawCleanText;
       let updatedScreeningSession: ScreeningSessionView | null = null;
       if (isScreeningJob) {
         const parsedEval = parseScreeningEvalOutput(rawCleanText);

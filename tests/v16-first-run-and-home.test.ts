@@ -158,9 +158,10 @@ describe("BotCamp v1.6 + v2.0 (`v20-craft-shell` & `v20-craft-workbench`): 2-Col
     expect(appSrc).toContain("<NewTaskHomeStage");
     expect(appSrc).toContain("imHomeMode ? (");
     expect(appSrc).toContain("selectedThreadId: imHomeMode ? null : selectedThreadId");
-    expect(appSrc).toContain('["doc_helper", "data_helper"]');
-    expect(appSrc).toContain("platformApi.createGroupThread({");
-    expect(appSrc).toContain("collab_execution_mode: params.collabMode");
+    expect(appSrc).toContain("platformApi.openMainAgent()");
+    for (const name of ["FirstRunOnboardingModal", "NewTaskHomeStage", "ImStage"]) {
+      expect(read(path.join(componentsRoot, name + ".tsx"))).not.toMatch(/单助手|分工完成|比较两个方案|collabMode|collab_execution_mode/);
+    }
     expect(appSrc).toContain("onOpenGuide={() => handleOpenGuide(1)}");
     expect(appSrc).toContain("onOpenNewTaskHome={handleOpenNewTaskHome}");
     expect(appSrc).toContain('markCoachStep("openedDeliverable")');
@@ -184,7 +185,6 @@ describe("BotCamp v1.6 + v2.0 (`v20-craft-shell` & `v20-craft-workbench`): 2-Col
       'data-testid="first-run-view-showcase-btn"',
       'data-testid="first-run-submit-task-btn"',
       "data-testid={`first-run-starter-card-${String(index)}`}",
-      "data-testid={`first-run-collab-mode-${opt.mode}`}",
       'className="bc-welcome-studio-grid"',
       'className="bc-welcome-studio-main"',
       'className="bc-welcome-studio-preview"',
@@ -210,7 +210,6 @@ describe("BotCamp v1.6 + v2.0 (`v20-craft-shell` & `v20-craft-workbench`): 2-Col
       "扫码或短码配对",
       "内置产品与表格助手（小文 / 小数）",
       "免安装就绪",
-      "立即可用，支持单助手、分工完成与双方案对比",
       "跳过引导，直接进入首页",
       "下一步：试做第一件事 →",
       "挑一件小事马上试跑（点选模板或直接输入你的目标）",
@@ -226,10 +225,6 @@ describe("BotCamp v1.6 + v2.0 (`v20-craft-shell` & `v20-craft-workbench`): 2-Col
       "可划词批注的成果文档",
       "“把这段改得更简洁直接”",
       "自动生成 v2",
-      'label: "单助手"',
-      'label: "分工完成"',
-      'label: "比较两个方案"',
-      "提示：约消耗双倍用量",
       "← 上一步",
       "直接打开现成双方案成果示例 →",
       "发送并生成我的成果卡",
@@ -280,10 +275,6 @@ describe("BotCamp v1.6 + v2.0 (`v20-craft-shell` & `v20-craft-workbench`): 2-Col
       "直接拖入资料说目标，生成成果卡后可划词批注修改，满意再一键存为长期助手或定时任务",
       "例如：把这三份资料整理成一份客户能看懂的产品介绍，做成两个方案对比...",
       "<span>添加资料</span>",
-      'label: "单助手"',
-      'label: "分工完成"',
-      'label: "比较两个方案"',
-      "约双倍用量",
       "整理产品介绍",
       "竞品对比表格",
       "活动网页草稿",
@@ -363,7 +354,6 @@ describe("BotCamp v1.6 + v2.0 (`v20-craft-shell` & `v20-craft-workbench`): 2-Col
       'data-testid="open-deliverable-btn"',
       'data-testid="deliverable-process-btn"',
       'data-testid="select-variant-btn"',
-      'data-testid="composer-collab-mode-btn"',
       'data-testid="shared-bot-policy-banner"',
       "shouldRenderInlineTaskCard",
       "task.artifacts.length > 0",

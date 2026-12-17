@@ -347,6 +347,7 @@ export type ReverseMcpToolName =
   | "personal.import"
   | "personal.review"
   | "personal.pending"
+  | "personal.main_turn"
   | "personal.sync"
   | "personal.sync_prompt"
   | "personal.sync_preview"
@@ -367,6 +368,8 @@ export interface CollaborationMcpScope {
   /** Independent delegations. syncWriteKey is held by the trusted host only.
    * It can submit drafts to one inbox, never read an archive or confirm a change. */
   readonly personal?: {
+    /** An immutable, owner-specified request. No DM listing or permission changes. */
+    readonly mainTurn?: {readonly main_id: string; readonly client_message_id: string; readonly body: string};
     readonly drafts?: boolean;
     readonly pendingCount?: boolean;
     readonly syncWriteKey?: string;

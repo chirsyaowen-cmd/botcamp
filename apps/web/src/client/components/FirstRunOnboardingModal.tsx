@@ -17,7 +17,6 @@ import {
 import type { LucideIcon } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  type CollabExecutionMode,
   type LocalRuntimeInspection,
   type MessageAttachment,
 } from "../types.js";
@@ -43,11 +42,9 @@ import {
  *   "先跳过，自己逛逛 →" → 跳过
  *   "🟢 已登录就绪" · "🟡 尚未登录" · "⚪ 未检测到 / 待配对" → dot + 已就绪 / 待登录 / 未检测到
  *   "✨ 内置产品与表格助手（小文 / 小数）" · "🟢 免安装 · 已就绪" → <Sparkles /> + dot 免安装就绪
- *   "👤 默认单助手" · "🤝 分工完成" · "⚖️ 比较两个方案" → plain segmented labels
  *   "🚀 发送并生成我的成果卡" → 发送并生成我的成果卡 <ArrowRight />
  *   "欢迎来到 BotCamp · 像发消息一样把工作交给助手"
  *   "不用填命令路径、端口或模型名。系统已自动检测这台电脑上的助手，首次不安装任何工具也能直接开始："
- *   "内置产品与表格助手（小文 / 小数）" · "立即可用，支持单助手、分工完成与双方案对比"
  *   "已就绪" · "待登录" · "未检测到" · "去登录 / 配对" · "扫码或短码配对"
  *   "挑一件小事马上试跑（点选模板或直接输入你的目标）"
  *   "你的资料与一句话目标" · "已连接助手自动准备环境" · "可划词批注的成果文档"
@@ -78,7 +75,6 @@ export interface FirstRunStarter {
   readonly title: string;
   readonly description: string;
   readonly prompt: string;
-  readonly defaultMode: CollabExecutionMode;
   readonly sampleAttachments: readonly MessageAttachment[];
 }
 
@@ -87,10 +83,9 @@ export const FIRST_RUN_STARTERS: readonly FirstRunStarter[] = [
     icon: FileText,
     previewFilename: "客户产品一页纸介绍.md",
     title: "三份资料整理成客户产品介绍",
-    description: "附带 3 份示例资料，默认让两位助手各出一版方案供你挑选",
+    description: "附带 3 份示例资料，整理成一份客户能读懂的产品介绍",
     prompt:
       "把这三份资料整理成一份客户能看懂的产品介绍：开头一句话讲清价值，再列三个核心亮点、常见疑问解答和试点数据对比，做成两个方案让我挑。",
-    defaultMode: "compare_two",
     sampleAttachments: [
       {
         kind: "doc",
@@ -106,7 +101,7 @@ export const FIRST_RUN_STARTERS: readonly FirstRunStarter[] = [
         filename: "客户常见疑问.md",
         language: "markdown",
         content:
-          "# 客户常见疑问\n\n1. 数据会不会外传？——资料只在你授权的会话内使用。\n2. 需要安装什么吗？——内置助手免安装即可开始。\n3. 怎么计费？——按实际用量，比较两个方案约消耗双倍用量。\n",
+          "# 客户常见疑问\n\n1. 数据会不会外传？——资料只在你授权的会话内使用。\n2. 需要安装什么吗？——内置助手免安装即可开始。\n3. 怎么计费？——按实际用量计费。\n",
       },
       {
         kind: "file",
@@ -125,7 +120,6 @@ export const FIRST_RUN_STARTERS: readonly FirstRunStarter[] = [
     description: "产出结构化表格，支持点击任意单元格原位批注修改",
     prompt:
       "帮我生成一份我们产品与三家主要竞品的优劣势对比表，包含功能、价格、上手难度和适合客户，最后给出下季度推进建议表。",
-    defaultMode: "single",
     sampleAttachments: [],
   },
   {
@@ -135,22 +129,7 @@ export const FIRST_RUN_STARTERS: readonly FirstRunStarter[] = [
     description: "产出可交互预览单页，支持直接点选元素提修改",
     prompt:
       "帮我做一个新品内测招募活动的单页网页草稿：顶部主标题和报名按钮、三个产品亮点、活动时间线和常见问题，风格简洁明亮。",
-    defaultMode: "split_roles",
     sampleAttachments: [],
-  },
-];
-
-const FIRST_RUN_MODE_OPTIONS: readonly {
-  readonly mode: CollabExecutionMode;
-  readonly label: string;
-  readonly hint: string;
-}[] = [
-  { mode: "single", label: "单助手", hint: "一位助手直接完成，最省用量" },
-  { mode: "split_roles", label: "分工完成", hint: "一位起草、一位核对" },
-  {
-    mode: "compare_two",
-    label: "比较两个方案",
-    hint: "提示：约消耗双倍用量",
   },
 ];
 
@@ -164,17 +143,8 @@ const STEP_PILLS: readonly {
   { step: 3, index: "03", label: "点选修改" },
 ];
 
-function modeLabel(mode: CollabExecutionMode): string {
-  return mode === "compare_two"
-    ? "比较两个方案"
-    : mode === "split_roles"
-      ? "分工完成"
-      : "单助手";
-}
-
 export interface FirstRunSubmitParams {
   readonly body: string;
-  readonly collabMode: CollabExecutionMode;
   readonly title: string;
   readonly attachments: readonly MessageAttachment[];
 }
@@ -220,12 +190,10 @@ function WelcomePreviewCard({
   step,
   starter,
   sampleAttachments,
-  collabMode,
 }: {
   readonly step: FirstRunStep;
   readonly starter: FirstRunStarter | null;
   readonly sampleAttachments: readonly MessageAttachment[];
-  readonly collabMode: CollabExecutionMode;
 }) {
   if (step === 1) {
     const nodes: readonly {
@@ -282,7 +250,6 @@ function WelcomePreviewCard({
     const filename =
       starter?.previewFilename ?? "客户合作方案与报价核定单.md";
     const title = starter?.title ?? DEFAULT_COMMERCIAL_FIRST_TASK_TITLE;
-    const isCompare = collabMode === "compare_two";
     return (
       <div
         className="bc-welcome-preview-card paper"
@@ -325,19 +292,6 @@ function WelcomePreviewCard({
               {filename}
             </span>
           </span>
-          {isCompare ? (
-            <span className="bc-segmented bc-welcome-segmented" aria-label="方案切换预览">
-              <span className="bc-segmented-item active">方案 A</span>
-              <span className="bc-segmented-item">方案 B</span>
-            </span>
-          ) : (
-            <span
-              className="bc-welcome-paper-mode"
-              style={{ fontSize: "11px", color: "var(--text-muted)" }}
-            >
-              {modeLabel(collabMode)}
-            </span>
-          )}
         </div>
         <div
           className="bc-welcome-paper-body"
@@ -556,7 +510,6 @@ export function FirstRunOnboardingModal({
   const [selectedSampleAttachments, setSelectedSampleAttachments] = useState<
     readonly MessageAttachment[]
   >([]);
-  const [collabMode, setCollabMode] = useState<CollabExecutionMode>("single");
   const [submitting, setSubmitting] = useState(false);
 
   const activeStarter =
@@ -566,8 +519,8 @@ export function FirstRunOnboardingModal({
     const body = taskText.trim();
     const title = activeStarter?.title ?? (body === DEFAULT_COMMERCIAL_FIRST_TASK_PROMPT
       ? DEFAULT_COMMERCIAL_FIRST_TASK_TITLE : Array.from(body).slice(0, 18).join(""));
-    return { body, collabMode, title, attachments: selectedSampleAttachments };
-  }, [taskText, activeStarter, collabMode, selectedSampleAttachments]);
+    return { body, title, attachments: selectedSampleAttachments };
+  }, [taskText, activeStarter, selectedSampleAttachments]);
 
   useEffect(() => {
     if (open) {
@@ -927,28 +880,6 @@ export function FirstRunOnboardingModal({
                   })}
                 </div>
 
-                <div className="bc-first-run-mode-row" role="radiogroup" aria-label="协作方式">
-                  {FIRST_RUN_MODE_OPTIONS.map((opt) => (
-                    <button
-                      key={opt.mode}
-                      type="button"
-                      role="radio"
-                      aria-checked={collabMode === opt.mode}
-                      className={`bc-first-run-mode-pill ${collabMode === opt.mode ? "active" : ""}`}
-                      data-testid={`first-run-collab-mode-${opt.mode}`}
-                      title={opt.hint}
-                      onClick={() => setCollabMode(opt.mode)}
-                    >
-                      {opt.label}
-                    </button>
-                  ))}
-                  {collabMode === "compare_two" ? (
-                    <span className="bc-first-run-mode-hint">
-                      {FIRST_RUN_MODE_OPTIONS[2]?.hint}
-                    </span>
-                  ) : null}
-                </div>
-
                 <footer className="bc-first-run-footer">
                   <button
                     type="button"
@@ -1047,7 +978,6 @@ export function FirstRunOnboardingModal({
               step={step}
               starter={activeStarter}
               sampleAttachments={selectedSampleAttachments}
-              collabMode={collabMode}
             />
           </aside>
         </div>

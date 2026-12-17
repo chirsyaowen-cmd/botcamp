@@ -35,7 +35,6 @@ import { selectComposerFiles } from "../composer-uploads.js";
 import { formatCliFamilyLabel } from "../cli-memory-helpers.js";
 import type {
   ActorView,
-  CollabExecutionMode,
   CommercialCurrencyBucketView,
   CommercialRoiSummaryView,
   DraftCommercialProposalInput,
@@ -50,6 +49,7 @@ import type {
 } from "../types.js";
 import { stripMarkdownToPlainText } from "../utils.js";
 import { resolveFirstRunAssistantName } from "./FirstRunOnboardingModal.js";
+import { MainAgentSettings } from "./MainAgentSettings.js";
 import { SavedNotesQuickPicker } from "./SavedNotesQuickPicker.js";
 
 /**
@@ -60,7 +60,6 @@ import { SavedNotesQuickPicker } from "./SavedNotesQuickPicker.js";
  * concise labels instead of emoji prefixes:
  *   "◧ 侧栏" → <PanelLeft />          "🧭 首次使用引导" → <Compass /> 使用引导
  *   "📎 添加资料" → <Paperclip />      "发送开始 →" → <ArrowUp /> 发送
- *   "👤 单助手" · "🤝 分工完成" · "⚖️ 比较两个方案"  → plain segmented labels
  *   "📄 多份资料整理产品介绍" · "📊 做一份可批注对比表格" ·
  *   "🌐 生成活动落地页草稿" · "🔍 整理本周行业重点简报" → concise starter chips
  *   "📄 直接打开成果" → 打开双栏工作台    "查看对话 →" → 进入对话
@@ -71,41 +70,28 @@ import { SavedNotesQuickPicker } from "./SavedNotesQuickPicker.js";
  *   "例如：把这三份资料整理成一份客户能看懂的产品介绍，做成两个方案对比..."
  */
 
-const HOME_COLLAB_OPTIONS: readonly {
-  readonly mode: CollabExecutionMode;
-  readonly label: string;
-}[] = [
-  { mode: "single", label: "单助手" },
-  { mode: "split_roles", label: "分工完成" },
-  { mode: "compare_two", label: "比较两个方案" },
-];
-
 export const COMMERCIAL_SCENARIO_PILLS: readonly {
   readonly label: string;
   readonly icon: LucideIcon;
   readonly prompt: string;
-  readonly mode: CollabExecutionMode;
 }[] = [
   {
     label: "报价与里程碑",
     icon: ClipboardPaste,
     prompt:
       "请结合我提供的客户需求记录与业务交付标准，起草一份《客户合作方案与分项报价核定单》：包含需求范围界定、三阶段实施里程碑与周期表、分项报价与付款节点、以及不含项与验收边界红线，方便我逐行划词批注。",
-    mode: "single",
   },
   {
     label: "尽调核验表",
     icon: SearchCheck,
     prompt:
       "请基于我拖入的项目资料或供应商介绍，生成一份《关键硬门槛与风险尽调核验表》：按商业真实性、交付能力、报价与财务合理性、合规风险逐项核查，并列出需要对方补充证据的 5 个关键追问。",
-    mode: "single",
   },
   {
     label: "交付协议",
     icon: FileCheck2,
     prompt:
       "请帮我起草一份《专业服务交付与阶段验收协议草稿》：明确交付物清单、修改迭代轮次边界、阶段验收确认标准、知识产权归属与尾款结算触发条件，方便我在右侧纸面工作台逐条批注定稿。",
-    mode: "single",
   },
 ];
 
@@ -113,45 +99,39 @@ export const HOME_QUICK_STARTERS: readonly {
   readonly label: string;
   readonly icon: LucideIcon;
   readonly prompt: string;
-  readonly mode: CollabExecutionMode;
 }[] = [
   {
     label: "整理产品介绍",
     icon: FileText,
     prompt:
       "把我拖进来的几份资料整理成一份客户能看懂的产品介绍，开头一句话讲清价值，再列三个核心亮点和常见疑问解答。",
-    mode: "compare_two",
   },
   {
     label: "竞品对比表格",
     icon: Table2,
     prompt:
       "帮我做一份我们产品与主要竞品的对比表格，包含功能、价格、上手难度和适合客户，方便我逐格批注修改。",
-    mode: "single",
   },
   {
     label: "活动网页草稿",
     icon: Layout,
     prompt:
       "帮我生成一个新品内测活动的落地页草稿：主标题、报名按钮、三个亮点、活动时间线和常见问题。",
-    mode: "split_roles",
   },
   {
     label: "每周行业简报",
     icon: Compass,
     prompt:
       "帮我整理一份本周行业重点简报：列出 5 条最值得关注的动态，每条一句话说明对我们有什么影响。",
-    mode: "single",
   },
 ];
 
 export interface HomeStartTaskParams {
   readonly body: string;
-  readonly collabMode: CollabExecutionMode;
   readonly files: readonly File[];
 }
 
-const emptyTask: HomeStartTaskParams = { body: "", collabMode: "single", files: [] };
+const emptyTask: HomeStartTaskParams = { body: "", files: [] };
 
 export interface NewTaskHomeStageProps {
   readonly me: ActorView | null;
@@ -464,7 +444,7 @@ export function NewTaskHomeStage({
   onInspectTask,
   onNotifyToast,
 }: NewTaskHomeStageProps) {
-  const { body: text, collabMode, files } = draft ?? emptyTask;
+  const { body: text, files } = draft ?? emptyTask;
   const updateDraft = (patch: Partial<HomeStartTaskParams>) =>
     onDraftChange({ ...(draft ?? emptyTask), ...patch });
   const [dragging, setDragging] = useState(false);
@@ -507,13 +487,11 @@ export function NewTaskHomeStage({
 
   const fillComposerPrompt = (
     promptText: string,
-    nextMode?: CollabExecutionMode,
   ): void => {
     const current = text.trim();
     updateDraft({
       body: !current || current === promptText.trim() || KNOWN_PRESET_PROMPTS.has(current)
         ? promptText : `${text.trimEnd()}\n\n${promptText}`,
-      collabMode: nextMode ?? collabMode,
     });
     window.requestAnimationFrame(() => textareaRef.current?.focus());
   };
@@ -525,7 +503,6 @@ export function NewTaskHomeStage({
     try {
       await onStartTask({
         body: body || "请帮我整理这些资料，生成一份可直接阅读与批注的成果。",
-        collabMode,
         files,
       });
     } catch {
@@ -968,6 +945,7 @@ export function NewTaskHomeStage({
               <span className="bc-home-account-pill-label">切换账号</span>
             </button>
           ) : null}
+          <MainAgentSettings key={me?.actor_id} />
           <button
             type="button"
             className={`bc-home-status-pill ${runnerOnline ? "online" : ""}`}
@@ -1013,8 +991,8 @@ export function NewTaskHomeStage({
                 </div>
                 <span className="bc-wedge-badge bc-wedge-badge--cli">
                   {runnerOnline && readyRuntimeLabels.length > 0
-                    ? `本机 CLI 协同 (${readyRuntimeLabels.slice(0, 2).join(" / ")})`
-                    : "内置助手 · 规则与模板"}
+                    ? `电脑已连接 (${readyRuntimeLabels.slice(0, 2).join(" / ")})`
+                    : "主 Agent 私聊"}
                 </span>
               </div>
 
@@ -1024,7 +1002,7 @@ export function NewTaskHomeStage({
                     key={pill.label}
                     type="button"
                     className="bc-wedge-scenario-pill"
-                    onClick={() => fillComposerPrompt(pill.prompt, pill.mode)}
+                    onClick={() => fillComposerPrompt(pill.prompt)}
                   >
                     <pill.icon size={15} aria-hidden="true" /> {pill.label}
                   </button>
@@ -1101,25 +1079,7 @@ export function NewTaskHomeStage({
                       window.requestAnimationFrame(() => textareaRef.current?.focus());
                     }}
                   />
-                  <div className="bc-home-mode-pills" role="radiogroup" aria-label="协作方式">
-                    {HOME_COLLAB_OPTIONS.map((opt) => (
-                      <button
-                        key={opt.mode}
-                        type="button"
-                        role="radio"
-                        aria-checked={collabMode === opt.mode}
-                        className={`bc-home-mode-pill ${collabMode === opt.mode ? "active" : ""}`}
-                        data-testid={`home-collab-mode-${opt.mode}`}
-                        onClick={() => updateDraft({ collabMode: opt.mode })}
-                      >
-                        {opt.label}
-                      </button>
-                    ))}
-                  </div>
-                  {collabMode === "compare_two" ? (
-                    <span className="bc-home-mode-hint">约双倍用量</span>
-                  ) : null}
-                  {draft && (text || files.length > 0 || collabMode !== "single") && (
+                  {draft && (text || files.length > 0) && (
                     <button type="button" className="bc-home-attach-btn" disabled={sending}
                       onClick={() => onDraftChange(null)}>清空草稿</button>
                   )}
@@ -1148,7 +1108,7 @@ export function NewTaskHomeStage({
                         type="button"
                         className="bc-home-quick-chip"
                         onClick={() =>
-                          fillComposerPrompt(starter.prompt, starter.mode)
+                          fillComposerPrompt(starter.prompt)
                         }
                       >
                         <Icon size={13} strokeWidth={1.75} aria-hidden="true" />

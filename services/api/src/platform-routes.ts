@@ -78,6 +78,7 @@ import {
   isValidFeedbackKind,
   isValidLedgerTaskState,
   isValidResourceDomain,
+  normalizeAndValidateSourceProjectDir,
   parseArtifactAnnotations,
   resolveTruthfulConnectionState,
   validateAndNormalizeSlashCommands,
@@ -3834,6 +3835,32 @@ export async function handlePlatformRoute(
     };
   }
 
+  if (pathname === "/v1/platform/im/main-agent" && method === "POST") {
+    const bot = ctx.store.projectReviews.main(me.actor_id);
+    if (me.kind !== "human" || !bot) {
+      throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403, "请先在设置中选择可用的主 Agent。");
+    }
+    return { status: 200, body: { thread: ctx.store.createOrGetDirectThread(me.actor_id, bot.handle).thread } };
+  }
+
+  if (pathname === "/v1/platform/im/project-reviews" && (method === "GET" || method === "POST")) {
+    const token = resolvePlatformSessionToken({method, headers, bearerToken, searchParams});
+    if (me.kind !== "human" || searchParams.size || !token || ctx.store.resolveActorBySessionToken(token)?.actor_id !== me.actor_id) {
+      throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403, "请使用本人登录会话管理项目授权。");
+    }
+    const service = ctx.store.projectReviews;
+    if (method === "POST") {
+      assertJsonContentTypeForAuth(headers, req.rawBody);
+      const input = asObject(req.body);
+      const field = (key: string) => asOptionalString(input[key])?.trim() ?? "";
+      if (input["action"] === "revoke") service.revoke(me.actor_id, field("grant_id"));
+      else if (input["action"] === "grant") service.set(me.actor_id, field("main_id"), field("bot_id"),
+        field("device_id"), normalizeAndValidateSourceProjectDir(field("directory")) ?? "", field("expires_at"));
+      else throw new BotCampApiError(API_ERROR_CODES.VALIDATION_FAILED, 400, "未知的授权操作。");
+    }
+    return { status: 200, body: service.settings(me.actor_id) };
+  }
+
   if (pathname === "/v1/platform/im/draft-agent") {
     if (method === "GET") return { status: 200, body: ctx.store.draftAgents(me.actor_id) };
     if (method === "POST") {
@@ -3852,14 +3879,25 @@ export async function handlePlatformRoute(
       sourceUpdatedAt: asOptionalString(input["source_updated_at"]) ?? "",
       botId: asOptionalString(input["bot_actor_id"]) ?? "",
       previousId: asOptionalString(input["reply_id"]) ?? null,
-    });
+    }, input["version"] === undefined ? 0 : Number(input["version"]));
     return { status: 200, body: { body } };
   }
 
   const threadMessagesMatch =
     /^\/v1\/platform\/im\/threads\/([^/]+)\/messages$/.exec(pathname);
-  if (threadMessagesMatch) {
-    const threadId = decodeSegment(threadMessagesMatch[1]);
+  const mainTurn = pathname === "/v1/platform/im/main-agent/turn" && method === "POST";
+  if (threadMessagesMatch || mainTurn) {
+    const main = mainTurn ? ctx.store.projectReviews.main(me.actor_id) : null;
+    if (mainTurn) {
+      const input = asObject(req.body);
+      if (!main || me.kind !== "human" || main.actor_id !== input["main_id"] ||
+          !asOptionalString(input["client_message_id"])?.trim() || !asOptionalString(input["body"])?.trim() ||
+          Object.keys(input).some(k => !["main_id", "client_message_id", "body"].includes(k))) {
+        throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403, "请核对主 Agent 和消息内容。");
+      }
+    }
+    const threadId = main ? ctx.store.createOrGetDirectThread(me.actor_id, main.handle).thread.thread_id
+      : decodeSegment(threadMessagesMatch?.[1] ?? "");
 
     if (method === "GET") {
       const rawLimit = searchParams.get("limit");
@@ -3918,6 +3956,13 @@ export async function handlePlatformRoute(
         headerIdempotencyKey ?? bodyIdempotencyKey ?? bodyClientMsgId;
       const clientMessageId = bodyClientMsgId ?? effectiveIdempotencyKey;
 
+      if (payload["main_agent"] === true) {
+        const current = ctx.store.projectReviews.main(me.actor_id);
+        const thread = ctx.store.getThreadSummaryForActor(threadId, me.actor_id);
+        if (!current || thread.thread_kind !== "direct" || thread.peer_actor?.actor_id !== current.actor_id) {
+          throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403, "主 Agent 已变更，请重新发起任务。");
+        }
+      }
       const reviewed = payload["reviewed_group_draft"] === true;
       if (reviewed && (me.kind !== "human" || payload["private_draft"] !== undefined ||
           ctx.store.getThreadSummaryForActor(threadId, me.actor_id).thread_kind !== "group")) {
@@ -4020,6 +4065,11 @@ export async function handlePlatformRoute(
         return res;
       };
 
+      if (main) {
+        // Store-level client_message_id binds retries to the original sender, DM and content.
+        const sent = executeSendMessageCore();
+        return {status: 200, body: ctx.store.projectReviews.reply(me.actor_id, main.actor_id, sent.message)};
+      }
       if (effectiveIdempotencyKey !== null) {
         let executedFresh: ReturnType<typeof executeSendMessageCore> | null =
           null;
@@ -7139,14 +7189,7 @@ export async function handlePlatformRoute(
     const explicitBotHandle =
       asOptionalString(payload["assigned_bot_handle"])?.trim().replace(/^@+/, "") ||
       asOptionalString(payload["bot_handle"])?.trim().replace(/^@+/, "");
-    const defaultBotHandle =
-      ctx.store.resolveActorByHandle("agy_coder")?.handle ??
-      ctx.store
-        .listBotActors()
-        .find((b) => b.owner_handle === me.handle)?.handle ??
-      ctx.store.resolveActorByHandle("doc_helper")?.handle ??
-      ctx.store.listBotActors()[0]?.handle ??
-      "agy_coder";
+    const defaultBotHandle = ctx.store.projectReviews.main(me.actor_id)?.handle ?? "";
     const rawBotHandle = explicitBotHandle || defaultBotHandle;
     const botActor = ctx.store.resolveActorByHandle(rawBotHandle);
     if (!botActor) {
@@ -7162,6 +7205,10 @@ export async function handlePlatformRoute(
         400,
         `Assigned actor "@${botActor.handle}" is a human account, not a Bot.`,
       );
+    }
+    const assignedOwner = ctx.store.getBotOwnerActorId(botActor.actor_id);
+    if (assignedOwner && assignedOwner !== me.actor_id) {
+      throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403, "不能调用他人的助手。");
     }
     if (ctx.store.isBlockedEitherDirection(me.actor_id, botActor.actor_id)) {
       throw new BotCampApiError(

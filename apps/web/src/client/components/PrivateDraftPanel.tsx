@@ -132,7 +132,7 @@ export function PrivateDraftPanel({ source, title, messages, onClose, onOpen, on
 
   async function direct() {
     if (dm) return dm;
-    const { thread } = await timed(platformApi.openDraftAgent(bot));
+    const { thread } = await timed(platformApi.openMainAgent());
     if (thread.thread_kind !== "direct" || !thread.members.some(m => m.actor_id === bot)) {
       throw new Error("无法确认私聊对象");
     }
@@ -177,11 +177,7 @@ export function PrivateDraftPanel({ source, title, messages, onClose, onOpen, on
       <button aria-label="收起私密面板" onClick={onClose}><X size={16} /></button>
     </header>
     <blockquote><b>{source.sender.display_name} · {title}</b>{source.body}</blockquote>
-    {agents && agents.length > 0 && <select aria-label="主 Agent" value={bot}
-      disabled={busy || Boolean(dm)} onChange={e => setBot(e.target.value)}>
-      <option value="" disabled>选择我的主 Agent</option>
-      {agents.map(a => <option key={a.actor_id} value={a.actor_id}>{a.display_name} · @{a.handle}</option>)}
-    </select>}
+    {agents && agents.length > 0 && !bot && <span>请先在新任务页的「主 Agent 设置」中指定主 Agent。</span>}
     {!agents && !error && <span>加载中…</span>}
     {agents?.length === 0 && <span>请先在通讯录中连接本人的云端或本机助手。</span>}
     <div ref={log} role="log">
@@ -190,12 +186,13 @@ export function PrivateDraftPanel({ source, title, messages, onClose, onOpen, on
         return <article key={t.id}>
           <b>我</b> {t.body}
           {reply && <p><b>我的 Agent</b>{"\n"}{reply.body}</p>}
-          {reply?.streaming_state === "final" && <button disabled={busy} onClick={() => void run(async () => {
+          {reply?.streaming_state === "final" && (reply.body.split("<draft>").length > 2 ? [0, 1] : [0])
+            .map(version => <button key={version} disabled={busy} onClick={() => void run(async () => {
             const result = await timed(platformApi.draftBody(dm, {
-              ...reference, forwarded_message_id: source.message_id, reply_id: reply.message_id,
+              ...reference, forwarded_message_id: source.message_id, reply_id: reply.message_id, version,
             }));
             if (alive.current) adopt.current(result.body);
-          })}>放入群草稿</button>}
+          })}>{reply.body.split("<draft>").length > 2 ? `第${version + 1}版放入群草稿` : "放入群草稿"}</button>)}
         </article>;
       })}
     </div>

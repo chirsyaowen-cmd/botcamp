@@ -196,8 +196,6 @@ describe("BotCamp v1.5 + v2.0 Crafted UI (`v20-craft-workbench`): Shared home th
       'data-testid="revise-task-btn"',
       'data-testid="deliverable-process-btn"',
       'data-testid="select-variant-btn"',
-      'data-testid="composer-collab-mode-btn"',
-      'data-testid="composer-collab-mode-popover"',
     ]) {
       expect(imSrc, `Missing ${anchor} in ImStage.tsx`).toContain(anchor);
     }
@@ -210,6 +208,8 @@ describe("BotCamp v1.5 + v2.0 Crafted UI (`v20-craft-workbench`): Shared home th
     expect(imSrc).toContain("更多与习惯");
     expect(imSrc).toContain("交付文件");
     expect(imSrc).toContain("已核对");
+    expect(imSrc).not.toContain('["章节结构完整性", "核心要点核对"]');
+    expect(imSrc).toContain('hasHeroDeliverable && thread.thread_kind !== "direct"');
     expect(imSrc).toContain("待你确认");
     expect(imSrc).toContain("查看完整说明 ▾");
     expect(imSrc).toContain("firstCleanParagraph");
@@ -219,14 +219,8 @@ describe("BotCamp v1.5 + v2.0 Crafted UI (`v20-craft-workbench`): Shared home th
     expect(imSrc).not.toContain("<span>工作台产物</span>");
     expect(imSrc).not.toContain("<Code2");
 
-    // Clean emoji-free collaboration mode options & warm human placeholder
-    expect(imSrc).toContain('shortLabel: "单助手"');
-    expect(imSrc).toContain('shortLabel: "分工完成"');
-    expect(imSrc).toContain('shortLabel: "比较两方案"');
+    expect(imSrc).not.toMatch(/composer-collab|COLLAB_MODE_OPTIONS|collab_execution_mode/);
     expect(imSrc).toContain("<ArrowUp");
-    expect(imSrc).toContain(
-      "两位助手独立产出方案 A / B 供你挑选（约消耗双倍用量）",
-    );
     expect(imSrc).toContain(
       "拖入资料，或直接说想做什么（如：整理成客户能看懂的产品介绍）...",
     );

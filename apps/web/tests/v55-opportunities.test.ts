@@ -771,7 +771,7 @@ describe("V55 — mounted client state", () => {
         return typeof regionAvailable === "function" ? regionAvailable() : Response.json({ region: null });
       }
       if (offline && path === "/v1/platform/ai/providers") return Response.json({ items: [] });
-      if (path === "/v1/platform/im/threads" && init?.method === "POST") {
+      if (path === "/v1/platform/im/main-agent" && init?.method === "POST") {
         return Response.json({ thread: { thread_id: "new-task" } });
       }
       if (path === "/v1/platform/im/threads/new-task/messages" && init?.method === "POST") {
@@ -888,22 +888,40 @@ describe("V55 — mounted client state", () => {
     await view.click("登录其他账号");
     expect(view.find("button", "已有账号登录")).toBeDefined();
   });
+  it("keeps project access in settings and revokes only the displayed grant", async () => {
+    const view = await openApp();
+    await authenticate(view, "login");
+    await view.click("rail-im");
+    const main = {...me, kind: "bot" as const, actor_id: "writer"};
+    vi.spyOn(platformApi, "draftAgents").mockResolvedValue({agents: [main], selected: main.actor_id});
+    const data = {main, bots: [{actor_id: "codex", display_name: "Codex", oar_runtime_family: "codex"}],
+      devices: [{device_id:"pc", device_label:"电脑",online:true}], scopes: []};
+    const settings = vi.spyOn(platformApi, "projectReviews").mockResolvedValueOnce({...data, scopes: [
+      {grant_id:"g1", task_id:null, bot_id:"codex", device_id:"pc", directory:"/work/product", expires_at:at(0)},
+    ]}).mockResolvedValue(data);
+    expect(view.find("div", "home-composer-card").nodes().some(n => n.tagName === "SELECT")).toBe(false);
+    await view.click("主 Agent 设置");
+    expect(view.find("div", "/work/product")).toBeDefined();
+    await view.click("撤销授权");
+    expect(settings).toHaveBeenLastCalledWith({action:"revoke", grant_id:"g1"});
+    expect(view.nodes().some(n => n.textContent === "/work/product")).toBe(false);
+  });
+
   it("clears the submitted draft on acknowledgement even if subsequent reads fail", async () => {
     const view = await openApp();
     await authenticate(view, "login");
     await view.click("rail-im");
     const text = view.find("textarea", "home-composer-input");
+    expect(view.nodes().some(n => n.attributes["data-testid"]?.startsWith("home-collab-mode"))).toBe(false);
     text.value = "已发出的任务";
     await view.emit("input", text);
-    await view.click("home-collab-mode-split_roles");
     await view.click("home-composer-send-btn");
     expect(fetch).toHaveBeenCalledWith("/v1/platform/im/threads/new-task/messages",
-      expect.objectContaining({ body: expect.stringContaining("split_roles") }));
+      expect.objectContaining({ body: expect.not.stringContaining("collab_execution_mode") }));
     await view.click("sidebar-new-task-home-btn");
     expect(view.find("textarea", "home-composer-input").value).toBe("");
-    expect(view.find("button", "home-collab-mode-single").attributes["aria-checked"]).toBe("true");
   });
-  it("drops the previous actor's project route, body, mode and pending file on account switch", async () => {
+  it("drops the previous actor's project route, body and pending file on account switch", async () => {
     const view = await openApp();
     await authenticate(view, "login");
     vi.mocked(v55Api.links).mockResolvedValue([{ ...project, needsAction: false }]);
@@ -912,7 +930,6 @@ describe("V55 — mounted client state", () => {
     const text = view.find("textarea", "home-composer-input");
     text.value = "上个账号的草稿";
     await view.emit("input", text);
-    await view.click("home-collab-mode-split_roles");
     const file = new File(["private"], "私人文件.txt");
     await view.emit("change", Object.assign(view.find("div", "home-composer-card").find("input"), { files: [file] }));
     const reading = Promise.withResolvers<string>();
@@ -935,7 +952,6 @@ describe("V55 — mounted client state", () => {
     expect(view.find("h1", "今天可以一起做什么？")).toBeDefined();
     await view.click("rail-im");
     expect(view.find("textarea", "home-composer-input").value).toBe("");
-    expect(view.find("button", "home-collab-mode-single").attributes["aria-checked"]).toBe("true");
     expect(view.nodes().some((node) => node.textContent === file.name)).toBe(false);
   });
   let receiveChange: () => void;
@@ -1183,7 +1199,6 @@ describe("V55 — mounted client state", () => {
     const text = view.find("textarea", "home-composer-input");
     text.value = "第一行\n第二行";
     await view.emit("input", text);
-    await view.click("home-collab-mode-compare_two");
     const picker = Object.assign(view.find("div", "home-composer-card").find("input"), { files: [file] });
     await view.emit("change", picker);
     await view.click("rail-plaza");
@@ -1191,13 +1206,11 @@ describe("V55 — mounted client state", () => {
     await view.click("rail-im");
     expect(view.children[0]?.attributes["data-mobile-im-view"]).toBe("chat");
     expect(view.find("textarea", "home-composer-input").value).toBe("第一行\n第二行");
-    expect(view.find("button", "home-collab-mode-compare_two").attributes["aria-checked"]).toBe("true");
     await view.click("home-composer-send-btn");
     expect(read.mock.calls[0]?.[0]).toBe(file);
     expect(view.find("span", file.name)).toBeDefined();
     await view.click("清空草稿");
     expect(view.find("textarea", "home-composer-input").value).toBe("");
-    expect(view.find("button", "home-collab-mode-single").attributes["aria-checked"]).toBe("true");
     expect(view.nodes().some((node) => node.textContent === file.name)).toBe(false);
   });
 
@@ -1255,10 +1268,10 @@ describe("V55 — mounted client state", () => {
     upload_id: "upload-id", filename: "明细.txt", byte_length: 3, mime_type: "text/plain", sha256: "hash",
     is_image: false, url: "/attachment", thread_id: null, created_at: at(0),
   } as const;
-  it("stages the complete upload before creating a new group, then reuses it on a send retry", async () => {
+  it("stages the complete upload before opening the main DM, then reuses it on a send retry", async () => {
     const view = await openApp();
     await authenticate(view, "login");
-    const create = vi.spyOn(platformApi, "createGroupThread").mockRejectedValueOnce(new Error("建群回包丢失"));
+    const create = vi.spyOn(platformApi, "openMainAgent").mockRejectedValueOnce(new Error("私聊回包丢失"));
     const send = vi.spyOn(platformApi, "sendMessage").mockRejectedValueOnce(new Error("中断"));
     const read = vi.spyOn(clientUtils, "readFileAsBase64").mockResolvedValue("YWJj");
     const put = vi.spyOn(platformApi, "uploadFile")
@@ -1279,7 +1292,6 @@ describe("V55 — mounted client state", () => {
     await view.click("home-composer-send-btn");
     await view.click("home-composer-send-btn");
     expect(create).toHaveBeenCalledTimes(2);
-    expect(create.mock.calls[0]?.[0].client_thread_id).toBeTruthy();
     expect(create.mock.calls[0]).toEqual(create.mock.calls[1]);
     expect(put).toHaveBeenCalledTimes(2);
     expect(send).toHaveBeenCalledTimes(2);

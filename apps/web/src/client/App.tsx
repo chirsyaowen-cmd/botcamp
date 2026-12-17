@@ -74,7 +74,6 @@ import type {
   CliMemoryHubTab,
   CliMemoryOverviewResponse,
   CloudSyncStatusView,
-  CollabExecutionMode,
   CommercialRoiSummaryView,
   ContentModality,
   CreateCircleRequest,
@@ -180,7 +179,6 @@ function markFirstRunDone(): void {
 }
 
 const SHOWCASE_THREAD_ID = "thr_v15_product_showcase";
-const NEW_TASK_HELPER_HANDLES: readonly string[] = ["doc_helper", "data_helper"];
 
 // Only a local demo server can opt in. Share concurrent boot requests and
 // remember a permission denial for the lifetime of this server connection.
@@ -208,16 +206,6 @@ const INACTIVE_COACH_STATE: OnboardingCoachState = {
   revisedOrAdopted: false,
   savedHabit: false,
 };
-
-function deriveNewTaskTitle(body: string, fallback: string): string {
-  const firstLine = body
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .find((l) => l.length > 0);
-  const base = (firstLine ?? fallback).replace(/^[：:，,。.\s]+/, "");
-  const short = base.length > 18 ? `${base.slice(0, 18)}…` : base;
-  return short || fallback;
-}
 
 function isMobileViewportNow(): boolean {
   if (typeof window === "undefined") return false;
@@ -268,7 +256,6 @@ function isTyperActiveNow(typer: ActiveTyper, nowMs: number): boolean {
 
 interface StartTaskParams {
   readonly body: string;
-  readonly collabMode: CollabExecutionMode;
   readonly title?: string;
   readonly attachments?: readonly MessageAttachment[];
   readonly files?: readonly File[];
@@ -4817,7 +4804,6 @@ export function App() {
     const dueDiligencePrompt = `尽调评估：《${headline}》（作者 @${post.author.handle}${originText}）—— 请梳理核心条件、潜在风险盲点，并给出一份可直接发给对方的追问核实清单。\n\n原帖内容摘录：\n${post.body.slice(0, 480)}`;
     void handleStartNewTaskThread({
       body: dueDiligencePrompt,
-      collabMode: "single",
       title: `尽调：${headline}`,
     }).then((threadId) => {
       if (threadId) showToast("已创建尽调评估任务，助手正在生成核实清单");
@@ -4870,8 +4856,8 @@ export function App() {
     readonly body: string;
     readonly replyToMessageId?: string;
     readonly attachments?: readonly MessageView["attachments"][number][];
-    readonly collab_execution_mode?: CollabExecutionMode;
     readonly reuseLocalId?: string;
+    readonly main_agent?: boolean;
     readonly reviewed_group_draft?: boolean;
   }): Promise<void> => {
     const senderActor = meRef.current;
@@ -4897,6 +4883,7 @@ export function App() {
       `local_${String(Date.now())}_${Math.random().toString(36).slice(2, 8)}`;
     const optimisticEntry: LocalOutboundMessage = {
       local_id: localId,
+      ...(params.main_agent ? { main_agent: true } : {}),
       ...(params.reviewed_group_draft ? { reviewed_group_draft: true } : {}),
       thread_id: params.threadId,
       sender_handle: senderHandle,
@@ -4918,14 +4905,12 @@ export function App() {
       const res = await platformApi.sendMessage(params.threadId, {
         body: params.body,
         client_message_id: localId,
+        ...(params.main_agent ? { main_agent: true } : {}),
         ...(params.reviewed_group_draft ? { reviewed_group_draft: true } : {}),
         ...(params.replyToMessageId
           ? { reply_to_message_id: params.replyToMessageId }
           : {}),
         ...(params.attachments ? { attachments: params.attachments } : {}),
-        ...(params.collab_execution_mode
-          ? { collab_execution_mode: params.collab_execution_mode }
-          : {}),
       });
       setLocalOutboundByThread((prev) => ({
         ...prev,
@@ -4991,6 +4976,7 @@ export function App() {
         : {}),
       ...(localMsg.attachments ? { attachments: localMsg.attachments } : {}),
       reuseLocalId: localMsg.local_id,
+      ...(localMsg.main_agent ? { main_agent: true } : {}),
       ...(localMsg.reviewed_group_draft ? { reviewed_group_draft: true } : {}),
     });
   };
@@ -5066,13 +5052,7 @@ export function App() {
         attempt.uploads.push(uploadedAttachment(up));
       }
       if (!attempt.threadId) {
-        const res = await platformApi.createGroupThread({
-          client_thread_id: attempt.messageId,
-          title: deriveNewTaskTitle(params.title ?? params.body, "新任务"),
-          description: "由「开始新任务」创建：内置助手协作完成并交付可批注成果卡",
-          member_handles: NEW_TASK_HELPER_HANDLES,
-          avatar_emoji: "📝",
-        });
+        const res = await platformApi.openMainAgent();
         if (sessionGenerationRef.current !== taskGen) return null;
         attempt.threadId = res.thread.thread_id;
       }
@@ -5082,10 +5062,8 @@ export function App() {
         threadId,
         body: params.body,
         reuseLocalId: attempt.messageId,
+        main_agent: true,
         ...(attachments.length > 0 ? { attachments } : {}),
-        ...(params.collabMode !== "single"
-          ? { collab_execution_mode: params.collabMode }
-          : {}),
       });
     } catch (err) {
       if (sessionGenerationRef.current !== taskGen) return null;
