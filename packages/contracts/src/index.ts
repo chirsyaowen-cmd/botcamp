@@ -64,3 +64,4 @@ export * from "./memory-sync-bridge.js";
 export { draftByline, draftSelection, draftReviewIntent, type DraftSource, type DraftActivity, type DraftContribution } from "./draft-activity.js";
 export * from "./collaboration-suggestion.js";
 export * from "./agent-timing.js";
+export { extract as extractStyles, learn as learnStyle, mergeStyle, type StyleDecision } from "./specialist-learning.js";

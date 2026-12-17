@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { redactSensitiveDiagnostics } from "@botcamp/agent-adapter";
 import { API_ERROR_CODES, BotCampApiError, type V55Provider } from "@botcamp/contracts";
@@ -215,6 +215,27 @@ export class V55Execution {
     });
   }
 
+  // A private turn is valid only while the caller still holds the live
+  // authorization. A process restart therefore invalidates even queued work.
+  private readonly privateTurns = new Map<string, () => boolean>();
+
+  enqueuePrivateTurn(input: Target & {prompt: string; expiresAt: string}, allowed: () => boolean) {
+    if (!allowed()) throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403, "授权已失效。");
+    const jobId = this.enqueue({...input, executionKey: "private-turn:" + randomUUID()});
+    this.privateTurns.set(jobId, allowed);
+    return {
+      jobId,
+      close: () => {
+        this.privateTurns.delete(jobId);
+        this.cancel(jobId);
+        // The caller stores only the final, authorized draft. Never leave a
+        // second copy of the assistant's instructions in the runner log.
+        this.db.prepare("UPDATE runner_bot_jobs SET prompt = '' WHERE job_id = ?").run(jobId);
+        this.db.prepare("UPDATE v55_execution_jobs SET output_text = NULL WHERE job_id = ?").run(jobId);
+      },
+    };
+  }
+
   private binding(jobId: string) {
     return this.db.prepare("SELECT * FROM v55_execution_jobs WHERE job_id = ?")
       .get(jobId) as unknown as Binding | undefined;
@@ -223,6 +244,7 @@ export class V55Execution {
   /** Check again on claim and receipt. A changed runtime, revoked device or stale snapshot invalidates the step. */
   activeGrant(job: RunnerBotJobView) {
     const bound = this.binding(job.job_id);
+    if (bound?.execution_key.startsWith("private-turn:") && !this.privateTurns.get(job.job_id)?.()) return null;
     if (!bound || bound.canceled_at || !(Date.parse(bound.expires_at) > Date.now()) ||
         job.job_kind !== "v55_text" || !job.owner_actor_id || !job.target_device_id ||
         (job.claimed_by_device_id && job.claimed_by_device_id !== job.target_device_id) ||

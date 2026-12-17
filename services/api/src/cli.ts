@@ -488,7 +488,7 @@ async function collabCommand(args: readonly string[], stdinFd: number) {
     review: "collab review-consent --api-url URL --json '{\"action\":\"allow\",\"consent_id\":\"…\",\"limit_reads\":3}' (owner only, decline or revoke without limit_reads)",
     compare: 'collab compare-drafts --api-url URL --json \'{"task_id":"…","from_artifact_id":"…","to_artifact_id":"…"}\'',
     publish: "collab publish-confirmed --api-url URL --json - (human-approved author_actor_id, client_post_id, body, confirmed:true and draft_source:null or {task_id,artifact_id,revision,content}; retry unchanged)",
-    actions: ["home", "review-consent", "main", "compare-drafts", "publish-confirmed", ...collabActions, "shelf","personal","mobile-notify"],
+    actions: ["home", "review-consent", "main", "specialists", "compare-drafts", "publish-confirmed", ...collabActions, "shelf","personal","mobile-notify"],
     privateTask: "For main, add task_title to start a task. To continue, pass the returned thread_id as task_thread_id with a new client_message_id. Pass a prior draft_message_id as reply_to_message_id to refer to that version. For a selected passage add draft_source {task_id,revision,expected_revision,artifact_id,selection:{start,text}} (UTF-16 offset).",
     regional: "collab region --help",
     circles: "collab circle --help",
@@ -512,7 +512,7 @@ async function collabCommand(args: readonly string[], stdinFd: number) {
   const apiUrl = values["api-url"]?.trim().replace(/\/+$/, "");
   const file = values["shelf-file"]?.trim();
   const token = (values.token ?? process.env["BOTCAMP_SESSION_TOKEN"])?.trim();
-  if (!action || !(regional ? [...regionalReads,...regionActions] : ["home","main","compare-drafts","publish-confirmed","review-consent","shelf","circle","botrank","personal","mobile-notify",...collabActions]).includes(action)) invalidCli("Unknown action. See collab --help.");
+  if (!action || !(regional ? [...regionalReads,...regionActions] : ["home","main","specialists","compare-drafts","publish-confirmed","review-consent","shelf","circle","botrank","personal","mobile-notify",...collabActions]).includes(action)) invalidCli("Unknown action. See collab --help.");
   if ([apiUrl, dbPath, values.postgres].filter(Boolean).length !== 1)
     invalidCli("Choose exactly one of --api-url, --db-path and --postgres.");
   const pg=values.postgres ? postgresFromEnv(process.env) : undefined;
@@ -520,7 +520,7 @@ async function collabCommand(args: readonly string[], stdinFd: number) {
   if (regional && !apiUrl) invalidCli("Regional commands require the home gateway --api-url.");
   if (apiUrl) {
     const url = new URL(apiUrl);
-    if ((regional || ["main","compare-drafts","publish-confirmed","review-consent","botrank","personal","mobile-notify","submit-step"].includes(action)) && url.protocol !== "https:" && !["localhost","127.0.0.1","[::1]"].includes(url.hostname)) {
+    if ((regional || ["main","specialists","compare-drafts","publish-confirmed","review-consent","botrank","personal","mobile-notify","submit-step"].includes(action)) && url.protocol !== "https:" && !["localhost","127.0.0.1","[::1]"].includes(url.hostname)) {
       invalidCli("Regional commands require HTTPS outside loopback.");
     }
     if (!["https:", "http:"].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
@@ -577,6 +577,10 @@ async function collabCommand(args: readonly string[], stdinFd: number) {
   if (action === "review-consent") {
     if (!apiUrl) invalidCli("Review decisions require --api-url and a human session.");
     return request("/v1/platform/im/review-consent", input);
+  }
+  if (action === "specialists") {
+    if (!apiUrl) invalidCli("Specialist operations require --api-url.");
+    return request("/v1/platform/specialists", input);
   }
   if (action === "main") {
     if (!apiUrl) invalidCli("Main Agent requests require --api-url.");

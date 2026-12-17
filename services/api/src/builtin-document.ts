@@ -1,3 +1,4 @@
+import { writingRules } from "./writing-rules.js";
 // Exact, bounded offline operations. A rejected input must never fall through
 // to the generic draft template and be recorded as an attachment analysis.
 interface DocumentResult {
@@ -97,9 +98,18 @@ function invitation(goal: string): Outcome {
   return cappedInvitation(goal,content);
 }
 
+function article(text:string,previous?:string): Outcome {
+  try {
+    const content=writingRules({text,previous,description:"",methods:[],references:[],general:[]});
+    if (!content) return unsupported;
+    return {content,filename:"article.md",language:"markdown",summary:"文章草稿 · 内置规则"};
+  } catch { return unsupported; }
+}
+
 export function builtinDocument(goal: string, inputs: readonly Buffer[]): Outcome | null {
   if (inputs.length) return salesTotal(goal, inputs);
   if (/(?:根据|读取|分析|处理|汇总|统计).{0,12}(?:附件|上传的文件)/u.test(goal)) return unsupported;
+  if (/公众号|小红书/u.test(goal) && /写|起草|创作/u.test(goal)) return article(goal);
   if (/面试邀请|邀请.{1,48}参加.{1,48}面试/u.test(goal)) return invitation(goal);
   return null;
 }
@@ -107,6 +117,7 @@ export function builtinDocument(goal: string, inputs: readonly Buffer[]): Outcom
 export function reviseBuiltinDocument(
   goal: string, previous: {filename: string; content: string} | undefined, feedback: string,
 ): Outcome | null {
+  if (previous?.filename==="article.md" && /公众号|小红书/u.test(goal)) return article(feedback,previous.content);
   if (previous?.filename === salesName) {
     return {error: "请新建任务并附上更新后的完整销量表，或连接其他助手进行修改。"};
   }

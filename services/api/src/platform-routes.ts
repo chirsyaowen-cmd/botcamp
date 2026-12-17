@@ -1,3 +1,4 @@
+import { specialistIntent, specialistService } from "./specialists.js";
 import type { TimingInference } from "./agent-timing.js";
 import { preferencePlan } from "@botcamp/contracts";
 import { lookupArtifacts } from "./artifact-lookup.js";
@@ -2870,6 +2871,19 @@ export async function handlePlatformRoute(
     return {status:200,headers:{"cache-control":"private, no-store"},body:result};
   }
 
+  function specialists() {
+    const token=resolvePlatformSessionToken({method,headers,bearerToken,searchParams});
+    if (me.kind!=="human" || searchParams.size || !token)
+      throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,403,"需要本人登录会话。");
+    assertJsonContentTypeForAuth(headers,req.rawBody);
+    return specialistService(ctx.store,me.actor_id,ctx.cloudLlmDriver,
+      ()=>ctx.store.resolveActorBySessionToken(token)?.actor_id===me.actor_id);
+  }
+  if (pathname==="/v1/platform/specialists" && method==="POST") {
+    const body=await specialists().request(asObject(req.body));
+    return {status:200,headers:{"cache-control":"private, no-store"},body};
+  }
+
   if ((pathname === "/v1/platform/personal-agent" || pathname === "/v1/platform/mobile-notify" ||
        pathname === "/v1/platform/memory-sync") && method === "POST") {
     const token = resolvePlatformSessionToken({method,headers,bearerToken,searchParams});
@@ -4089,6 +4103,19 @@ export async function handlePlatformRoute(
           }
           const lookup = lookupArtifacts(ctx.store, me.actor_id, body);
           if (lookup) return { status: 200, body: lookup };
+          const intent=specialistIntent(body);
+          if (intent && clientMessageId && !searchParams.size && bearerToken) {
+            const service=specialists();
+            const since=Math.floor((Date.now()+8*3600000)/86400000)*86400000-8*3600000;
+            const result=intent==="summary"?{items:service.summaries(since)}:
+              await service.request({action:"route",text:body,client_id:clientMessageId});
+            if ("items" in result && result.items?.length) {
+              return {status:200,headers:{"cache-control":"private, no-store"},body:{
+                status:"final",thread_id:threadId,specialists:result.items,
+                body:result.items.map(t=>t.name+" · "+t.summary).join("\n"),
+              }};
+            }
+          }
           if (current.bot_engine!=="builtin" && ctx.orchestrator && clientMessageId &&
               ctx.store.notices.needsEstimate(me.actor_id,threadId,clientMessageId,body)) {
             const token=resolvePlatformSessionToken({method,headers,bearerToken,searchParams});

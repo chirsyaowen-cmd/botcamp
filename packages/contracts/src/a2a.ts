@@ -349,6 +349,7 @@ export type ReverseMcpToolName =
   | "personal.import"
   | "personal.review"
   | "personal.pending"
+  | "personal.specialist_turn"
   | "personal.main_turn"
   | "personal.compare_drafts"
   | "personal.publish_confirmed"
@@ -373,6 +374,7 @@ export interface CollaborationMcpScope {
    * It can submit drafts to one inbox, never read an archive or confirm a change. */
   readonly personal?: {
     /** An immutable, owner-specified request. No DM listing or permission changes. */
+    readonly specialistTurn?: {readonly id:string; readonly client_id:string; readonly text:string};
     readonly mainTurn?: {
       readonly main_id: string;
       readonly client_message_id: string;

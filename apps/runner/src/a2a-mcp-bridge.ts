@@ -204,6 +204,8 @@ const personalTools: readonly ReverseMcpToolDescriptor[] = Object.freeze([
     inputSchema:{type:"object",additionalProperties:false,properties:{}}},
   {name:"personal.compare_drafts",description:"Read and compare only the two draft versions selected by the owner.",
     inputSchema:{type:"object",additionalProperties:false,properties:{}}},
+  {name:"personal.specialist_turn",description:"Submit the exact writing request authorized by the owner. Returns only a receipt.",
+    inputSchema:{type:"object",additionalProperties:false,properties:{}}},
   {name:"personal.main_turn",description:"Submit or recheck the exact private request delegated by the owner.",
     inputSchema:{type:"object",additionalProperties:false,properties:{}}},
   {name:"personal.pending",description:"Get only the owner's pending project count.",
@@ -821,6 +823,7 @@ class CollaborationTools {
       personal: {
         ...(isConfirmedPost(scope.personal?.confirmedPost) ? {confirmedPost: structuredClone(scope.personal.confirmedPost)} : {}),
         ...(scope.personal?.compareDrafts ? {compareDrafts: {...scope.personal.compareDrafts}} : {}),
+        ...(scope.personal?.specialistTurn ? {specialistTurn: {...scope.personal.specialistTurn}} : {}),
         ...(scope.personal?.mainTurn ? {mainTurn: {...scope.personal.mainTurn}} : {}),
         drafts:scope.personal?.drafts===true,pendingCount:scope.personal?.pendingCount===true,
         ...(isSyncWriteKey(scope.personal?.syncWriteKey) ? {syncWriteKey:scope.personal.syncWriteKey} : {})},
@@ -843,7 +846,7 @@ class CollaborationTools {
   }
 
   // Resolve the session on every request. Never forward caller-supplied action objects.
-  async #request(path: string, message?: ConfirmedPostInput | {kind:"status"} | NonNullable<CollaborationMcpScope["personal"]>["mainTurn"] | Extract<V55Action, { kind: "message" }> | RegionAction | RankAction |
+  async #request(path: string, message?: {action:"delegated";id:string;client_id:string;text:string} | ConfirmedPostInput | {kind:"status"} | NonNullable<CollaborationMcpScope["personal"]>["mainTurn"] | Extract<V55Action, { kind: "message" }> | RegionAction | RankAction |
     Extract<CircleHubAction, { kind: "view" | "suggest" }>) {
     let response: Response;
     let result: unknown;
@@ -875,6 +878,7 @@ class CollaborationTools {
     if (this.#scope.circleIds?.length) tools.push(...circleTools);
     const personal = this.#scope.personal;
     tools.push(...personalTools.filter(t => t.name === "personal.main_turn" ? !!personal?.mainTurn :
+      t.name === "personal.specialist_turn" ? !!personal?.specialistTurn :
       t.name === "personal.publish_confirmed" ? !!personal?.confirmedPost :
       t.name === "personal.compare_drafts" ? !!personal?.compareDrafts :
       t.name === "personal.pending" ? personal?.pendingCount :
@@ -1021,6 +1025,12 @@ class CollaborationTools {
         const path = selection && draftComparisonEndpoint(selection);
         if (!path) throw humanOnly();
         return done(await this.#request(path) as Record<string, unknown>);
+      }
+      if (tool_name === "personal.specialist_turn") {
+        const turn=this.#scope.personal?.specialistTurn;
+        if (!turn || Object.keys(args).length) throw humanOnly();
+        const {id,client_id,text}=turn;
+        return done(await this.#request("/v1/platform/specialists",{action:"delegated",id,client_id,text}) as Record<string,unknown>);
       }
       if (tool_name === "personal.main_turn") {
         const turn = this.#scope.personal?.mainTurn;
