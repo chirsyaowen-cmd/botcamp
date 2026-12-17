@@ -20845,57 +20845,58 @@ export class PlatformStore {
             ? (variantCandidates[0]?.variant_id ?? null)
             : null;
 
-    const rawStoredHistory = Array.isArray(deliverableMeta.revision_history)
+    const storedSnapshots = Array.isArray(deliverableMeta.revision_history)
       ? deliverableMeta.revision_history
           .filter(
             (snap): snap is WorkspaceTaskRevisionSnapshot =>
               snap !== null &&
               typeof snap === "object" &&
-              typeof snap.revision === "number" &&
+              Number.isSafeInteger(snap.revision) &&
               snap.revision >= 1 &&
               Array.isArray(snap.artifacts) &&
               snap.artifacts.length > 0 &&
               snap.artifacts.every(
                 (a: WorkspaceArtifactView) =>
-                  a.task_id === row.task_id && a.revision === snap.revision,
+                  a?.task_id === row.task_id && a.revision === snap.revision,
               ),
-          )
-          .map((snap) => {
-            const hasVariantCandidates = Array.isArray(snap.variant_candidates);
-            const hasSelectedVariantId = Object.prototype.hasOwnProperty.call(
-              snap,
-              "selected_variant_id",
-            );
-            return Object.freeze({
-              revision: snap.revision,
-              ...(snap.source_revision && snap.source_revision < snap.revision
-                ? {source_revision: snap.source_revision} : {}),
-              ...(typeof snap.byline === "string" ? { byline: snap.byline } : {}),
-              summary: typeof snap.summary === "string" ? snap.summary : "",
-              artifacts: Object.freeze([...snap.artifacts]),
-              ...(hasVariantCandidates
-                ? {
-                    variant_candidates: Object.freeze([
-                      ...(snap.variant_candidates ?? []),
-                    ]),
-                  }
-                : {}),
-              ...(hasSelectedVariantId
-                ? {
-                    selected_variant_id:
-                      typeof snap.selected_variant_id === "string" &&
-                      snap.selected_variant_id.trim().length > 0
-                        ? snap.selected_variant_id
-                        : null,
-                  }
-                : {}),
-              updated_at:
-                typeof snap.updated_at === "string"
-                  ? snap.updated_at
-                  : row.updated_at,
-            });
-          })
-      : [];
+          ) : [];
+    const storedRevisions = new Set(storedSnapshots.map(snap => snap.revision));
+    const rawStoredHistory = storedSnapshots.map((snap) => {
+      const hasVariantCandidates = Array.isArray(snap.variant_candidates);
+      const hasSelectedVariantId = Object.prototype.hasOwnProperty.call(
+        snap,
+        "selected_variant_id",
+      );
+      return Object.freeze({
+        revision: snap.revision,
+        ...(snap.source_revision && snap.source_revision < snap.revision &&
+            storedRevisions.has(snap.source_revision)
+          ? {source_revision: snap.source_revision} : {}),
+        ...(typeof snap.byline === "string" ? { byline: snap.byline } : {}),
+        summary: typeof snap.summary === "string" ? snap.summary : "",
+        artifacts: Object.freeze([...snap.artifacts]),
+        ...(hasVariantCandidates
+          ? {
+              variant_candidates: Object.freeze([
+                ...(snap.variant_candidates ?? []),
+              ]),
+            }
+          : {}),
+        ...(hasSelectedVariantId
+          ? {
+              selected_variant_id:
+                typeof snap.selected_variant_id === "string" &&
+                snap.selected_variant_id.trim().length > 0
+                  ? snap.selected_variant_id
+                  : null,
+            }
+          : {}),
+        updated_at:
+          typeof snap.updated_at === "string"
+            ? snap.updated_at
+            : row.updated_at,
+      });
+    });
 
     let revisionHistory: WorkspaceTaskRevisionSnapshot[];
     if (rawStoredHistory.length > 0) {
@@ -22164,6 +22165,41 @@ export class PlatformStore {
       403,
       `You are not authorized to access workspace task "${taskId}".`,
     );
+  }
+
+  /** Compare immutable deliveries within the caller's current, possibly redacted, view. */
+  compareWorkspaceDrafts(taskId: string, viewerActorId: string, fromId: string, toId: string) {
+    const task = this.assertCanReadWorkspaceTask(taskId, viewerActorId);
+    const history = task.revision_history ?? [];
+    const unavailable = () => new BotCampApiError(
+      API_ERROR_CODES.NOT_FOUND, 404, "找不到可对比的同一稿件版本。",
+    );
+    if (!fromId || !toId || fromId === toId) {
+      throw new BotCampApiError(API_ERROR_CODES.VALIDATION_FAILED, 400, "请选择两个不同的稿件版本。");
+    }
+    // Never look up an arbitrary artifact globally or return its precomputed patch.
+    const files = history.flatMap(snapshot => snapshot.artifacts);
+    const resolve = (id: string) => {
+      const matches = files.filter(file => file.artifact_id === id);
+      const file = matches[0];
+      if (!file || matches.length !== 1 || file.task_id !== taskId ||
+          typeof file.content !== "string" || file.content_base64 != null) throw unavailable();
+      return {
+        artifact_id: file.artifact_id, revision: file.revision,
+        filename: file.filename, content: file.content,
+      };
+    };
+    const from = resolve(fromId);
+    const to = resolve(toId);
+    // Single-document drafts may be renamed. Multi-file tasks need a stable filename.
+    if (from.revision === to.revision ||
+        (from.filename !== to.filename && history.some(s => s.artifacts.length !== 1))) {
+      throw unavailable();
+    }
+    return {
+      task_id: taskId, from, to,
+      unified_diff: buildSimpleUnifiedDiff(to.filename, from.content, to.content),
+    };
   }
 
   listWorkspaceTasksForActor(
@@ -27305,7 +27341,11 @@ export class PlatformStore {
           : historyBeforeEdit;
       const metaWithPrevHistory: StoredDeliverableMeta = {
         ...existingMetaForRev,
-        ...(source ? {revision_source: {target: nextRevision, source: baseRevision}} : {}),
+        // Pin the actual editing input at start, including unquoted edits of the head.
+        // Old deliveries with no provenance must remain unknown.
+        ...(baseArtifacts.length > 0 && baseArtifacts.every(a =>
+          a.task_id === params.taskId && a.revision === baseRevision)
+          ? {revision_source: {target: nextRevision, source: baseRevision}} : {}),
         checked_items_manual_override: false,
         ...(existingMetaForRev.checked_items !== undefined
           ? {

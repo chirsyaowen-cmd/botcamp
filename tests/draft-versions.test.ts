@@ -48,6 +48,17 @@ function account(handle: string) {
   return { id: actor.actor_id, request };
 }
 
+function comparison(task: WorkspaceTaskView, left: number, right: number) {
+  const id = (revision: number) => {
+    const file = task.revision_history?.find(s => s.revision === revision)?.artifacts[0];
+    if (!file) throw new Error("Missing snapshot");
+    return file.artifact_id;
+  };
+  return "workspace/tasks/" + task.task_id + "/compare?" + new URLSearchParams({
+    from_artifact_id: id(left), to_artifact_id: id(right),
+  }).toString();
+}
+
 it("keeps five complete drafts after restart and checks the live task grant on every read", async () => {
   const owner = account("draft_owner");
   const peer = account("draft_reader");
@@ -81,6 +92,18 @@ it("keeps five complete drafts after restart and checks the live task grant on e
   const task = await read();
   expect(task.revision_history?.map(s => s.revision)).toEqual([1, 2, 3, 4, 5]);
   expect(task.revision_history?.[2]).toEqual(third);
+  expect(task.revision_history?.map(s => s.source_revision)).toEqual([undefined, 1, 2, 3, 4]);
+  const pair = comparison(task, 2, 4);
+  await peer.request(pair, undefined, 403);
+  await owner.request(comparison(task, 2, 2), undefined, 400);
+  const diff = await owner.request<{unified_diff: string}>(pair);
+  expect(diff).toMatchObject({
+    from: {revision: 2, content: task.revision_history?.[1]?.artifacts[0]?.content},
+    to: {revision: 4, content: task.revision_history?.[3]?.artifacts[0]?.content},
+  });
+  expect(diff.unified_diff).toContain("周五下午2点");
+  expect(diff.unified_diff).toContain("周五下午4点");
+  expect(diff.unified_diff).not.toContain("周五下午3点");
   expect(task.revision_history?.[2]?.artifacts[0]?.content).toContain(times[2]);
   expect(task.published_post_id).toBeNull();
   expect(task.apply_status).toBe("not_applicable");
@@ -90,9 +113,11 @@ it("keeps five complete drafts after restart and checks the live task grant on e
   }, 201);
   const allowed = await peer.request<{task: WorkspaceTaskView}>(url);
   expect(allowed.task.revision_history).toEqual(task.revision_history);
+  expect(await peer.request(pair)).toEqual(diff);
   await peer.request(url + "/rollback", {target_revision: 3}, 403);
   await owner.request("ledger/grants/" + grant.grant_id + "/revoke", {});
   await peer.request(url, undefined, 403);
+  await peer.request(pair, undefined, 403);
   expect(await read()).toEqual(task);
 });
 
@@ -115,7 +140,8 @@ it("ignores duplicate, stale and failed deliveries and scopes identical filename
   const b = create();
   const first = deliver(a, 1, "原文");
   expect(deliver(a, 1, "重复")).toEqual(first);
-  expect(deliver(b, 1, "另一份稿").revision_history?.[0]?.artifacts[0]?.content).toBe("另一份稿");
+  const other = deliver(b, 1, "另一份稿");
+  expect(other.revision_history?.[0]?.artifacts[0]?.content).toBe("另一份稿");
   const revise = () => store.beginWorkspaceTaskRevision({
     taskId: a, actorId: owner.id, feedback: "润色", skipInsertingUserMessage: true,
   }).task;
@@ -131,6 +157,10 @@ it("ignores duplicate, stale and failed deliveries and scopes identical filename
   expect(store.getWorkspaceTask(a)).toEqual(pending);
   const second = deliver(a, 2, "改稿");
   expect(second.revision_history?.map(s => s.artifacts[0]?.content)).toEqual(["原文", "改稿"]);
+  const foreign = comparison(second, 1, 2).replace(/to_artifact_id=.*/, "to_artifact_id=" + other.artifacts[0]?.artifact_id);
+  const denied = await owner.request(foreign, undefined, 404);
+  expect(JSON.stringify(denied)).not.toContain("另一份稿");
+  expect(denied).toEqual(await owner.request(foreign.replace(/to_artifact_id=.*/, "to_artifact_id=missing"), undefined, 404));
   revise();
   const failed = store.failWorkspaceTask(a, "中断");
   expect(deliver(a, 3, "未完成")).toEqual(failed);
@@ -242,5 +272,44 @@ it("keeps text-only deliveries and their original bylines in the same private ta
   expect(seventh?.revision).toBe(7);
   expect(seventh?.previous_artifacts).toEqual(sixth?.artifacts);
   expect(seventh?.revision_history?.[5]?.source_revision).toBe(3);
-  expect(seventh?.revision_history?.[6]?.source_revision).toBeUndefined();
+  expect(seventh?.revision_history?.[6]?.source_revision).toBe(6);
+  if (!seventh) throw new Error("Missing draft");
+  expect(await owner.request(comparison(seventh, 3, 6))).toMatchObject({
+    from: {revision: 3, content: "雨停了吗？"}, to: {revision: 6, content: "雨停了吗？走吧。"},
+  });
+  expect(await owner.request(comparison(seventh, 6, 5))).toMatchObject({
+    from: {revision: 6, content: "雨停了吗？走吧。"}, to: {revision: 5, content: "雨已经停了！"},
+  });
+  expect((await histories(original))[0]).toEqual(seventh);
+});
+
+it("compares only corresponding files and preserves identical deliveries", async () => {
+  const owner = account("several_files");
+  const store = gateway.platformStore;
+  const {bot} = await owner.request<{bot: {actor_id: string}}>("bots", {
+    display_name: "Editor", bot_engine: "builtin",
+  }, 201);
+  const {task_id: taskId} = store.createWorkspaceTask({
+    threadId: null, title: "Two drafts", goal: "Write", requestedByActorId: owner.id,
+    assignedBotActorId: bot.actor_id, status: "running",
+  });
+  const deliver = (expectedRevision: number) => store.completeWorkspaceTaskDelivery({
+    taskId, expectedRevision, summary: "Same text",
+    artifacts: ["first.md", "second.md"].map(filename => ({
+      filename, language: "markdown", content: filename, summary: filename,
+    })),
+  }).task;
+  deliver(1);
+  store.beginWorkspaceTaskRevision({
+    taskId, actorId: owner.id, feedback: "Check", skipInsertingUserMessage: true,
+  });
+  const task = deliver(2);
+  const left = task.revision_history?.[0]?.artifacts.find(a => a.filename === "first.md");
+  const same = task.artifacts.find(a => a.filename === "first.md");
+  const other = task.artifacts.find(a => a.filename === "second.md");
+  if (!left || !same || !other) throw new Error("Missing files");
+  const compare = (to: string) => store.compareWorkspaceDrafts(taskId, owner.id, left.artifact_id, to);
+  expect(compare(same.artifact_id).unified_diff).toBeNull();
+  expect(() => compare(other.artifact_id)).toThrow();
+  expect(store.getWorkspaceTask(taskId)).toEqual(task);
 });
