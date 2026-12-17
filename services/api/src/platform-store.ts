@@ -1,3 +1,4 @@
+import { PrivateNotices, type PrivateNotice } from "./private-notices.js";
 import {checkDraftAccess, locateDraft} from "./draft-excerpt.js";
 import { isConfirmedPost, type ReviewConsent } from "@botcamp/contracts";
 import { draftByline, draftSelection, draftReviewIntent, type DraftActivity } from "@botcamp/contracts";
@@ -2003,6 +2004,7 @@ export interface WorkspaceTaskView {
 }
 
 export interface PlatformMessageView {
+  readonly notice?: PrivateNotice;
   readonly review_target?: ReviewTarget;
   readonly marked_revision?: number;
   readonly suggestion?: CollaborationSuggestion;
@@ -3446,7 +3448,7 @@ export function isValidIanaTimeZone(timeZone: string): boolean {
   }
 }
 
-function getZonedDateTimeParts(
+export function getZonedDateTimeParts(
   utcMs: number,
   timeZone: string,
 ): ZonedDateTimeParts {
@@ -3489,7 +3491,7 @@ function getZonedDateTimeParts(
   return { year, month, day, hour, minute, second, weekday };
 }
 
-function zonedWallClockToUtcMs(params: {
+export function zonedWallClockToUtcMs(params: {
   readonly year: number;
   readonly month: number;
   readonly day: number;
@@ -5482,6 +5484,7 @@ export class PlatformStore {
   inboxAction(me:string,input:Record<string,unknown>) {
     return this.runInTransaction(()=>this.inbox.apply(me,input));
   }
+  readonly notices: PrivateNotices;
   readonly projectReviews: ProjectReviews;
   readonly v55Execution: V55Execution;
   private a2aRuntimeHooks: {
@@ -5578,6 +5581,7 @@ export class PlatformStore {
     this.v55Execution = new V55Execution(this);
     this.inbox = new SocialInbox(this,this.db);
     this.projectReviews = new ProjectReviews(this);
+    this.notices = new PrivateNotices(this);
     this.ledger = new BcTaskLedger({
       db: this.db,
       runInTransaction: (fn) => this.runInTransaction(fn),
@@ -7467,6 +7471,17 @@ export class PlatformStore {
       wal_enabled: walEnabled,
       rls_migration_ready: rlsMigrationReady,
     });
+  }
+
+  deliverPrivateNotices(owner:string,now:number){
+    return this.runInTransaction(()=>this.notices.tick(owner,now,(main,id,body,created)=>{
+      const bot=this.requireActorRowById(main);
+      const {thread,memberActorIds}=this.createOrGetDirectThread(owner,bot.handle);
+      if(memberActorIds.length!==2 || !memberActorIds.includes(main) || !memberActorIds.includes(owner))
+        throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,403,"需要本人和主 Agent 的私聊。");
+      this.insertMessageInternal({threadId:thread.thread_id,senderActorId:main,body,
+        explicitMessageId:id,createdAt:new Date(created).toISOString()});
+    }));
   }
 
   private runInTransaction<T>(fn: () => T): T {
@@ -14047,6 +14062,8 @@ export class PlatformStore {
       seq: row.seq,
       message_kind: row.message_kind,
       body: displayBody,
+      ...(viewerActorId && !row.retracted_at && row.message_id.startsWith("msg_notice_")
+        ? this.notices.view(viewerActorId,row.message_id,row.created_at) : {}),
       ...(row.message_id.startsWith("msg_draft_") && !row.retracted_at && row.streaming_state === "final"
         ? {draft_count: row.body.match(/<draft>[^]*?<\/draft>/gu)?.length ?? 0} : {}),
       ...(row.marked_revision && !row.retracted_at && !row.edited_at ? {marked_revision: row.marked_revision} : {}),
@@ -14768,6 +14785,19 @@ export class PlatformStore {
             if (!selectionReply) throw new Error("Missing main agent reply");
             return {...inserted, selectionReply, memberActorIds:this.getThreadMemberActorIds(params.threadId)};
           }
+        }
+      }
+      if (!privateTask && !inserted.deduplicated && !params.excerptReceipt && !attachments.length &&
+          !params.taskId && !params.forwardedMessageId && !params.forwardedPostId &&
+          (thread.thread_kind==="group" || (thread.thread_kind==="direct" && !thread.is_saved_messages))) {
+        const receipt=this.notices.observe(inserted.message,thread.thread_kind==="direct");
+        if(receipt){
+          const main=this.projectReviews.main(params.senderActorId);
+          if(!main || thread.direct_pair_key!==buildDirectPairKey(params.senderActorId,main.actor_id))
+            throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,403,"请检查主 Agent。");
+          const selectionReply=this.createBotPlaceholderMessage({threadId:params.threadId,botActorId:main.actor_id,
+            body:receipt,replyToMessageId:inserted.message.message_id,streamingState:"final"}).message;
+          return {...inserted,selectionReply,memberActorIds:this.getThreadMemberActorIds(params.threadId)};
         }
       }
       const intent = privateTask && !params.excerptReceipt && !attachments.length && !params.forwardedMessageId && !params.forwardedPostId &&
@@ -15762,9 +15792,11 @@ export class PlatformStore {
       .prepare("SELECT * FROM im_messages WHERE message_id = ?")
       .get(row.message_id) as unknown as MessageRow;
     const threadRow = this.requireThreadRow(row.thread_id);
+    const message=this.hydrateMessageRow(updated, params.actorId);
+    this.notices.edited(message);
 
     return Object.freeze({
-      message: this.hydrateMessageRow(updated, params.actorId),
+      message,
       thread: this.hydrateThreadSummary(threadRow, params.actorId),
       memberActorIds: this.getThreadMemberActorIds(row.thread_id),
     });
@@ -33592,6 +33624,18 @@ export class PlatformStore {
     return this.ensureDefaultScreeningBotRow();
   }
 
+  // The dashboard counts all completed tasks. Scheduled summaries only need
+  // new private deliveries with a concrete source the owner can reopen.
+  campTaskProgress(owner:string,window?:{main:string;start:string;end:string}){
+    const from=" FROM workspace_tasks WHERE requested_by_actor_id=? AND status IN ('delivered','accepted')";
+    if(!window)return {count:Number(this.db.prepare("SELECT COUNT(*) AS cnt"+from).get(owner)?.["cnt"]),rows:[]};
+    const rows=this.db.prepare("SELECT task_id,thread_id,revision,updated_at"+from+`
+      AND assigned_bot_actor_id=? AND status='delivered' AND updated_at BETWEEN ? AND ?
+      AND thread_id IN (SELECT thread_id FROM im_threads WHERE direct_pair_key LIKE 'agent-task:%')`)
+      .all(owner,window.main,window.start,window.end);
+    return {count:rows.length,rows};
+  }
+
   getCampMorningBriefing(viewerActorId: string): CampMorningBriefingView {
     const viewer = this.requireActorRowById(viewerActorId);
     const todayKey = this.getTodayDateKey();
@@ -33617,14 +33661,7 @@ export class PlatformStore {
     const vipCandidates = funnel.filter((f) => f.status === "matched");
     const filteredExamples = funnel.filter((f) => f.status === "mismatched");
 
-    const tasksCompleted = (
-      this.db
-        .prepare(
-          `SELECT COUNT(*) AS cnt FROM workspace_tasks
-           WHERE requested_by_actor_id = ? AND status IN ('delivered', 'accepted')`,
-        )
-        .get(viewerActorId) as { readonly cnt: number }
-    ).cnt;
+    const tasksCompleted = this.campTaskProgress(viewerActorId).count;
 
     const uncollectedParcels = (
       this.db

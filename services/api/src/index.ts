@@ -2642,7 +2642,27 @@ export class BotCampApiGateway {
     const run=()=>this.botOrchestrator.runDueSchedulesWithMemoryPulses(nowMs);
     const res = this.postgresTasks ? await this.postgresTasks.coordinate("schedules",run) : await run();
     if(!res)return 0;
-    return res.scheduleRuns.length + res.memoryPulsesEnqueued;
+    let count=res.scheduleRuns.length + res.memoryPulsesEnqueued;
+    const failures:unknown[]=[];
+    for(const owner of this.platformStore.notices.owners()){
+      let ids:string[];
+      try { ids=this.platformStore.deliverPrivateNotices(owner,nowMs??Date.now()); }
+      catch(error){ failures.push(error); continue; }
+      count+=ids.length;
+      for(const id of ids){
+        const message=this.platformStore.getMessageById(id);
+        if(!message)continue;
+        const threadId=message.thread_id;
+        this.platformEvents.publish({type:"im.message.created",actorHandle:message.sender.handle,
+          senderActorId:message.sender.actor_id,threadId,targetActorIds:[owner],
+          payload:{thread_id:threadId,message},transformForSubscriber:viewer=>{
+            const current=viewer===owner && this.platformStore.getMessageByIdForViewer(id,viewer);
+            return current?{thread_id:threadId,message:current}:null;
+          }});
+      }
+    }
+    if(failures.length)throw new AggregateError(failures,"Private delivery failed");
+    return count;
   }
 
   close(): void {

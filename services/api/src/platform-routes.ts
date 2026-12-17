@@ -2892,6 +2892,9 @@ export async function handlePlatformRoute(
     const current = () => resolvePlatformActor({ctx,headers,bearerToken,searchParams,method}).actor_id === me.actor_id;
     const body = await botRankFor(ctx.store).request(me.actor_id,asObject(req.body),current,pathname.endsWith("/assistant"));
     if (!current()) throw new BotCampApiError(API_ERROR_CODES.UNAUTHORIZED,401,"登录已改变，请重新登录。");
+    const action=asObject(req.body);
+    if(action["kind"]==="list" && action["circleId"]===undefined && !pathname.endsWith("/assistant"))
+      ctx.store.notices.matches(me.actor_id,body);
     return {status:200, headers:{"cache-control":"private, no-store"},body};
   }
 
@@ -3877,6 +3880,15 @@ export async function handlePlatformRoute(
       title: asOptionalString(input["title"]) ?? "",
     } : undefined;
     return { status: 200, body: { thread: ctx.store.createOrGetDirectThread(me.actor_id, bot.handle, task).thread } };
+  }
+
+  if(pathname==="/v1/platform/im/notice-settings" && (method==="GET"||method==="POST")){
+    const token=resolvePlatformSessionToken({method,headers,bearerToken,searchParams});
+    if(me.kind!=="human" || !token || searchParams.size || ctx.store.resolveActorBySessionToken(token)?.actor_id!==me.actor_id)
+      throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,403,"请使用本人登录会话。");
+    if(method==="POST")assertJsonContentTypeForAuth(headers,req.rawBody);
+    return {status:200,headers:{"cache-control":"private, no-store"},
+      body:ctx.store.notices.settings(me.actor_id,method==="POST"?asObject(req.body):undefined)};
   }
 
   const consentPath = "/v1/platform/im/review-consent";
