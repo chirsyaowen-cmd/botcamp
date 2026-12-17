@@ -38,6 +38,7 @@ export interface RankListing {
 export interface RankView {
   circleId?: string;
   intents: RankListing[];
+  paused?: RankListing[];
   cards: RankCard[];
   learning?: boolean;
   draft?: BotRankIntent;
@@ -63,6 +64,7 @@ export type RankAction = {circleId?:string} & (
   | {kind:"preview";text:string;personalRef?:PersonalRef;agentId?:string;organization?:true;domain?:BotRankDomain;role?:BotRankRole;previousId?:string;fields?:Record<string,string>;
       constraints?:BotRankConstraint[];preferences?:BotRankPreference[];model?:"local"|"cloud";confirmed?:true;capability?:CapabilityProfile}
   | {kind:"publish";draftId:string;summary:string;alias:string;disclosed:string[];expiresAt?:number;autonomy?:BotRankIntent["autonomy"];confirmed:true}
+  | {kind:"pause"|"resume";intentId:string;confirmed:true}
   | {kind:"withdraw";intentId:string;confirmed:true}
   | {kind:"consent";enabled:boolean;confirmed:true}
   | {kind:"feedback";recommendationId:string;feedback:RankFeedback}

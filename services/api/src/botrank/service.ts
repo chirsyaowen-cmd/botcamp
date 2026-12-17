@@ -19,9 +19,9 @@ import {rankPair} from "./ranking.js";
 import { solveMarket } from "./market.js";
 import { BotRankNegotiations } from "./negotiation.js";
 import { checkedCapability, draftIntent, optionsFor } from "./preview.js";
-import { active, recommendations, questions, resolveMatch, subjectFor, taskFor, organizationName } from "./recommend.js";
+import { project, active, recommendations, questions, resolveMatch, subjectFor, taskFor, organizationName } from "./recommend.js";
 import { BotRankIndex } from "./retrieval.js";
-import { access, atomic, blocked, decode, denied, digest, enforcePolicy, indexDocument, learning,
+import { stopUnsigned, access, atomic, blocked, decode, denied, digest, enforcePolicy, indexDocument, learning,
   migrate, publicFacts, stale, table, unavailable, withdraw, type Access, type IntentRow } from "./store.js";
 import { canUsePlazaRecommendation } from "./plaza.js";
 
@@ -159,7 +159,7 @@ export class BotRankService {
           atomic(this.db,()=>rankContext(this.db,owner,g.scope,()=>{
             if(source!==undefined)matchingSource(this.db,owner,source,g.circle,true);
             if(a.previousId)active(this.db,owner,g,a.previousId);
-            this.db.prepare("DELETE FROM br_intents WHERE status='draft' AND (expires<=? OR id IN (SELECT id FROM br_intents WHERE owner=? AND status='draft' ORDER BY created DESC LIMIT -1 OFFSET 19))").run(now,owner);
+            this.db.prepare("DELETE FROM br_intents WHERE status='draft' AND (expires<=? OR id IN (SELECT id FROM br_intents WHERE owner=? AND status='draft' AND fingerprint='' ORDER BY created DESC LIMIT -1 OFFSET 19))").run(now,owner);
             this.db.prepare(`INSERT INTO br_intents(id,owner,scope,version,status,expires,structured,capability,previous,form,created)
               VALUES(?,?,?,?,'draft',?,?,?,?,?,?)`).run(draftId,owner,g.scope,g.version,now+30*60_000,JSON.stringify(draft),
               cap?JSON.stringify(cap):"",a.previousId??"",JSON.stringify(a.fields??{}),now);
@@ -176,6 +176,12 @@ export class BotRankService {
         });
       }
       if(g.circle)result.circleId=g.circle;
+      if(!delegated && a.kind==="list"){
+        const paused=this.db.prepare(`SELECT * FROM br_intents WHERE owner=? AND scope=? AND version=?
+          AND status='draft' AND fingerprint<>'' AND expires>? ORDER BY created DESC`)
+          .all(owner,g.scope,g.version,Date.now()) as unknown as IntentRow[];
+        if(paused.length)result.paused=paused.map(project);
+      }
       if(!delegated && (result.intents.length || a.kind==="list"||a.kind==="publish")){
         if(result.intents.length){
           const bound=new Set(this.db.prepare(`SELECT p.intent FROM br_personal_links p JOIN br_intents i ON i.id=p.intent
@@ -201,6 +207,7 @@ export class BotRankService {
     if(!row || row.expires<=now || row.status==="withdrawn")stale();
     const source=sourceFor(db,owner,row.id);
     const sourceExpiry=source?matchingSource(db,owner,source,g.circle,true).expiresAt:undefined;
+    if(row.status==="draft" && row.fingerprint)stale("请通过恢复操作继续匹配。");
     if(row.status==="active")return recommendations(db,this.index,owner,g,row.id);
     const i=decode(row);
     if(i.agentId)this.agent(owner,i.agentId);
@@ -310,6 +317,30 @@ export class BotRankService {
       if(typeof a.enabled!=="boolean")invalid("请核对授权。");
       if(!a.enabled)forgetLearnedPreferences(db,owner,g.circle);
       ledger.setConsent(owner,scope,a.enabled);
+      return recommendations(db,this.index,owner,g);
+    }
+    // A paused listing is a private draft retaining its confirmed fingerprint.
+    // All matching, lookup and export paths continue to require active status.
+    if(a.kind==="pause" || a.kind==="resume"){
+      if(delegated || a.confirmed!==true || g.circle)denied();
+      const id=clean(a.intentId,128,"意图");
+      if(a.kind==="pause"){
+        active(db,owner,g,id);
+        stopUnsigned(db,id);
+        this.index.remove("rank:"+scope,id);
+        db.prepare("UPDATE br_intents SET status='draft' WHERE id=? AND owner=?").run(id,owner);
+      }else{
+        const row=db.prepare(`SELECT * FROM br_intents WHERE id=? AND owner=? AND scope=? AND version=?
+          AND status='draft' AND fingerprint<>'' AND expires>?`).get(id,owner,scope,g.version,Date.now()) as unknown as IntentRow|undefined;
+        if(!row)unavailable();
+        const source=sourceFor(db,owner,id);
+        if(source)matchingSource(db,owner,source,g.circle,true);
+        if(row.capability)checkedCapability(db,owner,JSON.parse(row.capability));
+        enforcePolicy(row,g);
+        if(db.prepare("SELECT 1 FROM br_intents WHERE status='active' AND owner=? AND scope=? AND fingerprint=?").get(owner,scope,row.fingerprint))stale();
+        db.prepare("UPDATE br_intents SET status='active' WHERE id=? AND owner=?").run(id,owner);
+        this.index.put(indexDocument(active(db,owner,g,id)));
+      }
       return recommendations(db,this.index,owner,g);
     }
     if(a.kind==="withdraw"){

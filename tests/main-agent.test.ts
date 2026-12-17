@@ -789,3 +789,42 @@ it("marks a specific private delivery through IM, CLI and scoped MCP without acc
     defaultBrowserPrincipalId:null,cleanWorkspaceBootstrap:true,autoSeedPlatform:true});
   expect(await task()).toMatchObject({status:"delivered",revision:4,final_revision:2});
 });
+
+it("binds a delegated reply to the owner's delivery and rechecks access on replay", async () => {
+  const {client, mine, writer, codex} = await setup();
+  const route = "im/main-agent/turn";
+  const first = {main_id:writer.actor_id, client_message_id:"first001", task_title:"开场", body:"写一段口播"};
+  await client(route, first);
+  await gateway.botOrchestrator.waitForIdle();
+  const {thread_id, draft_message_id} = await client<{thread_id:string, draft_message_id:string}>(route, first);
+  expect(draft_message_id).toBeTruthy();
+  const turn = {main_id:writer.actor_id, task_thread_id:thread_id, client_message_id:"second02", body:"再短一些"};
+  await client(route, turn);
+  await gateway.botOrchestrator.waitForIdle();
+  const edit = {...turn, client_message_id:"quoted03", reply_to_message_id:draft_message_id};
+  const server = gateway.createNodeHttpServer();
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const addr = server.address();
+  if (!addr || typeof addr === "string") throw new Error("No test port");
+  const apiUrl = "http://127.0.0.1:" + addr.port;
+  try {
+    const bridge = new LocalReverseMcpBridge({apiUrl, collaboration:{
+      sessionToken:mine.session_token, projectIds:[], personal:{mainTurn:edit},
+    }});
+    const call = (args:Record<string,string>) => bridge.handleMcpJsonRpcMessage({jsonrpc:"2.0",id:1,method:"tools/call",
+      params:{name:"personal.main_turn",arguments:args}});
+    expect(await call({reply_to_message_id:"other"})).toHaveProperty("error");
+    await call({});
+    await gateway.botOrchestrator.waitForIdle();
+    const receipt = {status:"final", source_revision:1, draft_activity:{revision:3}};
+    const cli = await runCollabCli(["main","--api-url",apiUrl,"--token",mine.session_token,"--json",JSON.stringify(edit)]);
+    expect(cli).toMatchObject({ok:true,data:receipt});
+    expect(await call({})).toMatchObject({result:{structuredContent:receipt}});
+    await client("im/draft-agent", {bot_actor_id:codex.actor_id});
+    await client(route, edit, 403);
+    expect(await call({})).toHaveProperty("error");
+  } finally {
+    server.close();
+  }
+});

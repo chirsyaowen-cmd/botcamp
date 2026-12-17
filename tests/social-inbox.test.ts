@@ -1,0 +1,119 @@
+import { expect, it } from "vitest";
+import { BotCampApiGateway } from "../services/api/src/index.js";
+
+it("enforces invitation, reply, membership and pin permissions on the platform",async()=>{
+  const gateway=new BotCampApiGateway({platformDbPath:":memory:",autoSeedPlatform:false,
+    allowDevImpersonation:false,defaultBrowserPrincipalId:null});
+  try {
+    const store=gateway.platformStore;
+    store.inbox.enable();
+    const user=(handle:string)=>store.registerHumanAccount({handle,display_name:handle,password:"Test!Example184"});
+    const a=user("firstuser"), b=user("seconduser"), c=user("thirduser");
+    const first=a.actor.actor_id, second=b.actor.actor_id;
+    const act=(id:string,action:string,more:Record<string,unknown>={})=>store.inboxAction(id,{action,...more});
+    const dm=store.createOrGetDirectThread(first,b.actor.handle).thread.thread_id;
+    const send=(senderActorId:string,clientMessageId:string)=>store.sendMessage({threadId:dm,senderActorId,body:"hi",clientMessageId});
+    send(first,"once");
+    expect(send(first,"once").deduplicated).toBe(true);
+    expect(()=>send(first,"twice")).toThrow();
+    expect(store.inbox.state(second).pending[dm]).toBe(first);
+    send(second,"reply");
+    send(first,"again");
+    expect(store.inbox.state(second).pending[dm]).toBeUndefined();
+    act(first,"request",{actor_id:second});
+    expect(()=>act(first,"accept",{actor_id:second})).toThrow();
+    act(second,"accept",{actor_id:first});
+    const group={title:"team",members:[second,c.actor.actor_id],client_thread_id:"team1"};
+    const {room}=act(first,"create",group) as {room:string};
+    expect(act(first,"create",group)).toEqual({room});
+    expect(store.getThreadSummaryForActor(room,second)).toBeDefined();
+    expect(()=>store.getThreadSummaryForActor(room,c.actor.actor_id)).toThrow();
+    expect(()=>store.addMembersToThread({actorId:first,threadId:room,handles:[c.actor.handle]})).toThrow();
+    act(c.actor.actor_id,"agree",{thread_id:room});
+    const m=store.sendMessage({threadId:room,senderActorId:second,body:"hello"}).message;
+    const input={thread_id:room,message_id:m.message_id};
+    act(first,"restrict",{...input,restricted:true});
+    expect(()=>act(second,"pin",input)).toThrow();
+    act(first,"pin",input);
+    act(second,"hide",input);
+    expect(store.inbox.state(first).settings[0]).toMatchObject({hidden:null});
+    const {token}=act(first,"link",input) as {token:string};
+    store.removeMemberFromThread({actorId:first,threadId:room,targetHandleOrActorId:second});
+    expect(()=>act(second,"join",{token})).toThrow();
+    expect(()=>act(second,"star",input)).toThrow();
+    expect(store.inbox.state(second).settings).toHaveLength(0);
+    for(const [session,status] of [[a.session_token,200],["invalid",401]] as const){
+      const r=await gateway.dispatch({path:"/v1/platform/im/inbox",method:"GET",headers:{authorization:"Bearer "+session}});
+      expect(r.status).toBe(status);
+    }
+  } finally {gateway.close();}
+});
+
+it("keeps private portfolio fields and suspended matching outside discovery",async()=>{
+  const gateway=new BotCampApiGateway({platformDbPath:":memory:",autoSeedPlatform:false,allowDevImpersonation:false,defaultBrowserPrincipalId:null});
+  try{
+    const store=gateway.platformStore;
+    store.inbox.enable();
+    const register=(handle:string)=>store.registerHumanAccount({handle,display_name:handle,password:"Only-test-123!"});
+    const a=register("author"),b=register("viewer");
+    async function call(token:string,path:string,body?:object,status=200){
+      const r=await gateway.dispatch({path:"/v1/platform/"+path,method:body?"POST":"GET",headers:{authorization:"Bearer "+token},...(body?{body}:{})});
+      expect(r.status,JSON.stringify(r.body)).toBe(status);
+      return r.body as Record<string,unknown>;
+    }
+    const path="portfolio/"+a.actor.actor_id;
+    const profile={revision:0,face:2,education:"private",hidden:["education"],records:[],works:[
+      {title:"Private",summary:"private",id:"first-work"},{title:"Public",summary:"shown",id:"other-work",shared:true}]};
+    await call(a.session_token,path,profile);
+    await call(a.session_token,path,profile,409);
+    await call(b.session_token,path,profile,403);
+    const view=await call(b.session_token,path);
+    expect(JSON.stringify(view)).not.toContain("private");
+    expect(view["works"]).toHaveLength(1);
+    const rank=(body:object)=>call(a.session_token,"botrank",body);
+    const {draftId}=await rank({kind:"preview",text:"寻找一起拍片的伙伴",domain:"custom",role:"buddy"});
+    await rank({kind:"publish",draftId,summary:"一起拍片",alias:"创作者",disclosed:[],confirmed:true});
+    await rank({kind:"pause",intentId:draftId,confirmed:true});
+    const paused=await rank({kind:"list"});
+    expect(paused["intents"]).toHaveLength(0);
+    expect(paused["paused"]).toHaveLength(1);
+    await rank({kind:"resume",intentId:draftId,confirmed:true});
+    expect((await rank({kind:"list"}))["intents"]).toHaveLength(1);
+    const pair=store.exchangeRunnerPairCode({shortCode:store.createRunnerPairIntent({ownerActorId:a.actor.actor_id}).short_code});
+    const disconnect={device_id:pair.device_id};
+    await call(b.session_token,"runner/unpair",disconnect,403);
+    await call(a.session_token,"runner/unpair",disconnect);
+    expect(store.verifyPairedDeviceCredential(pair.credential_token)).toBeNull();
+  }finally{gateway.close();}
+});
+
+it("updates group assistants atomically and retains the shared helper for other members",async()=>{
+  const gateway = new BotCampApiGateway({platformDbPath:":memory:",autoSeedPlatform:false,allowDevImpersonation:false,defaultBrowserPrincipalId:null});
+  try {
+    const store=gateway.platformStore;
+    store.inbox.enable();
+    const user=(handle:string)=>store.registerHumanAccount({handle,display_name:handle,password:"Group-test-5432"});
+    const owner=user("roomowner"), guest=user("roomguest");
+    const me=owner.actor.actor_id, peer=guest.actor.actor_id;
+    const {room}=store.inboxAction(me,{action:"create",title:"Test",members:[peer],client_thread_id:"example"}) as {room:string};
+    store.inboxAction(peer,{action:"agree",thread_id:room});
+    const result=await gateway.dispatch({method:"POST",path:"/v1/platform/bots",
+      headers:{authorization:"Bearer "+guest.session_token},body:{display_name:"Assistant",bot_engine:"local_oar",
+        oar_runtime_family:"codex",default_permission_profile:"read_only_probe"}});
+    const id=(result.body as {bot:{actor_id:string}}).bot.actor_id;
+    const members=()=>store.getThreadSummaryForActor(room,me).members.map(m=>m.actor_id);
+    const helper="act_bot_doc_writer";
+    expect(members()).toContain(helper);
+    store.openDraftAgent(peer,id);
+    expect(members()).toEqual(expect.arrayContaining([helper,id]));
+    const target={threadId:room,actorId:me,targetHandleOrActorId:id};
+    expect(()=>store.updateThreadMemberRole({...target,role:"admin"})).toThrow();
+    expect(()=>store.removeMemberFromThread(target)).toThrow();
+    store.openDraftAgent(peer,helper);
+    expect(members()).not.toContain(id);
+    store.openDraftAgent(peer,id);
+    store.removeMemberFromThread({threadId:room,actorId:peer,targetHandleOrActorId:peer});
+    expect(members()).not.toContain(id);
+    expect(members()).toContain(helper);
+  } finally {gateway.close();}
+});

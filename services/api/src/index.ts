@@ -3203,6 +3203,7 @@ export class BotCampApiGateway {
           inspections: snap.inspections,
         };
       },
+      revokeOwnedDevice: id=>this.revokeRunnerDevice(id),
       getRunnerStatus: (ownerActorId?: string) =>
         this.getPlatformRunnerStatus(ownerActorId),
       getRunnerDeviceHeartbeatStatus: (

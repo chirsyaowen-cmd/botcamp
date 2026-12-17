@@ -1,6 +1,7 @@
 import type { ReviewConsent } from "@botcamp/contracts";
 import { draftByline, draftSelection, type DraftActivity } from "@botcamp/contracts";
-import { draftView, endDraft, startDraft, isWritingRequest, type DraftRecord } from "./draft-activity.js";
+import { draftView, endDraft, startDraft, isWritingRequest, isEditingRequest, asksAboutDraft, explainDraft, type DraftRecord } from "./draft-activity.js";
+import { SocialInbox } from "./social-inbox.js";
 import { ProjectReviews } from "./project-review.js";
 import {initSharedState, policiesReady, rankContext} from "./storage/pg-runtime.js";
 import {isPostgres, openPostgres, pgNative, prepareHotRead, type PostgresOptions} from "./storage/postgres.js";
@@ -1940,6 +1941,7 @@ export interface DeliverableVariantCandidate {
 }
 
 export interface WorkspaceTaskRevisionSnapshot {
+  readonly source_revision?: number;
   readonly byline?: string;
   readonly revision: number;
   readonly summary: string;
@@ -2831,6 +2833,7 @@ interface WorkspaceTaskRow {
 }
 
 interface StoredDeliverableMeta {
+  readonly revision_source?: { readonly target: number; readonly source: number };
   readonly checked_items?: readonly string[];
   readonly checked_items_manual_override?: boolean;
   readonly pending_confirmations?: readonly string[];
@@ -5463,6 +5466,10 @@ export class PlatformStore {
   readonly distribution: DistributionService;
   readonly cloudSync: CloudSyncService;
   readonly a2a: A2AKernelService;
+  readonly inbox: SocialInbox;
+  inboxAction(me:string,input:Record<string,unknown>) {
+    return this.runInTransaction(()=>this.inbox.apply(me,input));
+  }
   readonly projectReviews: ProjectReviews;
   readonly v55Execution: V55Execution;
   private a2aRuntimeHooks: {
@@ -5557,6 +5564,7 @@ export class PlatformStore {
     if (options?.postgres) initSharedState(this.db);
     if (options?.regionConfig) this.admission = new RegionalAdmission(this.db, options.regionConfig);
     this.v55Execution = new V55Execution(this);
+    this.inbox = new SocialInbox(this,this.db);
     this.projectReviews = new ProjectReviews(this);
     this.ledger = new BcTaskLedger({
       db: this.db,
@@ -12622,6 +12630,7 @@ export class PlatformStore {
   }
 
   createGroupThread(params: {
+    readonly consent?: SocialInbox;
     readonly creatorActorId: string;
     readonly clientThreadId?: string;
     readonly title: string;
@@ -12640,6 +12649,9 @@ export class PlatformStore {
     readonly created: false;
     readonly thread: PlatformThreadSummary;
   } {
+    if (this.inbox.enabled && params.consent !== this.inbox) {
+      throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,403,"请通过邀请加入群聊。");
+    }
     const creator = this.requireActorRowById(params.creatorActorId);
     const clientId = params.clientThreadId;
     if (clientId !== undefined && !/^[A-Za-z0-9_.:-]{1,128}$/u.test(clientId)) {
@@ -12871,6 +12883,7 @@ export class PlatformStore {
   }
 
   addMembersToThread(params: {
+    readonly consent?: SocialInbox;
     readonly threadId: string;
     readonly actorId: string;
     readonly handles: readonly string[];
@@ -12881,6 +12894,9 @@ export class PlatformStore {
     readonly systemMessage: PlatformMessageView | null;
     readonly memberActorIds: readonly string[];
   } {
+    if (this.inbox.managed(params.threadId) && params.consent !== this.inbox) {
+      throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,403,"请通过邀请加入群聊。");
+    }
     const inviter = this.requireActorRowById(params.actorId);
     const isSelfSubscribe =
       params.selfSubscribeOnly === true &&
@@ -13021,6 +13037,9 @@ export class PlatformStore {
       );
     }
 
+    if (this.inbox.managed(thread.thread_id) && targetRow.kind==="bot") {
+      throw new BotCampApiError(API_ERROR_CODES.POLICY_VIOLATION,403,"助手随本人加入或退出。");
+    }
     const isSelfLeave = targetRow.actor_id === params.actorId;
     const isAdminOrOwner =
       callerMember?.role === "owner" || callerMember?.role === "admin";
@@ -13094,6 +13113,10 @@ export class PlatformStore {
         .prepare("DELETE FROM im_members WHERE thread_id = ? AND actor_id = ?")
         .run(thread.thread_id, targetRow.actor_id);
 
+      if(this.inbox.managed(thread.thread_id)) {
+        this.inbox.removed(thread.thread_id,targetRow.actor_id);
+        this.syncGroupAssistants(thread.thread_id,params.actorId);
+      }
       const revokedGrants = this.ledger.revokeActorGrantsForThread({
         threadId: thread.thread_id,
         targetActorId: targetRow.actor_id,
@@ -13161,6 +13184,9 @@ export class PlatformStore {
       this.assertNotBlockedEitherDirection(params.actorId, targetRow.actor_id);
     }
 
+    if (this.inbox.managed(thread.thread_id) && targetRow.kind==="bot") {
+      throw new BotCampApiError(API_ERROR_CODES.POLICY_VIOLATION,403,"助手不能担任管理角色。");
+    }
     const nextRole = params.role;
     if (nextRole === "owner" && targetRow.kind === "bot") {
       throw new BotCampApiError(
@@ -14304,10 +14330,53 @@ export class PlatformStore {
     const saved = this.prepareStmt(
       "SELECT bot_actor_id FROM im_draft_agents WHERE owner_actor_id = ?",
     ).get(ownerId) as { bot_actor_id: string } | undefined;
-    return { agents, selected: saved?.bot_actor_id ?? (agents.length === 1 ? agents[0]?.actor_id : null) };
+    return { agents, selected: saved?.bot_actor_id ?? (!this.inbox.enabled && agents.length === 1 ? agents[0]?.actor_id : null) };
+  }
+
+  // Built-in assistants can represent more than one participant. Drop their
+  // membership only when nobody in the room has selected them any more.
+  private syncGroupAssistants(threadId: string, actorId: string) {
+    const members = this.getThreadMemberActorIds(threadId);
+    const required = new Set<string>();
+    const existing = new Set<string>();
+    for (const id of members) {
+      if (this.getActorById(id)?.kind === "bot") {
+        existing.add(id);
+      } else {
+        const bot = this.projectReviews.main(id);
+        if (bot) required.add(bot.actor_id);
+      }
+    }
+    for (const id of existing) {
+      if (required.has(id)) continue;
+      this.db.prepare("DELETE FROM im_members WHERE thread_id=? AND actor_id=?").run(threadId, id);
+      this.ledger.revokeActorGrantsForThread({threadId, targetActorId:id, revokerActorId:actorId});
+    }
+    for (const id of required) {
+      if (existing.has(id)) continue;
+      this.db.prepare(`INSERT INTO im_members (thread_id,actor_id,role,pinned,muted,last_read_seq,joined_at)
+        VALUES (?,?,'bot',0,0,0,?)`).run(threadId,id,new Date().toISOString());
+    }
   }
 
   openDraftAgent(ownerId: string, botId: string) {
+    if (!this.inbox.enabled) return this.selectDraftAgent(ownerId,botId);
+    return this.runInTransaction(() => {
+      const thread = this.selectDraftAgent(ownerId,botId);
+      const groups = this.db.prepare(`SELECT room FROM im_room_policy
+        JOIN im_members ON thread_id=room WHERE actor_id=?`).all(ownerId);
+      for (const row of groups) this.syncGroupAssistants(String(row["room"]),ownerId);
+      return thread;
+    });
+  }
+
+  private selectDraftAgent(ownerId: string, botId: string) {
+    if(this.inbox.enabled && botId==="act_bot_doc_writer" && this.getActorById(ownerId)?.kind==="human"){
+      const thread=this.createOrGetDirectThread(ownerId,"doc_helper").thread;
+      if(thread.peer_actor?.actor_id!==botId)throw new BotCampApiError(API_ERROR_CODES.VALIDATION_FAILED,409,"内置助手不可用。");
+      this.prepareStmt("DELETE FROM im_draft_agents WHERE owner_actor_id=?").run(ownerId);
+      return thread;
+    }
     const bot = this.draftAgents(ownerId).agents.find(a => a.actor_id === botId);
     if (!bot || this.getBotOwnerActorId(botId) !== ownerId) {
       throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403, "请选择自己的 Agent。");
@@ -14387,6 +14456,7 @@ export class PlatformStore {
   sendMessage(params: {
     readonly mainAgentTurn?: boolean;
     readonly expectedDraftTaskId?: string | null;
+    readonly draftSource?: Record<string, unknown>;
     readonly threadId: string;
     readonly senderActorId: string;
     readonly body: string;
@@ -14401,6 +14471,7 @@ export class PlatformStore {
     readonly message: PlatformMessageView;
     readonly deduplicated: boolean;
     readonly selectionReply?: PlatformMessageView;
+    readonly quotedRevision?: ReturnType<PlatformStore["beginWorkspaceTaskRevision"]>;
     readonly memberActorIds: readonly string[];
   } {
     const { thread, member } = this.requireThreadMembership(
@@ -14424,6 +14495,9 @@ export class PlatformStore {
       ).get(thread.thread_id, params.senderActorId) as
         | { readonly actor_id: string }
         | undefined;
+      if(this.inbox.enabled && peerRow && this.getActorById(params.senderActorId)?.kind==="human" &&
+        this.getActorById(peerRow.actor_id)?.kind==="bot" && this.projectReviews.main(params.senderActorId)?.actor_id!==peerRow.actor_id)
+        throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,403,"只能向本人当前主 Agent 发起请求。");
       if (thread.direct_pair_key?.startsWith(AGENT_TASK_PREFIX) &&
           (params.senderActorId !== thread.created_by_actor_id || !peerRow ||
            this.projectReviews.main(params.senderActorId)?.actor_id !== peerRow.actor_id)) {
@@ -14616,6 +14690,9 @@ export class PlatformStore {
         clientMessageId: params.clientMessageId ?? null,
       });
 
+      if (this.inbox.enabled && !inserted.deduplicated && thread.thread_kind==="direct" && thread.is_saved_messages!==1) {
+        this.inbox.checkDirect(thread.thread_id,params.senderActorId);
+      }
       if (!inserted.deduplicated && uploadsToBind.length > 0) {
         const bindStmt = this.db.prepare(
           "UPDATE platform_uploads SET thread_id = ? WHERE upload_id = ? AND thread_id IS NULL",
@@ -14624,6 +14701,15 @@ export class PlatformStore {
           bindStmt.run(params.threadId, uploadId);
         }
       }
+
+      // A task card is a live projection. Only the delivery receipt identifies
+      // which version the author saw when replying to a particular message.
+      const privateTask = thread.direct_pair_key?.startsWith(AGENT_TASK_PREFIX);
+      const target = privateTask && params.replyToMessageId
+        ? this.getMessageByIdForViewer(params.replyToMessageId, params.senderActorId) : null;
+      const quote = params.draftSource || target?.task_card || (privateTask && params.mainAgentTurn && params.replyToMessageId)
+        ? this.replyToDraft(inserted.message, target, params.draftSource, inserted.deduplicated)
+        : null;
 
       // Keep the request, selection and acknowledgement in the same transaction.
       // A replay must not move the marker back after a later selection.
@@ -14636,11 +14722,62 @@ export class PlatformStore {
       );
       return Object.freeze({
         ...(selectionReply ? {selectionReply} : {}),
+        ...quote,
         message: inserted.message,
         deduplicated: inserted.deduplicated,
         memberActorIds: this.getThreadMemberActorIds(params.threadId),
       });
     });
+  }
+
+  private replyToDraft(
+    request: PlatformMessageView, target: PlatformMessageView | null,
+    pin: Record<string, unknown> | undefined, replay: boolean,
+  ) {
+    const owner = request.sender.actor_id;
+    const main = this.projectReviews.main(owner);
+    const task = target?.task_card;
+    if (!main || !target || !task || target.sender.actor_id !== main.actor_id ||
+        request.sender.kind !== "human" || target.thread_id !== request.thread_id ||
+        task.thread_id !== request.thread_id || task.requested_by.actor_id !== owner ||
+        task.assigned_bot.actor_id !== main.actor_id || task.source_project_dir) {
+      throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403, "只能引用本人当前私人任务中的交稿。");
+    }
+    this.assertCanControlWorkspaceTask(task.task_id, owner);
+    const activity = target.draft_activity;
+    const version = task.revision_history?.find(v => v.revision === activity?.revision);
+    const artifact = version?.artifacts[0];
+    if (!activity || activity.progress || target.is_retracted || target.edited_at ||
+        target.streaming_state !== "final" || !activity.contributors.some(c =>
+          c.actor_id === main.actor_id && (c.role === "draft" || c.role === "revision")) ||
+        !version || !artifact?.content.trim() || version.artifacts.length !== 1 ||
+        request.attachments.length || request.forwarded_message || request.forwarded_post || request.task_card ||
+        (pin && (pin["task_id"] !== task.task_id || pin["revision"] !== version.revision ||
+          pin["artifact_id"] !== artifact.artifact_id || (!replay && pin["expected_revision"] !== task.revision)))) {
+      throw new BotCampApiError(API_ERROR_CODES.INVALID_STATE_TRANSITION, 409, "无法确认引用的稿件，请重新选择版本。");
+    }
+    if (replay) return null;
+
+    const text = request.body;
+    const count = /多少字|字数|几个字|读多久|几秒/u.test(text);
+    const authors = asksAboutDraft(text) || /署名/u.test(text);
+    const question = /为什么|怎么理解|什么意思|不要改|不用改|先别改|无需修改|[吗呢？?]$/u.test(text);
+    if (authors || question || (!isEditingRequest(text) && !isWritingRequest(text) &&
+        !/调整|换个|换成|再试|缩成|只留|替换|简短|扩写|改一版|更.{1,6}一点/u.test(text))) {
+      const length = Array.from(artifact.content.replace(/\s/gu, "")).length;
+      const answer = authors ? explainDraft(activity) : count
+        ? "共 " + length + " 字（含标点），约 " + Math.ceil(length / 4) + " 秒。"
+        : "已保留原稿。可以问我字数、署名，或告诉我具体要怎么改。";
+      return {selectionReply: this.createBotPlaceholderMessage({
+        threadId: request.thread_id, botActorId: main.actor_id, body: "V" + version.revision + " " + answer,
+        replyToMessageId: request.message_id, streamingState: "final",
+      }).message};
+    }
+    const quotedRevision = this.startRevision({
+      taskId: task.task_id, actorId: owner, expectedRevision: task.revision,
+      feedback: text, skipInsertingUserMessage: true,
+    }, version);
+    return {quotedRevision};
   }
 
   private selectDraftRevision(request: PlatformMessageView, revision: number | null, expectedTaskId?: string | null) {
@@ -20770,6 +20907,8 @@ export class PlatformStore {
             );
             return Object.freeze({
               revision: snap.revision,
+              ...(snap.source_revision && snap.source_revision < snap.revision
+                ? {source_revision: snap.source_revision} : {}),
               ...(typeof snap.byline === "string" ? { byline: snap.byline } : {}),
               summary: typeof snap.summary === "string" ? snap.summary : "",
               artifacts: Object.freeze([...snap.artifacts]),
@@ -25811,6 +25950,8 @@ export class PlatformStore {
         deliveredRevisionArtifacts.length > 0
           ? this.upsertRevisionHistorySnapshot(existingMeta.revision_history, {
               revision: currentRevision,
+              ...(existingMeta.revision_source?.target === currentRevision
+                ? {source_revision: existingMeta.revision_source.source} : {}),
               byline,
               summary: params.summary,
               artifacts: deliveredRevisionArtifacts,
@@ -27049,6 +27190,7 @@ export class PlatformStore {
   }
 
   beginWorkspaceTaskRevision(params: {
+    readonly expectedRevision?: number;
     readonly taskId: string;
     readonly actorId: string;
     readonly feedback: string;
@@ -27067,6 +27209,13 @@ export class PlatformStore {
     readonly annotations: readonly ArtifactAnnotationItem[];
     readonly effectiveFeedback: string;
   } {
+    return this.startRevision(params);
+  }
+
+  private startRevision(
+    params: Parameters<PlatformStore["beginWorkspaceTaskRevision"]>[0],
+    source?: WorkspaceTaskRevisionSnapshot,
+  ): ReturnType<PlatformStore["beginWorkspaceTaskRevision"]> {
     const normalizedAnnotations = parseArtifactAnnotations(
       params.annotations ?? [],
     );
@@ -27133,12 +27282,25 @@ export class PlatformStore {
     const prevBotMessage = this.findLatestBotMessageForTask(params.taskId);
 
     const botRow = this.requireActorRowById(current.assigned_bot_actor_id);
+    // The head controls numbering, approvals and preserved history. Only the
+    // editing input and the resulting diff use the selected older snapshot.
     const nextRevision = prevRevision + 1;
+    const baseRevision = source?.revision ?? prevRevision;
+    const baseArtifacts = source?.artifacts ?? prevArtifacts;
     const nextStatus: WorkspaceTaskStatus =
       botRow.bot_engine === "cloud_api" ? "running" : "queued";
     const nowIso = new Date().toISOString();
 
     return this.runInTransaction(() => {
+      if (params.expectedRevision!==undefined) {
+        const live=this.db.prepare("SELECT revision,status FROM workspace_tasks WHERE task_id=?").get(params.taskId);
+        if (live?.["revision"]!==params.expectedRevision || live["status"]!==current.status || prevRevision!==params.expectedRevision)
+          throw new BotCampApiError(API_ERROR_CODES.INVALID_STATE_TRANSITION,409,"版本已更新，请核对新稿。");
+      }
+      if(this.inbox.enabled && prevTask.thread_id &&
+        this.getThreadSummaryForActor(prevTask.thread_id,actor.actor_id).is_agent_task &&
+        this.projectReviews.main(actor.actor_id)?.actor_id!==botRow.actor_id)
+        throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,403,"请先恢复任务的主 Agent。");
       const logs = safeJsonParse<WorkspaceTaskLogEntry[]>(current.logs_json, []);
       const nextLogs: WorkspaceTaskLogEntry[] = [
         ...logs,
@@ -27154,7 +27316,7 @@ export class PlatformStore {
         {
           timestamp: nowIso,
           level: "info",
-          message: `${actor.display_name} (@${actor.handle}) 针对 v${String(prevRevision)} 提出返工修订意见，进入 v${String(nextRevision)}：${truncatePreview(cleanFeedback, 160)}`,
+          message: `${actor.display_name} (@${actor.handle}) 针对 v${String(baseRevision)} 提出返工修订意见，进入 v${String(nextRevision)}：${truncatePreview(cleanFeedback, 160)}`,
         },
       ];
 
@@ -27182,6 +27344,7 @@ export class PlatformStore {
           : historyBeforeEdit;
       const metaWithPrevHistory: StoredDeliverableMeta = {
         ...existingMetaForRev,
+        ...(source ? {revision_source: {target: nextRevision, source: baseRevision}} : {}),
         checked_items_manual_override: false,
         ...(existingMetaForRev.checked_items !== undefined
           ? {
@@ -27222,7 +27385,7 @@ export class PlatformStore {
           nextStatus,
           WORKSPACE_TASK_STATUS_LABELS[nextStatus],
           `正在根据修订意见生成 v${String(nextRevision)} 产物与变更 Diff...`,
-          JSON.stringify(prevArtifacts),
+          JSON.stringify(baseArtifacts),
           JSON.stringify(normalizedAnnotations),
           JSON.stringify(metaWithPrevHistory),
           JSON.stringify(nextLogs),
@@ -27275,8 +27438,8 @@ export class PlatformStore {
         task: updatedTask,
         revisionMessage,
         memberActorIds,
-        prevRevision,
-        prevArtifacts,
+        prevRevision: baseRevision,
+        prevArtifacts: baseArtifacts,
         prevApplyStatus,
         prevPatchManifest,
         annotations: normalizedAnnotations,

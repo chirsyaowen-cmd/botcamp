@@ -3,14 +3,16 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
-import { BotCampApiGateway, type WorkspaceTaskView } from "../services/api/src/index.js";
+import { BotCampApiGateway, type PlatformMessageView, type WorkspaceTaskView } from "../services/api/src/index.js";
 
 let dir: string;
 let gateway: BotCampApiGateway;
 let responseText = "";
+const requests: string[] = [];
 function open() {
   return new BotCampApiGateway({
-    cloudLlmFetch: async () => {
+    cloudLlmFetch: async (_, init) => {
+      requests.push(String(init?.body));
       const chunk = (content: string) => "data: " + JSON.stringify({choices: [{delta: {content}}]}) + "\n\n";
       return new Response(chunk(responseText.slice(0, 2)) + chunk(responseText.slice(2)) + "data: [DONE]\n\n",
         {headers: {"content-type":"text/event-stream"}});
@@ -185,4 +187,60 @@ it("keeps text-only deliveries and their original bylines in the same private ta
   expect(latest?.revision_history?.map(s => s.byline))
     .toEqual(["主笔 起草", "主笔 改稿", "主笔 改稿", "新名字 改稿", "新名字 改稿"]);
   expect((await histories(separate))[0]?.artifacts[0]?.content).toBe("另一篇。");
+
+  const path = "im/threads/" + original + "/messages";
+  const read = async () => (await owner.request<{messages: PlatformMessageView[]}>(path)).messages;
+  const messages = await read();
+  const third = messages.find(m => m.draft_activity?.revision === 3 && m.task_card?.task_id === latest?.task_id);
+  if (!third || !latest) throw new Error("Missing delivery receipt");
+  expect(third.task_card?.revision).toBe(5);
+  const draft = {task_id: latest.task_id, revision: 3, expected_revision: 5,
+    artifact_id: latest.revision_history?.[2]?.artifacts[0]?.artifact_id};
+  const edit = {
+    body: "保留开头，把结尾缩短到一句", reply_to_message_id: third.message_id,
+    draft_source: draft, client_message_id: randomUUID(), main_agent: true,
+  };
+  const reader = account("reader_only");
+  const {grant} = await owner.request<{grant: {grant_id: string}}>("ledger/grants", {
+    resource_kind: "task", resource_id: latest.task_id, grantee_actor_id: reader.id, scope: "read",
+  }, 201);
+  await reader.request(path, edit, 403);
+  await owner.request("ledger/grants/" + grant.grant_id + "/revoke", {});
+  await reader.request(path, edit, 403);
+  await owner.request("im/threads/" + separate + "/messages", {...edit, client_message_id: randomUUID()}, 404);
+  for (const wrong of [{revision: 5}, {task_id: "other"}, {artifact_id: "other"}, {expected_revision: 4}]) {
+    await owner.request(path, {...edit, draft_source: {...draft, ...wrong}, client_message_id: randomUUID()}, 409);
+  }
+  expect(await read()).toHaveLength(messages.length);
+
+  await owner.request(path, {...edit, body: "这一版多少字？", client_message_id: randomUUID()}, 201);
+  expect((await read()).at(-1)?.body).toContain("V3 共 5 字");
+  expect((await histories(original))[0]?.revision).toBe(5);
+  responseText = "雨停了吗？走吧。";
+  const before = requests.length;
+  await owner.request(path, edit, 201);
+  await owner.request(path, edit, 201);
+  await gateway.botOrchestrator.waitForIdle();
+  expect(requests).toHaveLength(before + 1);
+  expect(requests.at(-1)).toContain("雨停了吗？");
+  expect(requests.at(-1)).not.toContain("雨已经停了");
+  expect(requests.at(-1)).not.toContain("另一篇");
+  gateway.close();
+  gateway = open();
+  await owner.request(path, edit, 201);
+  await owner.request(path, {...edit, client_message_id: randomUUID()}, 409);
+  const sixth = (await histories(original))[0];
+  expect(sixth?.revision).toBe(6);
+  expect(sixth?.revision_history?.slice(0, 5)).toEqual(latest.revision_history);
+  expect(sixth?.revision_history?.[5]).toMatchObject({source_revision: 3, byline: "新名字 改稿"});
+  expect(sixth?.artifacts[0]?.content).toBe(responseText);
+  expect(sixth?.previous_artifacts).toEqual(latest.revision_history?.[2]?.artifacts);
+  expect((await read()).filter(m => m.body === edit.body).map(m => m.reply_to?.message_id)).toEqual([third.message_id]);
+  expect((await histories(separate))[0]?.revision).toBe(1);
+  await send(original, "再改短一点", "走吧。");
+  const seventh = (await histories(original))[0];
+  expect(seventh?.revision).toBe(7);
+  expect(seventh?.previous_artifacts).toEqual(sixth?.artifacts);
+  expect(seventh?.revision_history?.[5]?.source_revision).toBe(3);
+  expect(seventh?.revision_history?.[6]?.source_revision).toBeUndefined();
 });

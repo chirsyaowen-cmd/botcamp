@@ -108,7 +108,12 @@ export class ProjectReviews {
       .get(request.thread_id, main, request.message_id);
     const reply = row && this.store.getMessageByIdForViewer(String(row["message_id"]), owner);
     const consent = this.consents.forMessage(owner, request.message_id);
+    const version = reply?.draft_activity && reply.task_card?.revision_history?.find(
+      v => v.revision === reply.draft_activity?.revision,
+    );
     return {
+      ...(version && reply ? {draft_message_id: reply.message_id,
+        ...(version.source_revision ? {source_revision: version.source_revision} : {})} : {}),
       ...(consent ? {consent} : {}),
       ...(this.recovery.result(owner, request.message_id) ?? {}),
       thread_id: request.thread_id, message_id: request.message_id, status: consent?.status === "pending" ? "awaiting_approval" : reply?.streaming_state ?? "pending",

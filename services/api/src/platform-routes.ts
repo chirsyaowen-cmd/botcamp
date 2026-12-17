@@ -1,5 +1,6 @@
 import { mobileRemoteEnabled } from "./mobile-remote.js";
 import { mobileNotifyFor } from "./mobile-notify.js";
+import { memberProfile } from "./member-profile.js";
 import { botRankFor } from "./botrank/service.js";
 import type { RegionService } from "./a2a/region.js";
 import { collaborationFor } from "./a2a/v55-projects.js";
@@ -227,6 +228,7 @@ export interface PlatformRouteContext {
     readonly runnerOnline: boolean;
     readonly inspections: readonly ConnectionInspection[];
   };
+  readonly revokeOwnedDevice?: (deviceId:string)=>{readonly revoked:boolean};
   readonly getRunnerStatus: (ownerActorId?: string) => PlatformRunnerStatusView;
   readonly getRunnerDeviceHeartbeatStatus?: (
     deviceId: string | null,
@@ -3838,6 +3840,30 @@ export async function handlePlatformRoute(
     };
   }
 
+  const portfolio = /^\/v1\/platform\/portfolio\/([\w-]+)$/.exec(pathname);
+  if (ctx.store.inbox.enabled && (portfolio || pathname==="/v1/platform/runner/unpair") && (method==="GET" || method==="POST")) {
+    const token=resolvePlatformSessionToken({method,headers,bearerToken,searchParams});
+    if(!token || me.kind!=="human" || searchParams.size || ctx.store.resolveActorBySessionToken(token)?.actor_id!==me.actor_id)
+      throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,403,"请使用本人会话。");
+    if(method==="POST")assertJsonContentTypeForAuth(headers,req.rawBody);
+    if(portfolio){
+      botRankFor(ctx.store);
+      return {status:200,body:memberProfile(ctx.store,me.actor_id,portfolio[1]??"",method==="POST"?asObject(req.body):undefined)};
+    }
+    const id=asOptionalString(asObject(req.body)["device_id"]);
+    if(method!=="POST" || !id || !ctx.revokeOwnedDevice || !ctx.store.v55Execution.listDevices(me.actor_id).some(d=>d.device_id===id))
+      throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,403,"只能断开自己的电脑。");
+    return {status:200,body:{revoked:ctx.revokeOwnedDevice(id).revoked}};
+  }
+
+  if (ctx.store.inbox.enabled && pathname==="/v1/platform/im/inbox" && (method==="GET" || method==="POST")) {
+    const token=resolvePlatformSessionToken({method,headers,bearerToken,searchParams});
+    if (!token || searchParams.size || me.kind!=="human" || ctx.store.resolveActorBySessionToken(token)?.actor_id!==me.actor_id)
+      throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,403,"请使用本人登录会话。");
+    if(method==="POST")assertJsonContentTypeForAuth(headers,req.rawBody);
+    return {status:200,body:method==="GET"?ctx.store.inbox.state(me.actor_id):ctx.store.inboxAction(me.actor_id,asObject(req.body))};
+  }
+
   if (pathname === "/v1/platform/im/main-agent" && method === "POST") {
     const bot = ctx.store.projectReviews.main(me.actor_id);
     if (me.kind !== "human" || !bot) {
@@ -3931,7 +3957,9 @@ export async function handlePlatformRoute(
       if (!main || me.kind !== "human" || main.actor_id !== input["main_id"] ||
           !asOptionalString(input["client_message_id"])?.trim() || !asOptionalString(input["body"])?.trim() ||
           ("task_thread_id" in input && "task_title" in input) ||
-          Object.keys(input).some(k => !["main_id", "client_message_id", "body", "task_thread_id", "task_title"].includes(k))) {
+          ("reply_to_message_id" in input && (!("task_thread_id" in input) ||
+            !asOptionalString(input["reply_to_message_id"])?.trim())) ||
+          Object.keys(input).some(k => !["main_id", "client_message_id", "body", "task_thread_id", "task_title", "reply_to_message_id"].includes(k))) {
         throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403, "请核对主 Agent 和消息内容。");
       }
       if ("task_thread_id" in input) {
@@ -4040,11 +4068,17 @@ export async function handlePlatformRoute(
         ctx.store.projectReviews.consents.forMessage(me.actor_id, message.message_id);
       const mainAgentTurn = mainTurn || payload["main_agent"] === true;
       const expectedDraftTaskId = asOptionalString(payload["expected_draft_task_id"]) ?? null;
+      const draftSource = payload["draft_source"] === undefined ? null : asObject(payload["draft_source"]);
+      if (draftSource && (!replyToMessageId || !clientMessageId || !ctx.orchestrator || draft ||
+          forwardedPostId || forwardedMessageId || taskId || !body.trim())) {
+        throw new BotCampApiError(API_ERROR_CODES.VALIDATION_FAILED, 400, "引用稿件需要原消息、请求编号和回复内容。");
+      }
       const executeSendMessageCore = () => {
         const privateDraft = resolveDraft();
         const res = ctx.store.sendMessage({
           threadId,
           mainAgentTurn,
+          ...(draftSource ? {draftSource} : {}),
           expectedDraftTaskId,
           senderActorId: me.actor_id,
           body,
@@ -4123,7 +4157,18 @@ export async function handlePlatformRoute(
               reason: "new_message",
             }),
           });
-          if (!res.selectionReply) ctx.orchestrator?.onHumanThreadMessage({
+          if (res.quotedRevision) {
+            const revision = res.quotedRevision;
+            ctx.events.publish({
+              type: "workspace.task.updated", actorHandle: me.handle,
+              targetActorIds: revision.memberActorIds,
+              payload: Object.freeze({action: "revise", task: revision.task}),
+            });
+            ctx.orchestrator?.reviseWorkspaceTask({
+              ...revision, requester: me, revisionMessage: res.message,
+              feedback: revision.effectiveFeedback, quoted: true,
+            });
+          } else if (!res.selectionReply) ctx.orchestrator?.onHumanThreadMessage({
             threadId,
             message: res.message,
             ...(privateDraft ? { privateDraft } : {}),
@@ -4161,6 +4206,7 @@ export async function handlePlatformRoute(
           businessParams: {
             thread_id: threadId,
             body: body.trim(),
+            ...(draftSource ? {draft_source: draftSource} : {}),
             ...(expectedDraftTaskId ? {expected_draft_task_id: expectedDraftTaskId} : {}),
             ...(draft ? { private_draft: draft } : {}),
             ...(reviewed ? { reviewed_group_draft: true } : {}),
@@ -8175,7 +8221,11 @@ export async function handlePlatformRoute(
         payload["force_supersede_base_contract"],
         "force_supersede_base_contract",
       );
+      const expected = payload["expected_revision"];
+      if (expected!==undefined && (typeof expected!=="number" || !Number.isSafeInteger(expected) || expected<1))
+        throw new BotCampApiError(API_ERROR_CODES.VALIDATION_FAILED,400,"请核对修改版本。");
       const res = ctx.store.beginWorkspaceTaskRevision({
+        ...(expected!==undefined?{expectedRevision:expected}:{}),
         taskId,
         actorId: me.actor_id,
         feedback,

@@ -1011,6 +1011,7 @@ class CollaborationTools {
           main_id, client_message_id, body,
           ...(task_title !== undefined ? { task_title } : {}),
           ...(task_thread_id !== undefined ? { task_thread_id } : {}),
+          ...(turn.reply_to_message_id !== undefined ? {reply_to_message_id: turn.reply_to_message_id} : {}),
         });
         return done(reply as Record<string, unknown>);
       }
