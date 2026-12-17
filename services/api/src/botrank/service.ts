@@ -1,5 +1,5 @@
 import {initRankPolicies,rankContext} from "../storage/pg-runtime.js";
-import {forgetLearnedPreferences, matchingSource, personalRequest, sourceFor} from "./personal.js";
+import {forgetLearnedPreferences, matchingSource, personalRequest, messageMemory, sourceFor} from "./personal.js";
 import {memorySyncRequest, receiveMemorySync, submitMemorySync} from "./memory-sync.js";
 import {sampleProgress} from "./sampling.js";
 import {agreementRequest} from "./agreements.js";
@@ -85,6 +85,10 @@ export class BotRankService {
   }
 
   personal(owner:string,input:unknown){
+    if (input && typeof input === "object" && "kind" in input &&
+        (input.kind === "get-message" || input.kind === "save-message")) {
+      return messageMemory(this.store, this.index, owner, input);
+    }
     return personalRequest(this.db,this.index,owner,input);
   }
 

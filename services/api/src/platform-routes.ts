@@ -3862,7 +3862,7 @@ export async function handlePlatformRoute(
     if (!token || searchParams.size || me.kind!=="human" || ctx.store.resolveActorBySessionToken(token)?.actor_id!==me.actor_id)
       throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,403,"请使用本人登录会话。");
     if(method==="POST")assertJsonContentTypeForAuth(headers,req.rawBody);
-    return {status:200,body:method==="GET"?ctx.store.inbox.state(me.actor_id):ctx.store.inboxAction(me.actor_id,asObject(req.body))};
+    return {status:200,headers:{"cache-control":"private, no-store"},body:method==="GET"?ctx.store.inbox.state(me.actor_id):ctx.store.inboxAction(me.actor_id,asObject(req.body))};
   }
 
   if (pathname === "/v1/platform/im/main-agent" && method === "POST") {

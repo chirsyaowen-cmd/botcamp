@@ -6,6 +6,7 @@ import { isPersonalSelection, maskMemoryText, reviewMemory, type MemorySuggestio
   type PersonalRef, type PersonalView } from "@botcamp/contracts";
 import { invalid } from "../circle-rules.js";
 import { rankContext } from "../storage/pg-runtime.js";
+import type { PlatformStore } from "../platform-store.js";
 import type { BotRankIndex } from "./retrieval.js";
 import { access, atomic, denied, digest, lockPersonalOwner, stale, withdraw, type IntentRow } from "./store.js";
 
@@ -109,10 +110,44 @@ const scopedRows = "FROM br_personal " + withinScope;
 const orderedRows = scopedRows + " ORDER BY updated DESC,id";
 const columns = "id,version,updated,expires,entry_json";
 
+// Resolve one selected version in the same transaction as the private write.
+// Never accept a client-supplied body, matching grant or wider project scope.
+export function messageMemory(store:PlatformStore,index:BotRankIndex,owner:string,raw:object):PersonalView {
+  const action=raw as Extract<PersonalAction,{kind:"get-message"|"save-message"}>;
+  const {kind,threadId,messageId,updatedAt}=action;
+  if ((kind!=="get-message" && kind!=="save-message") ||
+      Object.keys(raw).some(k=>!["kind","threadId","messageId","updatedAt","confirmed"].includes(k)) ||
+      ![threadId,messageId,updatedAt].every(s=>typeof s==="string" && s.length>0 && s.length<=160))
+    invalid("只支持选中的群消息正文和本人私人记忆。");
+  if (kind==="save-message" && action.confirmed!==true) denied("请本人确认本次操作。");
+  const db=store.getDatabaseHandle();
+  return atomic(db,()=>{
+    if(store.getActorById(owner)?.kind!=="human" ||
+       store.getThreadSummaryForActor(threadId,owner).thread_kind!=="group") denied();
+    const message=store.getMessageByIdForViewer(messageId,owner);
+    if(!message || message.thread_id!==threadId || message.is_retracted || message.message_kind==="system" ||
+       message.streaming_state!=="final" || !message.body.trim() || message.updated_at!==updatedAt)
+      stale("原消息已变更或不可用，请重新选择。");
+    // Keep the binding opaque to other readers of the archive. Repeated
+    // confirmations use the existing owner/fingerprint uniqueness constraint.
+    const source="群消息 · "+digest(owner,threadId,messageId,updatedAt).slice(0,22);
+    const text=message.body.trim();
+    const request:PersonalAction=kind==="get-message"?{kind:"list"}:{
+      kind:"save",confirmed:true,items:[{text,source,kind:"need",scope:"private",basis:"explicit",days:30,
+        capture:{origin:"chat",reviewed:true}}]
+    };
+    const view=personalRequest(db,index,owner,request);
+    const items=view.items.filter(m=>m.source===source && m.text===text && m.scope==="private" && m.evidence?.origin==="chat");
+    if(kind==="save-message" && !items.length) stale("该记忆已变化，请在私人记忆中核对。");
+    return {items,revision:digest(source,...items.map(m=>m.id+"-"+m.version))};
+  });
+}
+
 export function personalRequest(db:DatabaseSync,index:BotRankIndex,owner:string,raw:unknown):PersonalView {
   if (!raw || typeof raw!=="object" || Array.isArray(raw) || JSON.stringify(raw).length>60000)
     invalid("无效的个人档案请求。");
   const a=raw as PersonalAction;
+  if (a.kind==="get-message" || a.kind==="save-message") denied("需要先核对群消息的访问权限。");
   if (a.kind!=="list" && a.kind!=="suggestions" && a.confirmed!==true) denied("请本人确认本次操作。");
   const {circleId,ifRevision,known}=a;
   if(known!==undefined && (!ifRevision || !isPersonalSelection(known)))invalid("请重新选择档案版本。");

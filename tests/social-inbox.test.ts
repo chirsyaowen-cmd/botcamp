@@ -117,3 +117,75 @@ it("updates group assistants atomically and retains the shared helper for other 
     expect(members()).toContain(helper);
   } finally {gateway.close();}
 });
+
+it("keeps personal stars independent from confirmed memories and rechecks the selected message", async () => {
+  let modelCalls = 0;
+  const gateway = new BotCampApiGateway({
+    platformDbPath: ":memory:", autoSeedPlatform: false, allowDevImpersonation: false,
+    defaultBrowserPrincipalId: null, cloudLlmFetch: async () => { modelCalls++; throw Error("Unexpected inference"); },
+  });
+  try {
+    const store = gateway.platformStore;
+    store.inbox.enable();
+    const register = (handle:string) => store.registerHumanAccount({handle,display_name:handle,password:"Example-13579!"});
+    const a = register("sender"), b = register("reader"), outsider = register("stranger");
+    const sender = a.actor.actor_id, reader = b.actor.actor_id;
+    const {room} = store.inboxAction(sender,{action:"create",title:"Group",members:[reader],client_thread_id:"new"}) as {room:string};
+    store.inboxAction(reader,{action:"agree",thread_id:room});
+    const send = (body:string) => store.sendMessage({threadId:room,senderActorId:sender,body}).message;
+    send("unselected context");
+    const message = send("Bring the tripod");
+    const star = (action:string) => store.inboxAction(reader,{action,thread_id:room,message_id:message.message_id});
+    const call = async (session:string, body:object, status=200) => {
+      const response = await gateway.dispatch({method:"POST",path:"/v1/platform/personal-agent",
+        headers:{authorization:"Bearer "+session},body});
+      expect(response.status,JSON.stringify(response.body)).toBe(status);
+      return (response.body as {items:{id:string;version:number}[]}).items;
+    };
+    const token = b.session_token;
+    const selected = {threadId:room,messageId:message.message_id,updatedAt:message.updated_at};
+    const save = {kind:"save-message",...selected,confirmed:true};
+    const read = {kind:"get-message",...selected};
+    const stars = () => store.inbox.state(reader).stars;
+    const before = store.getDatabaseHandle().prepare("SELECT COUNT(*) AS n FROM im_messages").get();
+    star("star");
+    star("star");
+    expect(stars()).toEqual([message.message_id]);
+    expect(store.inbox.state(sender).stars).toEqual([]);
+    expect(await call(token,{kind:"list"})).toEqual([]);
+    expect(await call(token,read)).toEqual([]);
+    await call("invalid",save,401);
+    await call(outsider.session_token,save,403);
+    await call(token,{...save,confirmed:false},403);
+    await call(token,{...save,scope:"matching"},400);
+    await call(token,{...save,items:[{text:"other"}]},400);
+    await call(token,{...save,updatedAt:"stale"},409);
+    expect(await call(token,{kind:"list"})).toEqual([]);
+    const records = await call(token,save);
+    expect(records).toMatchObject([{text:message.body,kind:"need",scope:"private",basis:"explicit",evidence:{origin:"chat"}}]);
+    expect(await call(token,save)).toEqual(records);
+    expect(await call(a.session_token,read)).toEqual([]);
+    expect(JSON.stringify(records)).not.toContain("unselected context");
+    const record = records[0];
+    if (!record) throw Error("Missing memory");
+    const remove = {kind:"delete",id:record.id,version:record.version,confirmed:true};
+    await call(a.session_token,remove,409);
+    star("unstar");
+    star("unstar");
+    expect(stars()).toEqual([]);
+    expect(await call(token,read)).toEqual(records);
+    star("star");
+    expect(await call(token,remove)).toEqual([]);
+    expect(stars()).toEqual([message.message_id]);
+    expect(store.getDatabaseHandle().prepare("SELECT COUNT(*) AS n FROM im_messages").get()).toEqual(before);
+    expect(modelCalls).toBe(0);
+    store.retractMessage({messageId:message.message_id,actorId:sender});
+    expect(stars()).toEqual([]);
+    expect(()=>star("star")).toThrow();
+    await call(token,save,409);
+    const second = send("New message");
+    store.removeMemberFromThread({actorId:reader,threadId:room,targetHandleOrActorId:reader});
+    await call(token,{...save,messageId:second.message_id,updatedAt:second.updated_at},403);
+    expect(await call(token,{kind:"list"})).toEqual([]);
+  } finally { gateway.close(); }
+});

@@ -94,8 +94,12 @@ export class SocialInbox {
         const pin=r["pin"] && this.store.getMessageByIdForViewer(String(r["pin"]),me);
         return {...r,pin:pin && !pin.is_retracted ? pin:null};
       });
-    const stars=this.db.prepare(`SELECT message FROM im_stars s JOIN im_members m ON s.room=m.thread_id AND s.actor=m.actor_id
-      WHERE s.actor=?`).all(me).map(s=>s["message"]);
+    const stars=this.db.prepare(`SELECT s.message,i.sender_actor_id FROM im_stars s
+      JOIN im_members m ON s.room=m.thread_id AND s.actor=m.actor_id
+      JOIN im_messages i ON i.thread_id=s.room AND i.message_id=s.message
+      WHERE s.actor=? AND i.retracted_at IS NULL`).all(me)
+      .filter(row=>!this.store.isBlockedEitherDirection(me,String(row["sender_actor_id"])))
+      .map(row=>row["message"]);
     const pending:Record<string,string>={};
     for(const t of threads) {
       const peer=t.peer_actor;

@@ -309,6 +309,8 @@ const personalFields: Record<PersonalAction["kind"], string[]> = {
   list: [], suggestions: [], adopt: ["suggestionId", "confirmed"], save: ["items", "confirmed"],
   replace: ["id", "version", "item", "confirmed"], delete: ["id", "version", "confirmed"],
   clear: ["revision", "confirmed"],
+  "get-message": ["threadId", "messageId", "updatedAt"],
+  "save-message": ["threadId", "messageId", "updatedAt", "confirmed"],
 };
 function checkPersonalPayload(action: Record<string, unknown>) {
   const flat = (value: unknown, fields: string[]) => jsonObject(value) &&
@@ -329,7 +331,7 @@ function checkPersonalPayload(action: Record<string, unknown>) {
       (kind === "replace" ? !entry(item) : item !== undefined)) {
     invalidCli("Provide a PersonalAction with only selected fields. Use personal import or review for raw text.");
   }
-  if (kind !== "list" && kind !== "suggestions" && action.confirmed !== true) {
+  if (kind !== "list" && kind !== "suggestions" && kind !== "get-message" && action.confirmed !== true) {
     throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403, "Review and confirm this action first.");
   }
 }
