@@ -351,6 +351,7 @@ export type ReverseMcpToolName =
   | "personal.pending"
   | "personal.specialist_turn"
   | "personal.main_turn"
+  | "personal.schedule_run"
   | "personal.compare_drafts"
   | "personal.publish_confirmed"
   | "personal.sync"
@@ -386,6 +387,8 @@ export interface CollaborationMcpScope {
       readonly reply_to_message_id?: string;
       readonly draft_source?: DraftSource;
     };
+    /** A read-only grant for one run, never a schedule listing or a confirmation. */
+    readonly scheduleRun?: ScheduleRunSelection;
     /** The host fixes both deliveries. Does not grant task history access. */
     readonly compareDrafts?: DraftComparisonInput;
     /** The trusted host supplies only the exact post already confirmed by the owner. */
@@ -414,6 +417,18 @@ export interface CollaborationMcpScope {
     readonly allowSuggest?: boolean;
     readonly search?: {readonly query: string; readonly consentTo: RegionCode};
   };
+}
+
+export interface ScheduleRunSelection {
+  readonly schedule_id: string;
+  readonly run_id: string;
+}
+
+export function scheduleRunEndpoint(input: Partial<ScheduleRunSelection>): string | undefined {
+  const {schedule_id, run_id} = input;
+  if (typeof schedule_id !== "string" || !/^[\w-]+$/.test(schedule_id) ||
+      typeof run_id !== "string" || !/^[\w-]+$/.test(run_id)) return undefined;
+  return "/v1/platform/schedules/" + schedule_id + "/runs?run_id=" + run_id;
 }
 
 export interface DraftComparisonInput {

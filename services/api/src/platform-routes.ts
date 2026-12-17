@@ -9027,17 +9027,42 @@ export async function handlePlatformRoute(
     );
   };
 
+  // Never resolve an owner confirmation through a demo handle, a URL token
+  // or a bot identity. A preview can await a provider after logout.
+  const schedules = ctx.store.managedSchedules;
+  const assertScheduleSession = (history = false) => {
+    const token = resolvePlatformSessionToken({method, headers, bearerToken});
+    if (me.kind !== "human" || !token ||
+        [...searchParams.keys()].some(k => !history || !["limit", "offset", "run_id"].includes(k)) ||
+        ctx.store.resolveActorBySessionToken(token)?.actor_id !== me.actor_id) {
+      throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403, "请使用本人登录会话。");
+    }
+  };
+  const scheduleAction = async (id: string | null, payload: Record<string, unknown>) => {
+    assertScheduleSession();
+    assertJsonContentTypeForAuth(headers, req.rawBody);
+    const body = await schedules.action(me.actor_id, id, payload);
+    assertScheduleSession();
+    return {status: 200, headers: {"cache-control": "private, no-store"}, body};
+  };
+
   if (method === "GET" && pathname === "/v1/platform/schedules") {
+    const items = ctx.store.listBotSchedulesForActor(me.actor_id);
+    if (!ctx.store.inbox.enabled && !resolvePlatformSessionToken({method, headers, bearerToken})) {
+      return {status: 200, body: {items: items.filter(s => !schedules.has(s.schedule_id))}};
+    }
+    assertScheduleSession();
     return {
       status: 200,
-      body: Object.freeze({
-        items: ctx.store.listBotSchedulesForActor(me.actor_id),
-      }),
+      headers: {"cache-control": "private, no-store"},
+      body: Object.freeze({items, managed: schedules.list(me.actor_id)}),
     };
   }
 
   if (method === "POST" && pathname === "/v1/platform/schedules") {
     const payload = asObject(req.body);
+    if ("action" in payload) return scheduleAction(null, payload);
+    if (ctx.store.inbox.enabled) assertScheduleSession();
     const cadenceKind = parseStrictOptionalCadenceKind(payload);
     const precheckMode = parseStrictOptionalPrecheckMode(payload);
     const sourceTaskId =
@@ -9116,7 +9141,7 @@ export async function handlePlatformRoute(
   const scheduleRunsMatch =
     /^\/v1\/platform\/schedules\/([^/]+)\/runs$/.exec(pathname);
   if (method === "GET" && scheduleRunsMatch) {
-    const scheduleId = decodeSegment(scheduleRunsMatch[1]);
+    const scheduleId = decodeSegment(scheduleRunsMatch[1]).trim();
     let limit: number | undefined;
     if (searchParams.has("limit")) {
       const rawLimit = searchParams.get("limit")?.trim() ?? "";
@@ -9157,6 +9182,22 @@ export async function handlePlatformRoute(
       }
       offset = parsedOffset;
     }
+    if (schedules.has(scheduleId)) {
+      assertScheduleSession(true);
+      const runId = searchParams.get("run_id") ?? undefined;
+      if (runId !== undefined && (!runId.trim() || searchParams.getAll("run_id").length !== 1)) {
+        throw new BotCampApiError(API_ERROR_CODES.VALIDATION_FAILED, 400, "请指定一次执行记录。");
+      }
+      return {
+        status: 200,
+        headers: {"cache-control": "private, no-store"},
+        body: schedules.history(me.actor_id, scheduleId, limit, offset, runId),
+      };
+    }
+    if (searchParams.has("run_id")) {
+      throw new BotCampApiError(API_ERROR_CODES.NOT_FOUND, 404, "没有该执行记录。");
+    }
+    if (ctx.store.inbox.enabled) assertScheduleSession(true);
     const history = ctx.store.listBotScheduleRuns({
       scheduleId,
       ownerActorId: me.actor_id,
@@ -9169,8 +9210,10 @@ export async function handlePlatformRoute(
   const scheduleTestRunMatch =
     /^\/v1\/platform\/schedules\/([^/]+)\/test-run$/.exec(pathname);
   if (method === "POST" && scheduleTestRunMatch) {
-    const scheduleId = decodeSegment(scheduleTestRunMatch[1]);
+    const scheduleId = decodeSegment(scheduleTestRunMatch[1]).trim();
     const payload = asObject(req.body);
+    if (schedules.has(scheduleId)) return scheduleAction(scheduleId, {...payload, action: "trial"});
+    if (ctx.store.inbox.enabled) assertScheduleSession();
     const forceRun =
       asStrictOptionalScheduleBoolean(payload, "force_run") ?? false;
 
@@ -9236,8 +9279,10 @@ export async function handlePlatformRoute(
     pathname,
   );
   if (method === "PATCH" && schedulePatchMatch) {
-    const scheduleId = decodeSegment(schedulePatchMatch[1]);
+    const scheduleId = decodeSegment(schedulePatchMatch[1]).trim();
     const payload = asObject(req.body);
+    if ("action" in payload) return scheduleAction(scheduleId, payload);
+    if (ctx.store.inbox.enabled) assertScheduleSession();
     const status = parseStrictOptionalScheduleStatus(payload);
     const cadenceKind = parseStrictOptionalCadenceKind(payload);
     const precheckMode = parseStrictOptionalPrecheckMode(payload);
@@ -9296,7 +9341,9 @@ export async function handlePlatformRoute(
   }
 
   if (method === "DELETE" && schedulePatchMatch) {
-    const scheduleId = decodeSegment(schedulePatchMatch[1]);
+    const scheduleId = decodeSegment(schedulePatchMatch[1]).trim();
+    if (schedules.has(scheduleId)) return scheduleAction(scheduleId, {action: "delete"});
+    if (ctx.store.inbox.enabled) assertScheduleSession();
     const deleted = ctx.store.deleteBotSchedule({
       scheduleId,
       ownerActorId: me.actor_id,

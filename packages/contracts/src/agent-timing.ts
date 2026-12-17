@@ -441,3 +441,5 @@ export function timingTurn(
     "。"
   );
 }
+
+export { clock as parseClockMinute, instant as timingInstant };

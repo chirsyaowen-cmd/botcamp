@@ -6,7 +6,8 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { parseArgs } from "node:util";
 import {
-  API_ERROR_CODES, BotCampApiError, changeShelf, emptyShelf, shelfScope, collaborationEndpoint, draftComparisonEndpoint,
+  API_ERROR_CODES, BotCampApiError, changeShelf, emptyShelf, shelfScope, collaborationEndpoint, draftComparisonEndpoint, scheduleRunEndpoint,
+  parseSchedule, type ScheduleChoices,
   type ApiErrorEnvelope, type LocalGoal, type PrivateShelf, type ShelfChange,
   type V55Action, type V55Home, type RegionAction, type RegionHome,
 } from "@botcamp/contracts";
@@ -461,6 +462,16 @@ async function collabCommand(args: readonly string[], stdinFd: number) {
     const source=args[2]??"AI";
     return args[1]==="prompt"?{prompt:personalPrompt(source)}:{items:parsePersonalSummary(fs.readFileSync(stdinFd,"utf8"),source)};
   }
+  if (args[0] === "schedules" && ["--help","-h"].includes(args[1]??"")) return {
+    usage: "collab schedules --api-url URL [--json -] (BOTCAMP_SESSION_TOKEN)",
+    actions: ["list", "propose", "draft", "trial", "confirm", "runs", "pause", "resume", "revoke", "end", "delete"],
+    propose: "Supply action=propose, text and an optional IANA timezone. Review and complete the proposal before saving a draft.",
+    draft: "Provide action=draft, request_id and plan. Review the draft, source, assistant, cost and destination before confirming.",
+    trial: "Supply schedule_id, version, request_id and read=true. Preview only.",
+    confirm: "Only the owner can submit schedule_id, version, confirmed=true, read=true and send=true for an explicit recurring send grant.",
+    runs: "Supply schedule_id and optionally run_id or pagination fields limit and offset.",
+    manage: "Supply schedule_id and version. Use revoke for external delivery only. Deleting a task and its history requires confirmed=true.",
+  };
   if (args[0] === "botrank" && ["--help","-h"].includes(args[1]??"")) return {
     usage:"collab botrank (--db-path FILE | --api-url URL | --postgres) [--json RankAction] (BOTCAMP_SESSION_TOKEN)",
     actions:["list","preview","suggestion","publish","pause","resume","withdraw","consent","ask","negotiate","feedback","trace","allocate","arrange","sample","agreements","agreement","attest","credentials","revokeAttestation","identity","export","import","revokeExport"],
@@ -486,9 +497,10 @@ async function collabCommand(args: readonly string[], stdinFd: number) {
     usage: "collab <action> (--db-path <existing SQLite file> | --api-url <base URL> | --postgres) --token <human session> [--json <object>]",
     main: "collab main --api-url URL --json '{\"main_id\":\"…\",\"client_message_id\":\"…\",\"body\":\"…\"}' (repeat unchanged to read the reply)",
     review: "collab review-consent --api-url URL --json '{\"action\":\"allow\",\"consent_id\":\"…\",\"limit_reads\":3}' (owner only, decline or revoke without limit_reads)",
+    schedules: "collab schedules --help",
     compare: 'collab compare-drafts --api-url URL --json \'{"task_id":"…","from_artifact_id":"…","to_artifact_id":"…"}\'',
     publish: "collab publish-confirmed --api-url URL --json - (human-approved author_actor_id, client_post_id, body, confirmed:true and draft_source:null or {task_id,artifact_id,revision,content}; retry unchanged)",
-    actions: ["home", "review-consent", "main", "specialists", "compare-drafts", "publish-confirmed", ...collabActions, "shelf","personal","mobile-notify"],
+    actions: ["home", "review-consent", "main", "specialists","schedules", "compare-drafts", "publish-confirmed", ...collabActions, "shelf","personal","mobile-notify"],
     privateTask: "For main, add task_title to start a task. To continue, pass the returned thread_id as task_thread_id with a new client_message_id. Pass a prior draft_message_id as reply_to_message_id to refer to that version. For a selected passage add draft_source {task_id,revision,expected_revision,artifact_id,selection:{start,text}} (UTF-16 offset).",
     regional: "collab region --help",
     circles: "collab circle --help",
@@ -512,7 +524,7 @@ async function collabCommand(args: readonly string[], stdinFd: number) {
   const apiUrl = values["api-url"]?.trim().replace(/\/+$/, "");
   const file = values["shelf-file"]?.trim();
   const token = (values.token ?? process.env["BOTCAMP_SESSION_TOKEN"])?.trim();
-  if (!action || !(regional ? [...regionalReads,...regionActions] : ["home","main","specialists","compare-drafts","publish-confirmed","review-consent","shelf","circle","botrank","personal","mobile-notify",...collabActions]).includes(action)) invalidCli("Unknown action. See collab --help.");
+  if (!action || !(regional ? [...regionalReads,...regionActions] : ["home","main","specialists","schedules","compare-drafts","publish-confirmed","review-consent","shelf","circle","botrank","personal","mobile-notify",...collabActions]).includes(action)) invalidCli("Unknown action. See collab --help.");
   if ([apiUrl, dbPath, values.postgres].filter(Boolean).length !== 1)
     invalidCli("Choose exactly one of --api-url, --db-path and --postgres.");
   const pg=values.postgres ? postgresFromEnv(process.env) : undefined;
@@ -520,7 +532,7 @@ async function collabCommand(args: readonly string[], stdinFd: number) {
   if (regional && !apiUrl) invalidCli("Regional commands require the home gateway --api-url.");
   if (apiUrl) {
     const url = new URL(apiUrl);
-    if ((regional || ["main","specialists","compare-drafts","publish-confirmed","review-consent","botrank","personal","mobile-notify","submit-step"].includes(action)) && url.protocol !== "https:" && !["localhost","127.0.0.1","[::1]"].includes(url.hostname)) {
+    if ((regional || ["main","specialists","schedules","compare-drafts","publish-confirmed","review-consent","botrank","personal","mobile-notify","submit-step"].includes(action)) && url.protocol !== "https:" && !["localhost","127.0.0.1","[::1]"].includes(url.hostname)) {
       invalidCli("Regional commands require HTTPS outside loopback.");
     }
     if (!["https:", "http:"].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
@@ -541,20 +553,22 @@ async function collabCommand(args: readonly string[], stdinFd: number) {
   const cursor = action === "home" && typeof input.cursor === "string" ? input.cursor : undefined;
   const body = ["home", "shelf", "circle","botrank","personal","mobile-notify"].includes(action) ? undefined : { ...input, kind: action };
 
-  async function request(route: string, payload?: Record<string, unknown>) {
+  async function request(route: string, payload?: Record<string, unknown>, method = payload ? "POST" : "GET") {
     let response: Response;
     let result: unknown;
     try {
       response = await fetch(apiUrl + route, {
-        method: payload ? "POST" : "GET", redirect: "error",
-        signal: AbortSignal.timeout((action === "circle" && payload?.useModel === true) || action === "botrank" ? 50_000 : 30_000),
+        method, redirect: "error",
+        signal: AbortSignal.timeout(action === "schedules" && payload?.action === "trial" ? 90_000 :
+          (action === "circle" && payload?.useModel === true) || action === "botrank" ? 50_000 : 30_000),
         headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
         ...(payload ? { body: JSON.stringify(payload) } : {}),
       });
       result = await response.json();
     } catch {
       throw new BotCampApiError(API_ERROR_CODES.OUTCOME_UNKNOWN_RECONCILE_REQUIRED, 502,
-        payload ? (regional ? "Check collab region home before retrying." : "Check collab home before repeating this action.") : "Unable to read the collaboration API.", !payload);
+        action === "schedules" && method !== "GET" ? "Check the schedule and its history before retrying." :
+        payload ? (regional ? "Check collab region home before retrying." : "Check collab home before repeating this action.") : "Unable to read the collaboration API.", method === "GET");
     }
     if (!response.ok) {
       const error = (result as Partial<ApiErrorEnvelope>)?.error;
@@ -564,6 +578,38 @@ async function collabCommand(args: readonly string[], stdinFd: number) {
     return result;
   }
 
+  if (action === "schedules") {
+    if (!apiUrl) invalidCli("Schedules require --api-url.");
+    const {schedule_id, ...data} = input;
+    const root = "/v1/platform/schedules";
+    if (values.json === undefined || data.action === "list") return request(root);
+    if (data.action === "propose") {
+      if (typeof data.text !== "string" || !data.text.trim() ||
+          (data.timezone !== undefined && typeof data.timezone !== "string")) invalidCli("Supply text and an optional timezone.");
+      const {managed} = await request(root) as {managed: {options: ScheduleChoices}};
+      return {status: "pending_owner_review", plan: parseSchedule(data.text, managed.options, data.timezone), options: managed.options};
+    }
+    if (data.action === "draft" && schedule_id === undefined) return request(root, data);
+    if (typeof schedule_id !== "string" || !/^[\w-]+$/.test(schedule_id)) invalidCli("Specify schedule_id.");
+    const path = root + "/" + schedule_id;
+    if (data.action === "runs") {
+      if (data.run_id !== undefined) {
+        const route = scheduleRunEndpoint(input);
+        if (!route) invalidCli("Specify a valid run_id.");
+        return request(route);
+      }
+      const query = new URLSearchParams();
+      for (const field of ["limit", "offset"]) {
+        if (data[field] !== undefined) query.set(field, String(data[field]));
+      }
+      return request(path + "/runs" + (query.size ? "?" + query : ""));
+    }
+    if (data.action === "trial") return request(path + "/test-run", data);
+    if (data.action === "delete" && data.confirmed === true) return request(path, undefined, "DELETE");
+    if (typeof data.action === "string" && ["draft","confirm","pause","resume","revoke","end"].includes(data.action))
+      return request(path, data, "PATCH");
+    invalidCli("Check the action and owner confirmation. See collab schedules --help.");
+  }
   if (action === "publish-confirmed") {
     if (!apiUrl || input.confirmed !== true) invalidCli("Owner confirmation and --api-url are required.");
     return request("/v1/platform/social/posts", input);

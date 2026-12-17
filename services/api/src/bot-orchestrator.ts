@@ -4978,6 +4978,7 @@ export class BotOrchestrator {
     const resolvedOwner = ownerActorId
       ? this.store.resolveRunnerOwnerActorId(ownerActorId)
       : undefined;
+    this.store.managedSchedules.stopRunning(resolvedOwner);
     if (resolvedOwner === undefined) {
       this.pendingDualMentionReviewByTask.clear();
     }

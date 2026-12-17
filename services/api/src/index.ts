@@ -2084,6 +2084,7 @@ export class BotCampApiGateway {
           ? { fetchImpl: options.cloudLlmFetch }
           : {}),
       });
+    this.platformStore.managedSchedules.driver = this.cloudLlmDriver;
     this.cliMemoryService = new CliMemoryService({
       store: this.platformStore,
       events: this.platformEvents,
@@ -2639,14 +2640,24 @@ export class BotCampApiGateway {
   }
 
   async tickDueBotSchedules(nowMs?: number): Promise<number> {
-    const run=()=>this.botOrchestrator.runDueSchedulesWithMemoryPulses(nowMs);
-    const res = this.postgresTasks ? await this.postgresTasks.coordinate("schedules",run) : await run();
-    if(!res)return 0;
-    let count=res.scheduleRuns.length + res.memoryPulsesEnqueued;
-    const failures:unknown[]=[];
+    const run = async () => {
+      const legacy = await this.botOrchestrator.runDueSchedulesWithMemoryPulses(nowMs);
+      const failures: unknown[] = [];
+      const now = nowMs ?? Date.now();
+      // Deliver due reminders before waiting for a model or a paired device.
+      const notices = this.deliverDueNotices(now, failures);
+      const managed = await this.platformStore.managedSchedules.tick(now);
+      if (failures.length) throw new AggregateError(failures, "Private delivery failed");
+      return legacy.scheduleRuns.length + legacy.memoryPulsesEnqueued + notices + managed;
+    };
+    return this.postgresTasks ? (await this.postgresTasks.coordinate("schedules", run)) ?? 0 : run();
+  }
+
+  private deliverDueNotices(nowMs: number, failures: unknown[]): number {
+    let count = 0;
     for(const owner of this.platformStore.notices.owners()){
       let ids:string[];
-      try { ids=this.platformStore.deliverPrivateNotices(owner,nowMs??Date.now()); }
+      try { ids=this.platformStore.deliverPrivateNotices(owner,nowMs); }
       catch(error){ failures.push(error); continue; }
       count+=ids.length;
       for(const id of ids){
@@ -2661,7 +2672,6 @@ export class BotCampApiGateway {
           }});
       }
     }
-    if(failures.length)throw new AggregateError(failures,"Private delivery failed");
     return count;
   }
 

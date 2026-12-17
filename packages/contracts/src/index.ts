@@ -65,3 +65,4 @@ export { draftByline, draftSelection, draftReviewIntent, type DraftSource, type 
 export * from "./collaboration-suggestion.js";
 export * from "./agent-timing.js";
 export { extract as extractStyles, learn as learnStyle, mergeStyle, type StyleDecision } from "./specialist-learning.js";
+export * from "./schedule.js";

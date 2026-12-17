@@ -1,3 +1,4 @@
+import { ManagedSchedules } from "./managed-schedules.js";
 import type { TimingInference } from "./agent-timing.js";
 import { PrivateNotices, type PrivateNotice } from "./private-notices.js";
 import {checkDraftAccess, locateDraft} from "./draft-excerpt.js";
@@ -5486,6 +5487,7 @@ export class PlatformStore {
     return this.runInTransaction(()=>this.inbox.apply(me,input));
   }
   readonly notices: PrivateNotices;
+  readonly managedSchedules: ManagedSchedules;
   readonly projectReviews: ProjectReviews;
   readonly v55Execution: V55Execution;
   private a2aRuntimeHooks: {
@@ -5582,6 +5584,7 @@ export class PlatformStore {
     this.inbox = new SocialInbox(this,this.db);
     this.projectReviews = new ProjectReviews(this);
     this.notices = new PrivateNotices(this);
+    this.managedSchedules = new ManagedSchedules(this);
     if (options?.postgres) initSharedState(this.db);
     this.ledger = new BcTaskLedger({
       db: this.db,
@@ -36311,6 +36314,31 @@ export class PlatformStore {
     return Object.freeze(rows.map((r) => this.hydrateBotScheduleRow(r)));
   }
 
+  // A legacy thread ID is never a grant to run or preview in a shared room.
+  // Keep existing owner-only schedules working without exposing their inputs.
+  private assertLegacySchedulePrivate(owner: string, threadId: string, botId: string) {
+    const members = this.getThreadMemberActorIds(threadId);
+    const peer = members.find(id => id !== owner);
+    const trusted = (id: string) => {
+      const bot = this.getActorRowById(id);
+      return bot?.kind === "bot" &&
+        (bot.owner_actor_id === owner || (bot.owner_actor_id === null && bot.bot_engine === "builtin")) &&
+        !this.isBlockedEitherDirection(owner, id);
+    };
+    if (this.getThreadRow(threadId)?.thread_kind !== "direct" || members.length !== 2 ||
+        !members.includes(owner) || !peer || !trusted(peer) || !trusted(botId)) {
+      throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403,
+        "定时任务只能在本人与助手的私聊中执行。");
+    }
+  }
+
+  private assertLegacyScheduleChange(id: string | null, activating: boolean) {
+    if ((id && this.managedSchedules.has(id)) || (activating && this.inbox.enabled)) {
+      throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403,
+        "请在定时任务中核对内容和权限后确认。");
+    }
+  }
+
   createBotSchedule(params: {
     readonly ownerActorId: string;
     readonly sourceTaskId?: string | null;
@@ -36331,6 +36359,7 @@ export class PlatformStore {
     readonly activateImmediately?: boolean;
     readonly enabled?: boolean;
   }): BotScheduleView {
+    this.assertLegacyScheduleChange(null, params.activateImmediately === true || params.enabled === true);
     const owner = this.requireActorRowById(params.ownerActorId);
     const sourceTask =
       params.sourceTaskId && params.sourceTaskId.trim().length > 0
@@ -36363,7 +36392,16 @@ export class PlatformStore {
     let resolvedThreadId =
       params.targetThreadId?.trim() || sourceTask?.thread_id || "";
     if (resolvedThreadId.length > 0) {
-      this.requireThreadMembership(resolvedThreadId, owner.actor_id, false);
+      const {thread} = this.requireThreadMembership(resolvedThreadId, owner.actor_id, false);
+      // The memory callback room can include several CLI assistants and later
+      // gain human members. Keep its scheduled work in a private owner DM.
+      if (thread.thread_kind === "group" && botRow.bot_engine === "local_oar" &&
+          botRow.owner_actor_id === owner.actor_id &&
+          this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='platform_cli_memory_state'").get() &&
+          this.db.prepare("SELECT 1 FROM platform_cli_memory_state WHERE owner_actor_id=? AND memory_thread_id=?")
+            .get(owner.actor_id, resolvedThreadId)) {
+        resolvedThreadId = this.createOrGetDirectThread(owner.actor_id, botRow.handle).thread.thread_id;
+      }
     } else {
       const dm = this.createOrGetDirectThread(owner.actor_id, botRow.handle);
       resolvedThreadId = dm.thread.thread_id;
@@ -36572,6 +36610,9 @@ export class PlatformStore {
       params.activateImmediately === true || params.enabled === true
         ? "active"
         : "paused";
+    if (status === "active") {
+      this.assertLegacySchedulePrivate(owner.actor_id, resolvedThreadId, botRow.actor_id);
+    }
     const nextRunAt = computeNextScheduleRunAt({
       status,
       cadenceKind,
@@ -36686,6 +36727,10 @@ export class PlatformStore {
             ? "active"
             : "paused"
           : existing.status;
+    this.assertLegacyScheduleChange(existing.schedule_id, nextStatus === "active");
+    if (nextStatus === "active") {
+      this.assertLegacySchedulePrivate(existing.owner_actor_id, existing.target_thread_id, existing.bot_actor_id);
+    }
     const validCadences = new Set<BotScheduleCadenceKind>([
       "daily",
       "weekdays",
@@ -37072,6 +37117,7 @@ export class PlatformStore {
         "无权删除他人的定时任务。",
       );
     }
+    this.assertLegacyScheduleChange(existing.schedule_id, false);
     this.db
       .prepare("DELETE FROM platform_bot_schedules WHERE schedule_id = ?")
       .run(existing.schedule_id);
@@ -37181,6 +37227,8 @@ export class PlatformStore {
         );
       }
 
+      this.assertLegacyScheduleChange(existing.schedule_id, false);
+      this.assertLegacySchedulePrivate(existing.owner_actor_id, existing.target_thread_id, existing.bot_actor_id);
       const forceRun = params.forceRun === true;
       const fingerprintBefore = this.computeThreadPrecheckFingerprint(
         existing.target_thread_id,
@@ -37272,21 +37320,22 @@ export class PlatformStore {
     });
   }
 
+  private dueLegacySchedules(nowIso: string) {
+    return this.prepareStmt(
+      `SELECT s.* FROM platform_bot_schedules s
+       JOIN im_threads t ON t.thread_id = s.target_thread_id
+       WHERE s.status = 'active' AND s.next_run_at <= ? AND t.thread_kind = 'direct'
+         AND NOT EXISTS (SELECT 1 FROM managed_schedules m WHERE m.schedule_id = s.schedule_id)
+       ORDER BY s.next_run_at ASC LIMIT 25`,
+    ).all(nowIso) as unknown as Parameters<PlatformStore["hydrateBotScheduleRow"]>[0][];
+  }
+
   claimDueBotSchedules(nowMs = Date.now()): readonly PrepareBotScheduleRunResult[] {
     if (this.closed) {
       return Object.freeze([]);
     }
     const nowIso = new Date(nowMs).toISOString();
-    const dueRows = this.prepareStmt(
-      `SELECT * FROM platform_bot_schedules
-       WHERE status = 'active'
-         AND next_run_at IS NOT NULL
-         AND next_run_at <= ?
-       ORDER BY next_run_at ASC
-       LIMIT 25`,
-    ).all(nowIso) as unknown as Parameters<
-      PlatformStore["hydrateBotScheduleRow"]
-    >[0][];
+    const dueRows = this.dueLegacySchedules(nowIso);
 
     if (dueRows.length === 0) {
       return Object.freeze([]);
@@ -37310,6 +37359,7 @@ export class PlatformStore {
             return null;
           }
 
+          this.assertLegacySchedulePrivate(existing.owner_actor_id, existing.target_thread_id, existing.bot_actor_id);
           const nextRunAt = computeNextScheduleRunAt({
             status: existing.status,
             cadenceKind: existing.cadence_kind,
@@ -37713,6 +37763,8 @@ export class PlatformStore {
       );
     }
 
+    this.assertLegacyScheduleChange(existing.schedule_id, false);
+    this.assertLegacySchedulePrivate(existing.owner_actor_id, existing.target_thread_id, existing.bot_actor_id);
     const forceRun = params.forceRun === true;
     const fingerprintBefore = this.computeThreadPrecheckFingerprint(
       existing.target_thread_id,
@@ -37884,16 +37936,7 @@ export class PlatformStore {
       return Object.freeze([]);
     }
     const nowIso = new Date(nowMs).toISOString();
-    const dueRows = this.prepareStmt(
-      `SELECT * FROM platform_bot_schedules
-       WHERE status = 'active'
-         AND next_run_at IS NOT NULL
-         AND next_run_at <= ?
-       ORDER BY next_run_at ASC
-       LIMIT 25`,
-    ).all(nowIso) as unknown as Parameters<
-      PlatformStore["hydrateBotScheduleRow"]
-    >[0][];
+    const dueRows = this.dueLegacySchedules(nowIso);
 
     if (dueRows.length === 0) {
       return Object.freeze([]);
@@ -37917,6 +37960,7 @@ export class PlatformStore {
             return null;
           }
 
+          this.assertLegacySchedulePrivate(existing.owner_actor_id, existing.target_thread_id, existing.bot_actor_id);
           const nextRunAt = computeNextScheduleRunAt({
             status: existing.status,
             cadenceKind: existing.cadence_kind,

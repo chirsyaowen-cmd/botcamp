@@ -3,7 +3,7 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { redactSensitiveDiagnostics } from "@botcamp/agent-adapter";
 import {
-  preferencePlan, importMemory, reviewMemory, personalPrompt, parsePersonalSummary, collaborationEndpoint, draftComparisonEndpoint, isConfirmedPost, type ConfirmedPostInput,
+  preferencePlan, importMemory, reviewMemory, personalPrompt, parsePersonalSummary, collaborationEndpoint, draftComparisonEndpoint, scheduleRunEndpoint, isConfirmedPost, type ConfirmedPostInput,
   isSyncWriteKey, previewMemorySupplement, previewMemorySync, syncInboxReceipt, syncInboxRequest, syncTemplate,
   personalKinds, memorySyncStatementLimit, memorySyncPacketLimit, memorySyncItemLimit,
   collaborationMcpStatus, regionProjectStatus, type RegionHome, type RegionAction,
@@ -205,6 +205,8 @@ const personalTools: readonly ReverseMcpToolDescriptor[] = Object.freeze([
   {name:"personal.compare_drafts",description:"Read and compare only the two draft versions selected by the owner.",
     inputSchema:{type:"object",additionalProperties:false,properties:{}}},
   {name:"personal.specialist_turn",description:"Submit the exact writing request authorized by the owner. Returns only a receipt.",
+    inputSchema:{type:"object",additionalProperties:false,properties:{}}},
+  {name:"personal.schedule_run",description:"Read the one scheduled result selected by the owner. Cannot schedule or send anything.",
     inputSchema:{type:"object",additionalProperties:false,properties:{}}},
   {name:"personal.main_turn",description:"Submit or recheck the exact private request delegated by the owner.",
     inputSchema:{type:"object",additionalProperties:false,properties:{}}},
@@ -824,6 +826,8 @@ class CollaborationTools {
         ...(isConfirmedPost(scope.personal?.confirmedPost) ? {confirmedPost: structuredClone(scope.personal.confirmedPost)} : {}),
         ...(scope.personal?.compareDrafts ? {compareDrafts: {...scope.personal.compareDrafts}} : {}),
         ...(scope.personal?.specialistTurn ? {specialistTurn: {...scope.personal.specialistTurn}} : {}),
+        ...(scope.personal?.scheduleRun && scheduleRunEndpoint(scope.personal.scheduleRun)
+          ? {scheduleRun: {...scope.personal.scheduleRun}} : {}),
         ...(scope.personal?.mainTurn ? {mainTurn: {...scope.personal.mainTurn}} : {}),
         drafts:scope.personal?.drafts===true,pendingCount:scope.personal?.pendingCount===true,
         ...(isSyncWriteKey(scope.personal?.syncWriteKey) ? {syncWriteKey:scope.personal.syncWriteKey} : {})},
@@ -880,6 +884,7 @@ class CollaborationTools {
     tools.push(...personalTools.filter(t => t.name === "personal.main_turn" ? !!personal?.mainTurn :
       t.name === "personal.specialist_turn" ? !!personal?.specialistTurn :
       t.name === "personal.publish_confirmed" ? !!personal?.confirmedPost :
+      t.name === "personal.schedule_run" ? !!personal?.scheduleRun :
       t.name === "personal.compare_drafts" ? !!personal?.compareDrafts :
       t.name === "personal.pending" ? personal?.pendingCount :
       t.name === "personal.sync" ? !!personal?.syncWriteKey : personal?.drafts));
@@ -1031,6 +1036,16 @@ class CollaborationTools {
         if (!turn || Object.keys(args).length) throw humanOnly();
         const {id,client_id,text}=turn;
         return done(await this.#request("/v1/platform/specialists",{action:"delegated",id,client_id,text}) as Record<string,unknown>);
+      }
+      if (tool_name === "personal.schedule_run") {
+        const selection = this.#scope.personal?.scheduleRun;
+        const path = selection && scheduleRunEndpoint(selection);
+        if (!path) throw humanOnly();
+        const history = await this.#request(path) as {items?: Record<string, unknown>[]};
+        // Older servers may ignore the filter. Never pass a history page to the Agent.
+        const run = history.items?.find(row => row.run_id === selection.run_id);
+        if (!run) throw new ReverseMcpError("Scheduled result unavailable.", 404, "NOT_FOUND");
+        return done({schedule_id:selection.schedule_id, run});
       }
       if (tool_name === "personal.main_turn") {
         const turn = this.#scope.personal?.mainTurn;
