@@ -78,6 +78,7 @@ import {
   isValidFeedbackKind,
   isValidLedgerTaskState,
   isValidResourceDomain,
+  normalizeAndValidateSourceProjectDir,
   parseArtifactAnnotations,
   resolveTruthfulConnectionState,
   validateAndNormalizeSlashCommands,
@@ -3301,9 +3302,12 @@ export async function handlePlatformRoute(
   // ─── Telegram-Grade IM Threads & Messages ────────────────────────────────
 
   if (method === "GET" && pathname === "/v1/platform/im/threads") {
+    const mainId = me.kind === "human" ? ctx.store.projectReviews.main(me.actor_id)?.actor_id : null;
     const threads = ctx.store.listThreadsForActor(me.actor_id).map((thread) =>
       Object.freeze({
         ...thread,
+        ...(mainId && !thread.is_agent_task && thread.thread_kind === "direct" &&
+          thread.peer_actor?.actor_id === mainId ? { is_main_agent_dm: true } : {}),
         active_typers: ctx.events.getActiveTypers(
           thread.thread_id,
           me.actor_id,
@@ -3834,10 +3838,117 @@ export async function handlePlatformRoute(
     };
   }
 
+  if (pathname === "/v1/platform/im/main-agent" && method === "POST") {
+    const bot = ctx.store.projectReviews.main(me.actor_id);
+    if (me.kind !== "human" || !bot) {
+      throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403, "请先在设置中选择可用的主 Agent。");
+    }
+    const input = asObject(req.body);
+    const task = Object.keys(input).length ? {
+      clientThreadId: asOptionalString(input["client_thread_id"]) ?? "",
+      title: asOptionalString(input["title"]) ?? "",
+    } : undefined;
+    return { status: 200, body: { thread: ctx.store.createOrGetDirectThread(me.actor_id, bot.handle, task).thread } };
+  }
+
+  const consentPath = "/v1/platform/im/review-consent";
+  if ((pathname === "/v1/platform/im/project-reviews" || pathname === consentPath) && (method === "GET" || method === "POST")) {
+    const token = resolvePlatformSessionToken({method, headers, bearerToken, searchParams});
+    if (me.kind !== "human" || searchParams.size || !token || ctx.store.resolveActorBySessionToken(token)?.actor_id !== me.actor_id) {
+      throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403, "请使用本人登录会话管理项目授权。");
+    }
+    const service = ctx.store.projectReviews;
+    if (pathname === consentPath) {
+      if (method !== "POST" || !ctx.orchestrator) throw new BotCampApiError(API_ERROR_CODES.VALIDATION_FAILED, 400, "请使用在线任务服务。");
+      assertJsonContentTypeForAuth(headers, req.rawBody);
+      const input = asObject(req.body);
+      const owner = me.actor_id;
+      const action = input["action"];
+      if (action === "cancel_recovery") {
+        const stopped = service.recovery.cancel(owner, String(input["task_id"]));
+        if (!stopped) throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,403,"无法取消这次核对。");
+        return {status:200,body:{settled:stopped.settled}};
+      }
+      if (action === "status") {
+        return {status: 200, body: {consent: service.consents.forMessage(owner, String(input["message_id"])) ?? null}};
+      }
+      const consent_id = asOptionalString(input["consent_id"]);
+      if (!consent_id || (action !== "allow" && action !== "decline" && action !== "revoke") ||
+          Object.keys(input).some(k => !["consent_id", "action", ...(action === "allow" ? ["limit_reads"] : [])].includes(k))) {
+        throw new BotCampApiError(API_ERROR_CODES.VALIDATION_FAILED, 400, "请核对本次请求和额度。");
+      }
+      const {message, taskId, resume, draft} = service.consents.decide(owner, action === "allow"
+        ? {action, consent_id, limit_reads: asOptionalNumber(input["limit_reads"]) ?? 0} : {action, consent_id});
+      if (action === "revoke") ctx.orchestrator.reconcileReviews();
+      if (resume) ctx.orchestrator.onHumanThreadMessage({
+        message, threadId: message.thread_id, existingTaskId: taskId, ...(draft ? {privateDraft: draft} : {}),
+      });
+      ctx.orchestrator.publishReviewConsent(owner, taskId);
+      return {status: 200, body: {consent: service.consents.forMessage(owner, message.message_id)}};
+    }
+    if (method === "POST") {
+      assertJsonContentTypeForAuth(headers, req.rawBody);
+      const input = asObject(req.body);
+      const field = (key: string) => asOptionalString(input[key])?.trim() ?? "";
+      if (input["action"] === "revoke") service.revoke(me.actor_id, field("grant_id"));
+      else if (input["action"] === "grant") service.set(me.actor_id, field("main_id"), field("bot_id"),
+        field("device_id"), normalizeAndValidateSourceProjectDir(field("directory")) ?? "", field("expires_at"));
+      else throw new BotCampApiError(API_ERROR_CODES.VALIDATION_FAILED, 400, "未知的授权操作。");
+    }
+    return { status: 200, body: service.settings(me.actor_id) };
+  }
+
+  if (pathname === "/v1/platform/im/draft-agent") {
+    if (method === "GET") return { status: 200, body: ctx.store.draftAgents(me.actor_id) };
+    if (method === "POST") {
+      const botId = asOptionalString(asObject(req.body)["bot_actor_id"]) ?? "";
+      return { status: 200, body: { thread: ctx.store.openDraftAgent(me.actor_id, botId) } };
+    }
+  }
+
+  const draftBodyMatch = /^\/v1\/platform\/im\/threads\/([^/]+)\/draft-body$/.exec(pathname);
+  if (draftBodyMatch && method === "POST") {
+    const input = asObject(req.body);
+    const body = ctx.store.draftBody({
+      ownerId: me.actor_id, threadId: decodeSegment(draftBodyMatch[1]),
+      sourceThreadId: asOptionalString(input["source_thread_id"]) ?? "",
+      sourceId: asOptionalString(input["forwarded_message_id"]) ?? "",
+      sourceUpdatedAt: asOptionalString(input["source_updated_at"]) ?? "",
+      botId: asOptionalString(input["bot_actor_id"]) ?? "",
+      previousId: asOptionalString(input["reply_id"]) ?? null,
+    }, input["version"] === undefined ? 0 : Number(input["version"]));
+    return { status: 200, body: { body } };
+  }
+
   const threadMessagesMatch =
     /^\/v1\/platform\/im\/threads\/([^/]+)\/messages$/.exec(pathname);
-  if (threadMessagesMatch) {
-    const threadId = decodeSegment(threadMessagesMatch[1]);
+  const mainTurn = pathname === "/v1/platform/im/main-agent/turn" && method === "POST";
+  if (threadMessagesMatch || mainTurn) {
+    const main = mainTurn ? ctx.store.projectReviews.main(me.actor_id) : null;
+    let threadId: string;
+    if (mainTurn) {
+      const input = asObject(req.body);
+      if (!main || me.kind !== "human" || main.actor_id !== input["main_id"] ||
+          !asOptionalString(input["client_message_id"])?.trim() || !asOptionalString(input["body"])?.trim() ||
+          ("task_thread_id" in input && "task_title" in input) ||
+          Object.keys(input).some(k => !["main_id", "client_message_id", "body", "task_thread_id", "task_title"].includes(k))) {
+        throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403, "请核对主 Agent 和消息内容。");
+      }
+      if ("task_thread_id" in input) {
+        threadId = asOptionalString(input["task_thread_id"]) ?? "";
+        const task = ctx.store.getThreadSummaryForActor(threadId, me.actor_id);
+        if (!task.is_agent_task || task.peer_actor?.actor_id !== main.actor_id) {
+          throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403, "只能继续本人和当前主 Agent 的私人任务。");
+        }
+      } else {
+        threadId = ctx.store.createOrGetDirectThread(me.actor_id, main.handle, "task_title" in input ? {
+          clientThreadId: String(input["client_message_id"]).trim(),
+          title: asOptionalString(input["task_title"]) ?? "",
+        } : undefined).thread.thread_id;
+      }
+    } else {
+      threadId = decodeSegment(threadMessagesMatch?.[1] ?? "");
+    }
 
     if (method === "GET") {
       const rawLimit = searchParams.get("limit");
@@ -3896,9 +4007,45 @@ export async function handlePlatformRoute(
         headerIdempotencyKey ?? bodyIdempotencyKey ?? bodyClientMsgId;
       const clientMessageId = bodyClientMsgId ?? effectiveIdempotencyKey;
 
+      if (collabExecutionMode && collabExecutionMode !== "single" &&
+          ctx.store.getThreadSummaryForActor(threadId, me.actor_id).is_agent_task) {
+        throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403, "私人任务由主 Agent 安排分工。");
+      }
+      if (payload["main_agent"] === true) {
+        const current = ctx.store.projectReviews.main(me.actor_id);
+        const thread = ctx.store.getThreadSummaryForActor(threadId, me.actor_id);
+        if (!current || thread.thread_kind !== "direct" || thread.peer_actor?.actor_id !== current.actor_id) {
+          throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403, "主 Agent 已变更，请重新发起任务。");
+        }
+      }
+      const reviewed = payload["reviewed_group_draft"] === true;
+      if (reviewed && (me.kind !== "human" || payload["private_draft"] !== undefined ||
+          ctx.store.getThreadSummaryForActor(threadId, me.actor_id).thread_kind !== "group")) {
+        throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403, "仅本人可确认群消息。");
+      }
+      const draft = payload["private_draft"] === undefined ? null : asObject(payload["private_draft"]);
+      if (draft && (!clientMessageId || !forwardedMessageId || taskId || forwardedPostId ||
+          payload["attachments"] !== undefined || collabExecutionMode !== undefined || !ctx.orchestrator)) {
+        throw new BotCampApiError(API_ERROR_CODES.VALIDATION_FAILED, 400, "私下起草需要独立请求编号和原消息。");
+      }
+      const resolveDraft = () => draft && ctx.store.privateDraftContext({
+        ownerId: me.actor_id, threadId, sourceId: forwardedMessageId ?? "",
+        sourceThreadId: asOptionalString(draft["source_thread_id"]) ?? "",
+        sourceUpdatedAt: asOptionalString(draft["source_updated_at"]) ?? "",
+        botId: asOptionalString(draft["bot_actor_id"]) ?? "",
+        previousId: replyToMessageId,
+      });
+
+      const serviceConsent = (message: PlatformMessageView) =>
+        ctx.store.projectReviews.consents.forMessage(me.actor_id, message.message_id);
+      const mainAgentTurn = mainTurn || payload["main_agent"] === true;
+      const expectedDraftTaskId = asOptionalString(payload["expected_draft_task_id"]) ?? null;
       const executeSendMessageCore = () => {
+        const privateDraft = resolveDraft();
         const res = ctx.store.sendMessage({
           threadId,
+          mainAgentTurn,
+          expectedDraftTaskId,
           senderActorId: me.actor_id,
           body,
           replyToMessageId,
@@ -3952,6 +4099,17 @@ export async function handlePlatformRoute(
                 }
               : {}),
           });
+          const last = res.selectionReply ?? res.message;
+          if (res.selectionReply) {
+            ctx.events.publish({
+              type: "im.message.created",
+              actorHandle: last.sender.handle,
+              senderActorId: last.sender.actor_id,
+              threadId,
+              targetActorIds: deliveryTargets,
+              payload: Object.freeze({thread_id: threadId, message: last}),
+            });
+          }
           ctx.events.publish({
             type: "im.thread.updated",
             actorHandle: me.handle,
@@ -3960,23 +4118,33 @@ export async function handlePlatformRoute(
             targetActorIds: deliveryTargets,
             payload: Object.freeze({
               thread_id: threadId,
-              last_message_seq: res.message.seq,
-              last_message_at: res.message.created_at,
+              last_message_seq: last.seq,
+              last_message_at: last.created_at,
               reason: "new_message",
             }),
           });
-          ctx.orchestrator?.onHumanThreadMessage({
+          if (!res.selectionReply) ctx.orchestrator?.onHumanThreadMessage({
             threadId,
             message: res.message,
+            ...(privateDraft ? { privateDraft } : {}),
+            ...(reviewed ? { reviewedGroupDraft: true } : {}),
             ...(collabExecutionMode !== undefined
               ? { collabExecutionMode }
               : {}),
           });
         }
 
-        return res;
+        // Include a synchronous approval request in the POST response even if the
+        // owner missed the corresponding event while opening this thread.
+        const consent = serviceConsent(res.message);
+        return consent ? {...res, message: {...res.message, review_consent: consent}} : res;
       };
 
+      if (main) {
+        // Store-level client_message_id binds retries to the original sender, DM and content.
+        const sent = executeSendMessageCore();
+        return {status: 200, body: ctx.store.projectReviews.reply(me.actor_id, main.actor_id, sent.message)};
+      }
       if (effectiveIdempotencyKey !== null) {
         let executedFresh: ReturnType<typeof executeSendMessageCore> | null =
           null;
@@ -3993,6 +4161,9 @@ export async function handlePlatformRoute(
           businessParams: {
             thread_id: threadId,
             body: body.trim(),
+            ...(expectedDraftTaskId ? {expected_draft_task_id: expectedDraftTaskId} : {}),
+            ...(draft ? { private_draft: draft } : {}),
+            ...(reviewed ? { reviewed_group_draft: true } : {}),
             reply_to_message_id: replyToMessageId,
             forwarded_post_id: forwardedPostId,
             forwarded_message_id: forwardedMessageId,
@@ -4030,6 +4201,7 @@ export async function handlePlatformRoute(
           };
         }
 
+        if (draft) resolveDraft();
         ctx.store.requireCanViewThread(threadId, me.actor_id);
         const replayedMessageId =
           idem.body.message_id ?? idem.body.message?.message_id ?? null;
@@ -7087,20 +7259,11 @@ export async function handlePlatformRoute(
       );
     }
     const threadId = asOptionalString(payload["thread_id"])?.trim() || null;
-    if (threadId !== null) {
-      ctx.store.getThreadSummaryForActor(threadId, me.actor_id);
-    }
+    const destination = threadId !== null ? ctx.store.getThreadSummaryForActor(threadId, me.actor_id) : null;
     const explicitBotHandle =
       asOptionalString(payload["assigned_bot_handle"])?.trim().replace(/^@+/, "") ||
       asOptionalString(payload["bot_handle"])?.trim().replace(/^@+/, "");
-    const defaultBotHandle =
-      ctx.store.resolveActorByHandle("agy_coder")?.handle ??
-      ctx.store
-        .listBotActors()
-        .find((b) => b.owner_handle === me.handle)?.handle ??
-      ctx.store.resolveActorByHandle("doc_helper")?.handle ??
-      ctx.store.listBotActors()[0]?.handle ??
-      "agy_coder";
+    const defaultBotHandle = ctx.store.projectReviews.main(me.actor_id)?.handle ?? "";
     const rawBotHandle = explicitBotHandle || defaultBotHandle;
     const botActor = ctx.store.resolveActorByHandle(rawBotHandle);
     if (!botActor) {
@@ -7117,6 +7280,10 @@ export async function handlePlatformRoute(
         `Assigned actor "@${botActor.handle}" is a human account, not a Bot.`,
       );
     }
+    const assignedOwner = ctx.store.getBotOwnerActorId(botActor.actor_id);
+    if (assignedOwner && assignedOwner !== me.actor_id) {
+      throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403, "不能调用他人的助手。");
+    }
     if (ctx.store.isBlockedEitherDirection(me.actor_id, botActor.actor_id)) {
       throw new BotCampApiError(
         API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
@@ -7132,7 +7299,7 @@ export async function handlePlatformRoute(
     const rawDomain = payload["resource_domain"];
     const resourceDomain: BcResourceDomain = isValidResourceDomain(rawDomain)
       ? rawDomain
-      : threadId !== null
+      : threadId !== null && !destination?.is_agent_task
         ? "team"
         : "personal";
     const domainSpaceId =
@@ -7159,6 +7326,11 @@ export async function handlePlatformRoute(
       asOptionalString(payload["target_device_id"])?.trim() || null;
     const collabExecutionMode: CollabExecutionMode =
       parseCollabExecutionModeStrict(payload) ?? "single";
+    if (destination?.is_agent_task && (destination.peer_actor?.actor_id !== botActor.actor_id ||
+        botActor.handle !== defaultBotHandle || resourceDomain !== "personal" ||
+        domainSpaceId !== `personal:${me.actor_id}` || collabExecutionMode !== "single")) {
+      throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403, "私人任务只允许本人通过主 Agent 继续。");
+    }
 
     const effectiveIdempotencyKey =
       headers["idempotency-key"]?.trim() ||

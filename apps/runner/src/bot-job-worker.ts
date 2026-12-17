@@ -75,6 +75,8 @@ export {
 export interface ClaimedRunnerBotJob {
   readonly job_id: string;
   readonly owner_actor_id?: string | null;
+  readonly main_draft?: boolean;
+  readonly project_review?: boolean;
   readonly v55_expires_at?: string;
   readonly v55_provider?: V55Provider;
   readonly job_kind?:
@@ -1107,7 +1109,7 @@ export class LocalBotJobWorker {
         readonly job: ClaimedRunnerBotJob | null;
         readonly paused?: boolean;
         readonly control_directives?: readonly RunnerControlDirective[];
-      }>("/v1/runner/jobs/claim", { v55_text_only: true });
+      }>("/v1/runner/jobs/claim", { v55_text_only: true, scoped_review: true });
 
       if (claimRes.ok && claimRes.body?.control_directives) {
         await this.applyControlDirectives(claimRes.body.control_directives);
@@ -2163,11 +2165,23 @@ export class LocalBotJobWorker {
     };
 
     try {
+      const checkProject = async () => {
+        if (!job.project_review) return;
+        const state = await this.getRunnerControlJson<{ status: string }>(
+          `/v1/runner/jobs/${encodeURIComponent(job.job_id)}/status`, Math.min(this.fetchTimeoutMs, 5000),
+        );
+        if (!state.ok || !["claimed", "running"].includes(state.body?.status ?? "") ||
+            !job.review_id || !job.source_project_dir || !isReviewJob || !job.task_grant_token ||
+            job.input_file_manifests?.length || job.reverse_mcp_token) {
+          throw new Error("项目复核授权无效。");
+        }
+      };
+      await checkProject();
       // Fail-closed ownership isolation for `a2a_execute`: unless explicitly classified as `cross_owner: false`,
       // never mount local source directories or inherit host HOME / CLI config roots (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `XDG_*`).
       const disallowHostSourceAndHome =
         isA2AExecuteJob && job.cross_owner !== false;
-      const candidateSourceDir = disallowHostSourceAndHome
+      const candidateSourceDir = job.main_draft || disallowHostSourceAndHome
         ? null
         : isA2AExecuteJob
           ? job.source_project_dir
@@ -2179,9 +2193,12 @@ export class LocalBotJobWorker {
           candidateSourceDir,
           {
             allowedSourceRoots: this.allowedSourceRoots,
-            requireExists: false,
+            requireExists: job.project_review === true,
           },
         );
+        if (job.project_review && path.resolve(candidateSourceDir) !== checkedSourceDir) {
+          throw new Error("项目路径已改变，请授权实际目录。");
+        }
         if (
           fs.existsSync(checkedSourceDir) &&
           fs.statSync(checkedSourceDir).isDirectory()
@@ -2428,6 +2445,7 @@ export class LocalBotJobWorker {
       }
       const effectivePrompt = promptBlocks.join("\n\n");
 
+      await checkProject();
       const turnResult = await runLiveOarTurn({
         runtimeFamily: job.oar_runtime_family,
         prompt: effectivePrompt,

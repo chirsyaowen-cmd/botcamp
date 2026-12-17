@@ -200,6 +200,8 @@ const personalTools: readonly ReverseMcpToolDescriptor[] = Object.freeze([
   {name:"personal.review",description:"Compare a draft to an optional supplied excerpt locally. Returns evidence and questions for the owner. Never grants consent.",
     inputSchema:{type:"object",additionalProperties:false,required:["draft"],
       properties:{draft:{type:"string",maxLength:800},original:{type:"string",maxLength:8000}}}},
+  {name:"personal.main_turn",description:"Submit or recheck the exact private request delegated by the owner.",
+    inputSchema:{type:"object",additionalProperties:false,properties:{}}},
   {name:"personal.pending",description:"Get only the owner's pending project count.",
     inputSchema:{type:"object",additionalProperties:false,properties:{}}},
 ]);
@@ -812,7 +814,9 @@ class CollaborationTools {
   constructor(options: BridgeOptions, scope: CollaborationMcpScope, token: string) {
     this.#scope = {
       projectIds: [...scope.projectIds],
-      personal: {drafts:scope.personal?.drafts===true,pendingCount:scope.personal?.pendingCount===true,
+      personal: {
+        ...(scope.personal?.mainTurn ? {mainTurn: {...scope.personal.mainTurn}} : {}),
+        drafts:scope.personal?.drafts===true,pendingCount:scope.personal?.pendingCount===true,
         ...(isSyncWriteKey(scope.personal?.syncWriteKey) ? {syncWriteKey:scope.personal.syncWriteKey} : {})},
       ...(scope.botrank?{botrank:{
         members:scope.botrank.members===true,circleIds:[...(scope.botrank.circleIds??[])],
@@ -833,7 +837,7 @@ class CollaborationTools {
   }
 
   // Resolve the session on every request. Never forward caller-supplied action objects.
-  async #request(path: string, message?: {kind:"status"} | Extract<V55Action, { kind: "message" }> | RegionAction | RankAction |
+  async #request(path: string, message?: {kind:"status"} | NonNullable<CollaborationMcpScope["personal"]>["mainTurn"] | Extract<V55Action, { kind: "message" }> | RegionAction | RankAction |
     Extract<CircleHubAction, { kind: "view" | "suggest" }>) {
     let response: Response;
     let result: unknown;
@@ -864,7 +868,8 @@ class CollaborationTools {
       tool.name === "collaboration.status" || this.#scope.allowPropose);
     if (this.#scope.circleIds?.length) tools.push(...circleTools);
     const personal = this.#scope.personal;
-    tools.push(...personalTools.filter(t => t.name === "personal.pending" ? personal?.pendingCount :
+    tools.push(...personalTools.filter(t => t.name === "personal.main_turn" ? !!personal?.mainTurn :
+      t.name === "personal.pending" ? personal?.pendingCount :
       t.name === "personal.sync" ? !!personal?.syncWriteKey : personal?.drafts));
     const rank=this.#scope.botrank;
     if(rank?.members||rank?.circleIds?.length)tools.push(...rankTools.filter(t=>
@@ -998,6 +1003,17 @@ class CollaborationTools {
     if (tool_name.startsWith("personal.")) {
       checkCollaborationArguments(input);
       const done=(data:Record<string,unknown>):ReverseMcpToolCallResult=>({ok:true,tool_name,trace_id:"trc_"+randomUUID(),data});
+      if (tool_name === "personal.main_turn") {
+        const turn = this.#scope.personal?.mainTurn;
+        if (!turn) throw humanOnly();
+        const {main_id, client_message_id, body, task_title, task_thread_id} = turn;
+        const reply = await this.#request("/v1/platform/im/main-agent/turn", {
+          main_id, client_message_id, body,
+          ...(task_title !== undefined ? { task_title } : {}),
+          ...(task_thread_id !== undefined ? { task_thread_id } : {}),
+        });
+        return done(reply as Record<string, unknown>);
+      }
       if(tool_name==="personal.pending" && this.#scope.personal?.pendingCount){
         const result=await this.#request("/v1/platform/mobile-notify",{kind:"status"}) as {pendingCount:number};
         return done({pendingCount:result.pendingCount});

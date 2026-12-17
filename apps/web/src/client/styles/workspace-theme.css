@@ -260,7 +260,7 @@
 
 @container taskhome (max-width: 670px) {
   .bc-home-topbar { padding: 8px 12px; }
-  .bc-home-topbar-right { width: 100%; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .bc-home-topbar-right { width: 100%; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .bc-home-topbar-right > button { justify-content: center; min-width: 0; gap: 4px; padding-inline: 4px; }
   .bc-home-stage .bc-home-heading .bc-home-greeting { display: none; }
   .bc-home-stage .bc-wedge-scenario-pills { gap: 5px; }
@@ -278,3 +278,37 @@
 @container workspace (max-width: 670px) {
   .bc-workspace-stage .bc-stage-header.bc-workspace-header { min-height: 52px; padding: 8px 12px; gap: 5px; }
 }
+
+.bc-main-settings {
+  width: min(420px, 94vw);
+  max-height: 85dvh;
+  margin: auto;
+  padding: 20px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 16px;
+  background: var(--bg-surface);
+  color: var(--ui-ink);
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.bc-main-settings::backdrop { background: rgb(0 0 0 / 32%); }
+.bc-main-settings header { display: flex; align-items: center; justify-content: space-between; }
+.bc-main-settings :is(fieldset, form, label, section) {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+  border: none;
+  margin: 0;
+  padding: 0;
+}
+.bc-main-settings :is(fieldset, section) { padding-top: 14px; }
+.bc-main-settings :is(input, select) {
+  min-width: 0;
+  padding: 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-surface);
+  color: inherit;
+}
+.bc-main-settings p { font-size: 13px; color: var(--ui-muted); line-height: 1.6; margin: 0; }

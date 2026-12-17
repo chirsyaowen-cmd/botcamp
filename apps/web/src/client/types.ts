@@ -1,3 +1,4 @@
+import type { DraftActivity } from "@botcamp/contracts";
 import {
   OAR_RUNTIME_CATALOG,
   OAR_RUNTIME_FAMILIES,
@@ -728,6 +729,8 @@ export interface WorkspaceTask {
 }
 
 export interface MessageView {
+  readonly draft_count?: number;
+  readonly draft_activity?: DraftActivity;
   readonly message_id: string;
   readonly thread_id: string;
   readonly seq: number;

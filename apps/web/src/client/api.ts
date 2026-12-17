@@ -429,7 +429,39 @@ export const v55Api = {
   },
 };
 
+export interface DraftSource {
+  readonly source_thread_id: string;
+  readonly source_updated_at: string;
+  readonly bot_actor_id: string;
+}
+
 export const platformApi = {
+  projectReviews(body?: {action: "grant"; main_id: string; bot_id: string; device_id: string;
+    directory: string; expires_at: string} | {action: "revoke"; grant_id: string}): Promise<{
+    main: ActorView | null;
+    bots: {actor_id: string; display_name: string; oar_runtime_family: string}[];
+    devices: {device_id: string; device_label: string; online: boolean}[];
+    scopes: {grant_id: string; task_id: string | null; bot_id: string; device_id: string; directory: string; expires_at: string}[];
+  }> {
+    return apiRequest("/v1/platform/im/project-reviews", body ? {method: "POST", body} : undefined);
+  },
+
+  openMainAgent(): Promise<{ thread: ThreadSummary }> {
+    return apiRequest("/v1/platform/im/main-agent", { method: "POST", body: {} });
+  },
+
+  draftAgents(): Promise<{ agents: ActorView[]; selected: string | null }> {
+    return apiRequest("/v1/platform/im/draft-agent");
+  },
+
+  openDraftAgent(bot_actor_id: string): Promise<{ thread: ThreadSummary }> {
+    return apiRequest("/v1/platform/im/draft-agent", { method: "POST", body: { bot_actor_id } });
+  },
+
+  draftBody(threadId: string, body: DraftSource & { forwarded_message_id: string; reply_id: string; version?: number }): Promise<{ body: string }> {
+    return apiRequest(`/v1/platform/im/threads/${encodeURIComponent(threadId)}/draft-body`, { method: "POST", body });
+  },
+
   personalAgent(action: PersonalAction): Promise<PersonalView> {
     return apiRequest("/v1/platform/personal-agent", { method: "POST", body: action });
   },
@@ -785,6 +817,10 @@ export const platformApi = {
     threadId: string,
     params: {
       readonly body: string;
+      readonly forwarded_message_id?: string;
+      readonly private_draft?: DraftSource;
+      readonly main_agent?: boolean;
+      readonly reviewed_group_draft?: boolean;
       readonly reply_to_message_id?: string;
       readonly attachments?: readonly MessageAttachment[];
       readonly client_message_id?: string;

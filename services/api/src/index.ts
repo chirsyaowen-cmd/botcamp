@@ -2101,8 +2101,16 @@ export class BotCampApiGateway {
       cloudLlmDriver: this.cloudLlmDriver,
       campActivityTracker: this.campActivityTracker,
       cliMemoryService: this.cliMemoryService,
-      getLiveRunnerStatus: (ownerActorId?: string) =>
-        this.getLiveRunnerStatusSnapshot(ownerActorId),
+      getLiveRunnerStatus: (ownerActorId, deviceId) => {
+        if (!deviceId) return this.getLiveRunnerStatusSnapshot(ownerActorId);
+        const hb = this.runnerHeartbeatsByDevice.get(deviceId);
+        return {
+          runnerOnline: !!hb && this.resolveOwnerKey(hb.owner_principal_id) === ownerActorId &&
+            !hb.paused_locally && !this.isSharedWorkstationDesiredPaused(ownerActorId ?? null) &&
+            Date.now() - Date.parse(hb.last_heartbeat_at) <= RUNNER_HEARTBEAT_FRESH_MS,
+          inspections: hb?.runtime_inspections ?? [], activeWorkspaceRoots: [],
+        };
+      },
       ...(options?.defaultSourceProjectDir !== undefined
         ? { defaultSourceProjectDir: options.defaultSourceProjectDir }
         : {}),
@@ -2605,6 +2613,7 @@ export class BotCampApiGateway {
     readonly pruned_static_assets: number;
   } {
     const expiredJobs = this.platformStore.sweepExpiredRunnerJobLeases(nowMs);
+    this.botOrchestrator.reconcileReviews();
     if (expiredJobs.length > 0) {
       this.publishReconciledRunnerJobs(expiredJobs, "verification_required");
     }
@@ -4649,6 +4658,7 @@ export class BotCampApiGateway {
         });
         const ownerKey = this.resolveOwnerKey(claims.owner_principal_id);
         this.recordRunnerHeartbeatSnapshot(snapshot, ownerKey);
+        this.botOrchestrator.reconcileReviews({owner:ownerKey, device:claims.device_id});
         if (!pausedLocally && runtimeInspections.length > 0) {
           try {
             this.cliMemoryService.onRunnerHeartbeat({
@@ -4886,6 +4896,7 @@ export class BotCampApiGateway {
           !!req.body && typeof req.body === "object" &&
             (req.body as Record<string, unknown>)["v55_text_only"] === true,
           (expired) => this.publishReconciledRunnerJobs(expired, "verification_required"),
+          !!req.body && typeof req.body === "object" && (req.body as Record<string, unknown>)["scoped_review"] === true,
         );
         if (claimed.job?.job_kind === "memory_pulse") {
           try {
@@ -4893,6 +4904,15 @@ export class BotCampApiGateway {
           } catch {
             // Isolate CLI memory state tracking from job claim response
           }
+        }
+        if (claimed.job?.main_draft && claimed.job.bot_message_id) {
+          const message = this.platformStore.getMessageById(claimed.job.bot_message_id);
+          if (message?.draft_activity) this.platformEvents.publish({
+            type: "im.message.updated", actorHandle: claimed.job.bot_handle,
+            targetActorIds: [claims.owner_principal_id],
+            payload: {thread_id: message.thread_id, message_id: message.message_id,
+              update_kind: "stream_delta", message, streaming_state: message.streaming_state},
+          });
         }
         if (claimed.task) {
           if (claimed.job?.review_id) {
@@ -5183,6 +5203,7 @@ export class BotCampApiGateway {
                 message_id: res.message.message_id,
                 update_kind: "stream_delta",
                 body: res.message.body,
+                ...(res.message.draft_activity ? { message: res.message } : {}),
                 streaming_state: "streaming",
               }),
             });
@@ -5421,9 +5442,9 @@ export class BotCampApiGateway {
                 payload: Object.freeze({
                   thread_id: res.message.thread_id,
                   message_id: res.message.message_id,
-                  update_kind: "stream_final",
+                  update_kind: res.message.streaming_state === "error" ? "stream_error" : "stream_final",
                   message: res.message,
-                  streaming_state: "final",
+                  streaming_state: res.message.streaming_state,
                 }),
               });
               this.platformEvents.publish({
@@ -5587,6 +5608,9 @@ export class BotCampApiGateway {
                 });
               }
 
+              if (res.job.review_id && res.job.owner_actor_id) {
+                this.botOrchestrator.reconcileReviews({owner:res.job.owner_actor_id, device:claims.device_id});
+              }
               // Single-hop depth=1 handoff hook (`TASK-V09-STEP2`):
               // Triggered ONLY for depth=0 primary `execute` jobs (NEVER for review jobs or depth >= 1!)
               if (

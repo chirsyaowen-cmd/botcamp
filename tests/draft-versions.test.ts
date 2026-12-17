@@ -1,0 +1,188 @@
+import { randomUUID } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, expect, it } from "vitest";
+import { BotCampApiGateway, type WorkspaceTaskView } from "../services/api/src/index.js";
+
+let dir: string;
+let gateway: BotCampApiGateway;
+let responseText = "";
+function open() {
+  return new BotCampApiGateway({
+    cloudLlmFetch: async () => {
+      const chunk = (content: string) => "data: " + JSON.stringify({choices: [{delta: {content}}]}) + "\n\n";
+      return new Response(chunk(responseText.slice(0, 2)) + chunk(responseText.slice(2)) + "data: [DONE]\n\n",
+        {headers: {"content-type":"text/event-stream"}});
+    },
+    platformDbPath: join(dir, "drafts.sqlite"),
+    allowDevImpersonation: false,
+    cleanWorkspaceBootstrap: true,
+    autoSeedPlatform: true,
+  });
+}
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), "draft-versions-"));
+  gateway = open();
+});
+afterEach(() => {
+  gateway.close();
+  rmSync(dir, { recursive: true, force: true });
+});
+
+function account(handle: string) {
+  const { actor, session_token } = gateway.platformStore.registerHumanAccount({
+    handle, display_name: handle, password: randomUUID(),
+  });
+  async function request<T>(path: string, body?: Record<string, unknown>, status = 200, patch = false) {
+    const result = await gateway.dispatch({
+      method: patch ? "PATCH" : body ? "POST" : "GET", path: "/v1/platform/" + path,
+      headers: { authorization: "Bearer " + session_token },
+      ...(body ? { body } : {}),
+    });
+    expect(result.status).toBe(status);
+    return result.body as T;
+  }
+  return { id: actor.actor_id, request };
+}
+
+it("keeps five complete drafts after restart and checks the live task grant on every read", async () => {
+  const owner = account("draft_owner");
+  const peer = account("draft_reader");
+  const { thread } = await owner.request<{thread: {thread_id: string}}>("im/threads", {
+    thread_kind: "group", title: "面试邀请", member_handles: ["doc_helper", "data_helper"],
+  }, 201);
+  await owner.request("im/threads/" + thread.thread_id + "/messages", {
+    body: "@doc_helper /task 请写一封不超过80字的面试邀请邮件，邀请李明周五上午10点参加杭州办公室的前端工程师面试，落款是招聘组。只要正文。",
+  }, 201);
+  await gateway.botOrchestrator.waitForIdle();
+  const list = await owner.request<{ items: WorkspaceTaskView[] }>("workspace/tasks?thread_id=" + thread.thread_id);
+  const first = list.items.find(t => t.thread_id === thread.thread_id);
+  if (!first) throw new Error("Missing initial draft");
+  const url = "workspace/tasks/" + first.task_id;
+  const read = async () => (await owner.request<{task: WorkspaceTaskView}>(url)).task;
+  const times = ["周五上午10点", "周五下午2点", "周五下午3点", "周五下午4点", "周五下午5点"];
+  let third;
+  for (const [index, time] of times.entries()) {
+    if (index) {
+      await owner.request(url + "/revise", {feedback: "面试时间改为" + time + "，删除旧时间。不要出现改稿记录。"});
+      await gateway.botOrchestrator.waitForIdle();
+    }
+    const task = await read();
+    expect(task.status).toBe("delivered");
+    expect(task.artifacts[0]?.content).toContain(time);
+    expect(task.revision_history).toHaveLength(index + 1);
+    if (index === 2) third = task.revision_history?.[2];
+  }
+  gateway.close();
+  gateway = open();
+  const task = await read();
+  expect(task.revision_history?.map(s => s.revision)).toEqual([1, 2, 3, 4, 5]);
+  expect(task.revision_history?.[2]).toEqual(third);
+  expect(task.revision_history?.[2]?.artifacts[0]?.content).toContain(times[2]);
+  expect(task.published_post_id).toBeNull();
+  expect(task.apply_status).toBe("not_applicable");
+  await peer.request(url, undefined, 403);
+  const { grant } = await owner.request<{grant: {grant_id: string}}>("ledger/grants", {
+    resource_kind: "task", resource_id: task.task_id, grantee_actor_id: peer.id, scope: "read",
+  }, 201);
+  const allowed = await peer.request<{task: WorkspaceTaskView}>(url);
+  expect(allowed.task.revision_history).toEqual(task.revision_history);
+  await peer.request(url + "/rollback", {target_revision: 3}, 403);
+  await owner.request("ledger/grants/" + grant.grant_id + "/revoke", {});
+  await peer.request(url, undefined, 403);
+  expect(await read()).toEqual(task);
+});
+
+it("ignores duplicate, stale and failed deliveries and scopes identical filenames to a task", async () => {
+  const owner = account("draft_editor");
+  const { bot } = await owner.request<{bot: {actor_id: string}}>("bots", {
+    display_name: "编辑", bot_engine: "builtin",
+  }, 201);
+  const store = gateway.platformStore;
+  const create = () => store.createWorkspaceTask({
+    threadId: null, title: "标题", goal: "起草", requestedByActorId: owner.id,
+    assignedBotActorId: bot.actor_id, status: "running",
+  }).task_id;
+  const deliver = (taskId: string, expectedRevision: number, content: string) =>
+    store.completeWorkspaceTaskDelivery({
+      taskId, expectedRevision, summary: content,
+      artifacts: [{filename: "draft.md", language: "markdown", content, summary: content}],
+    }).task;
+  const a = create();
+  const b = create();
+  const first = deliver(a, 1, "原文");
+  expect(deliver(a, 1, "重复")).toEqual(first);
+  expect(deliver(b, 1, "另一份稿").revision_history?.[0]?.artifacts[0]?.content).toBe("另一份稿");
+  const revise = () => store.beginWorkspaceTaskRevision({
+    taskId: a, actorId: owner.id, feedback: "润色", skipInsertingUserMessage: true,
+  }).task;
+  const pending = revise();
+  expect(pending.revision_history).toEqual(first.revision_history);
+  expect(deliver(a, 1, "迟到的第一版")).toEqual(pending);
+  // Simulate a write failure after artifact insertion but before the task commits.
+  const db = store.getDatabaseHandle();
+  db.exec(`CREATE TEMP TRIGGER interrupt_save BEFORE UPDATE ON workspace_tasks
+    WHEN NEW.status = 'delivered' BEGIN SELECT RAISE(ABORT, 'interrupted'); END`);
+  expect(() => deliver(a, 2, "未提交的改稿")).toThrow("interrupted");
+  db.exec("DROP TRIGGER interrupt_save");
+  expect(store.getWorkspaceTask(a)).toEqual(pending);
+  const second = deliver(a, 2, "改稿");
+  expect(second.revision_history?.map(s => s.artifacts[0]?.content)).toEqual(["原文", "改稿"]);
+  revise();
+  const failed = store.failWorkspaceTask(a, "中断");
+  expect(deliver(a, 3, "未完成")).toEqual(failed);
+  expect(failed.revision_history).toEqual(second.revision_history);
+  const chat = store.completeWorkspaceTaskDelivery({taskId: create(), summary: "你好"}).task;
+  expect(chat.revision_history).toEqual([]);
+});
+
+it("keeps text-only deliveries and their original bylines in the same private task", async () => {
+  const owner = account("draft_writer");
+  await owner.request("ai/providers/prov_openai", {api_key: "sk-test-local"}, 200, true);
+  const writer = gateway.platformStore.createBotActor({
+    ownerActorId: owner.id, handle: "writer", displayName: "主笔",
+    botEngine: "cloud_api", cloudProviderId: "prov_openai", cloudModel: "gpt-4o-mini",
+  });
+  await owner.request("im/draft-agent", {bot_actor_id: writer.actor_id});
+  const openTask = async (key: string) => {
+    const {thread} = await owner.request<{thread: {thread_id:string}}>("im/main-agent", {
+      client_thread_id: key, title: "短片文案",
+    });
+    return thread.thread_id;
+  };
+  const original = await openTask("original");
+  const separate = await openTask("other");
+  const send = async (thread: string, body: string, text: string, key = randomUUID()) => {
+    responseText = text;
+    await owner.request("im/main-agent/turn", {
+      main_id: writer.actor_id, task_thread_id: thread, client_message_id: key, body,
+    });
+    await gateway.botOrchestrator.waitForIdle();
+  };
+  const histories = async (thread: string) => {
+    const {items} = await owner.request<{items: WorkspaceTaskView[]}>("workspace/tasks?thread_id=" + thread);
+    return items.filter(t => t.revision_history?.length);
+  };
+  await send(original, "写一段短片开场", "雨停了。");
+  await send(separate, "写一段短片开场", "另一篇。");
+  await send(original, "再短一点", "雨停。");
+  await send(original, "为什么这么写？", "为了节奏。");
+  const key = randomUUID();
+  await send(original, "改成问句", "雨停了吗？", key);
+  await send(original, "改成问句", "重复交付", key);
+  gateway.platformStore.updateMyProfile(writer.actor_id, {display_name:"新名字"});
+  await send(original, "再改成陈述句", "雨已经停了。");
+  await send(original, "把结尾改成感叹号", "雨已经停了！");
+  gateway.close();
+  gateway = open();
+  const tasks = await histories(original);
+  expect(tasks).toHaveLength(1);
+  const latest = tasks[0];
+  expect(latest?.revision).toBe(5);
+  expect(latest?.revision_history?.map(s => s.artifacts[0]?.content))
+    .toEqual(["雨停了。", "雨停。", "雨停了吗？", "雨已经停了。", "雨已经停了！"]);
+  expect(latest?.revision_history?.map(s => s.byline))
+    .toEqual(["主笔 起草", "主笔 改稿", "主笔 改稿", "新名字 改稿", "新名字 改稿"]);
+  expect((await histories(separate))[0]?.artifacts[0]?.content).toBe("另一篇。");
+});
