@@ -189,3 +189,54 @@ it("keeps personal stars independent from confirmed memories and rechecks the se
     expect(await call(token,{kind:"list"})).toEqual([]);
   } finally { gateway.close(); }
 });
+
+it("resolves only the current owner's readable starred text, including long messages",async()=>{
+  const gateway=new BotCampApiGateway({platformDbPath:":memory:",autoSeedPlatform:false,
+    allowDevImpersonation:false,defaultBrowserPrincipalId:null});
+  try {
+    const store=gateway.platformStore;
+    store.inbox.enable();
+    const user=(handle:string)=>store.registerHumanAccount({handle,display_name:handle,password:"Only-test-123!"});
+    const a=user("writer"),b=user("reader");
+    const writer=a.actor.actor_id,reader=b.actor.actor_id;
+    const {room}=store.inboxAction(writer,{action:"create",title:"Test",members:[reader],client_thread_id:"one"}) as {room:string};
+    store.inboxAction(reader,{action:"agree",thread_id:room});
+    const send=(body:string,replyToMessageId:string|null=null)=>store.sendMessage({threadId:room,senderActorId:writer,body,replyToMessageId}).message;
+    const context=send("not selected");
+    const text="line one\n"+"sample 🌿".repeat(80)+"\nlast line";
+    const message=send(text,context.message_id);
+    const ref={thread_id:room,message_id:message.message_id,updated_at:message.updated_at};
+    const star=(action:string)=>store.inboxAction(reader,{action,...ref});
+    const list={action:"list_starred_text"};
+    const read={action:"read_starred_text",...ref};
+    const api=async(token:string,body:object,status=200)=>{
+      const r=await gateway.dispatch({method:"POST",path:"/v1/platform/im/inbox",headers:{authorization:"Bearer "+token},body});
+      expect(r.status).toBe(status);
+      return r.body;
+    };
+    star("star");
+    expect(await api(b.session_token,list)).toEqual({items:[{...ref,preview:Array.from(text).slice(0,160).join("")}]});
+    expect(await api(b.session_token,read)).toEqual({body:text});
+    expect(store.inboxAction(reader,read)).toEqual({body:text});
+    expect(await api(a.session_token,list)).toEqual({items:[]});
+    await api(a.session_token,{...read,actor_id:reader},403);
+    await api("invalid",read,401);
+    await api(b.session_token,{...read,message_id:context.message_id},403);
+    await api(b.session_token,{...read,thread_id:"other"},403);
+    star("unstar");
+    await api(b.session_token,read,403);
+    star("star");
+    const {message:edited}=store.editMessage({messageId:message.message_id,actorId:writer,body:"new text"});
+    await api(b.session_token,read,403);
+    const fresh={...read,updated_at:edited.updated_at};
+    expect(await api(b.session_token,fresh)).toEqual({body:"new text"});
+    store.retractMessage({messageId:message.message_id,actorId:writer});
+    await api(b.session_token,fresh,403);
+    expect(await api(b.session_token,list)).toEqual({items:[]});
+    const next={thread_id:room,message_id:context.message_id,updated_at:context.updated_at};
+    store.inboxAction(reader,{action:"star",...next});
+    store.removeMemberFromThread({actorId:reader,threadId:room,targetHandleOrActorId:reader});
+    expect(await api(b.session_token,list)).toEqual({items:[]});
+    await api(b.session_token,{...read,...next},403);
+  } finally {gateway.close();}
+});

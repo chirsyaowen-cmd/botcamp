@@ -81,6 +81,24 @@ export class SocialInbox {
     this.db.prepare("DELETE FROM im_invitations WHERE room=? AND recipient=?").run(room,id);
   }
 
+  private visibleStars(me:string, messageId?:string) {
+    return this.db.prepare(`SELECT s.message,s.room,i.sender_actor_id FROM im_stars s
+      JOIN im_members m ON s.room=m.thread_id AND s.actor=m.actor_id
+      JOIN im_messages i ON i.thread_id=s.room AND i.message_id=s.message
+      WHERE s.actor=? AND i.retracted_at IS NULL ${messageId===undefined?"":"AND s.message=?"}
+      ORDER BY s.rowid DESC`).all(me,...(messageId===undefined?[]:[messageId]))
+      .filter(row=>!this.store.isBlockedEitherDirection(me,String(row["sender_actor_id"])))
+      .map(row=>({message:String(row["message"]),room:String(row["room"])}));
+  }
+
+  // Resolve the viewer's current rendering, never the stored raw body or quoted context.
+  private starText(me:string,id:string,room:string) {
+    const message=this.store.getMessageByIdForViewer(id,me);
+    if(!message || message.thread_id!==room || message.is_retracted || message.message_kind==="system" ||
+       message.streaming_state!=="final" || !message.body.trim()) return null;
+    return {message_id:id,thread_id:room,updated_at:message.updated_at,body:message.body};
+  }
+
   state(me:string) {
     const threads=this.store.listThreadsForActor(me);
     const contacts=this.db.prepare("SELECT * FROM im_contacts WHERE a=? OR b=?").all(me,me)
@@ -94,12 +112,7 @@ export class SocialInbox {
         const pin=r["pin"] && this.store.getMessageByIdForViewer(String(r["pin"]),me);
         return {...r,pin:pin && !pin.is_retracted ? pin:null};
       });
-    const stars=this.db.prepare(`SELECT s.message,i.sender_actor_id FROM im_stars s
-      JOIN im_members m ON s.room=m.thread_id AND s.actor=m.actor_id
-      JOIN im_messages i ON i.thread_id=s.room AND i.message_id=s.message
-      WHERE s.actor=? AND i.retracted_at IS NULL`).all(me)
-      .filter(row=>!this.store.isBlockedEitherDirection(me,String(row["sender_actor_id"])))
-      .map(row=>row["message"]);
+    const stars=this.visibleStars(me).map(row=>row.message);
     const pending:Record<string,string>={};
     for(const t of threads) {
       const peer=t.peer_actor;
@@ -116,6 +129,21 @@ export class SocialInbox {
     const field=(key:string)=>String(input[key]??"").trim();
     const action=field("action"),id=field("actor_id"),msg=field("message_id");
     let room=field("thread_id");
+    if(action==="list_starred_text"){
+      const items=this.visibleStars(me).flatMap(({message,room})=>{
+        const item=this.starText(me,message,room);
+        if(!item)return [];
+        const {body,...ref}=item;
+        return [{...ref,preview:Array.from(body).slice(0,160).join("")}];
+      });
+      return {items};
+    }
+    if(action==="read_starred_text"){
+      const star=this.visibleStars(me,msg)[0];
+      const item=star && this.starText(me,msg,star.room);
+      if(!item || item.thread_id!==room || item.updated_at!==input["updated_at"]) denied("收藏已变更或不可用。");
+      return {body:item.body};
+    }
     if(["request","accept","reject","unfriend"].includes(action)){
       this.human(me,id);
       const pair=[me,id].sort();
