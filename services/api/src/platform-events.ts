@@ -440,6 +440,7 @@ export class PlatformEventHub {
     readonly event: PlatformRealtimeEvent;
     readonly frame: string;
   } | null {
+    if (this.invalidated.has(stored)) return null;
     if (stored.targetActorIds !== null && !stored.targetActorIds.has(actorId)) {
       return null;
     }
@@ -626,6 +627,33 @@ export class PlatformEventHub {
     return event;
   }
 
+  // Reconnection must never replay a pre-retraction message, pin or saved
+  // excerpt. Invalidate queued deliveries as well as the bounded replay log.
+  private readonly invalidated = new WeakSet<StoredRealtimeEvent>();
+
+  forgetMessages(messageIds: readonly string[]): void {
+    if (!messageIds.length) return;
+    const ids = new Set(messageIds);
+    type Reference = { message_id?: string };
+    const invalidate = (entry: StoredRealtimeEvent) => {
+      if (!entry.event.type.startsWith("im.")) return false;
+      const data = entry.event.payload as {
+        message?: Reference & { forwarded_message?: Reference; reply_to?: Reference };
+        pinned_message?: Reference;
+      } | null;
+      const message = data?.message;
+      if (![message, message?.forwarded_message, message?.reply_to, data?.pinned_message]
+        .some(ref => ref?.message_id && ids.has(ref.message_id))) return false;
+      this.invalidated.add(entry);
+      return true;
+    };
+    for (let i = this.history.length - 1; i >= 0; i--) {
+      const entry = this.history[i];
+      if (entry && invalidate(entry)) this.history.splice(i, 1);
+    }
+    for (const item of this.dispatchQueue) invalidate(item.stored);
+  }
+
   private publishLocal<T>(params: {
     readonly type: PlatformEventType;
     readonly actorHandle?: string | null;
@@ -670,6 +698,12 @@ export class PlatformEventHub {
         : {}),
     };
 
+    if (params.type === "im.message.updated") {
+      const update = params.payload as { update_kind?: string; message_id?: string } | null;
+      if (update?.message_id && (update.update_kind === "retracted" || update.update_kind === "message_retracted")) {
+        this.forgetMessages([update.message_id]);
+      }
+    }
     this.history.push(stored);
     if (this.history.length > this.maxHistorySize) {
       this.history.shift();

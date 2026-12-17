@@ -700,6 +700,27 @@ describe("BotCamp v0.9 Step N3 (TASK-V09-STEP3): Uploads, Runner Read-Only Input
     });
     expect(rawBefore.status).toBe(200);
 
+    expect(rawBefore.headers?.["cache-control"]).toContain("no-store");
+    const store = gateway.platformStore;
+    const alice = editedMsg.sender.actor_id;
+    const collected = await gateway.dispatch({
+      method: "POST",
+      path: "/v1/platform/im/saved/collect",
+      headers: { "x-actor-handle": "alice" },
+      body: { message_id: msg.message_id, note: "keep my own note" },
+    });
+    const saved = (collected.body as { message: PlatformMessageView }).message;
+    expect(saved.body).toContain("EDITED_CONFIDENTIAL_4420");
+    expect(saved.attachments).toHaveLength(1);
+    const nested = await gateway.dispatch({
+      method: "POST",
+      path: "/v1/platform/im/saved/collect",
+      headers: { "x-actor-handle": "alice" },
+      body: { message_id: saved.message_id },
+    });
+    expect(nested.status).toBe(201);
+    expect(JSON.stringify(nested.body)).toContain("EDITED_CONFIDENTIAL_4420");
+
     // Retract via POST /retract -> physical erasure!
     const retractRes = await gateway.dispatch({
       method: "POST",
@@ -720,6 +741,15 @@ describe("BotCamp v0.9 Step N3 (TASK-V09-STEP3): Uploads, Runner Read-Only Input
     expect(retractBody.unpinned).toBe(true);
     expect(retractBody.thread.pinned_message).toBeNull();
     expect(retractBody.deleted_upload_ids).toContain(upload.upload_id);
+    expect(retractRes.body).not.toHaveProperty("scrubbedSavedIds");
+    const replay = JSON.stringify(gateway.platformEvents.getEventsSince(0, alice));
+    expect(replay).not.toContain("EDITED_CONFIDENTIAL_4420");
+    expect(replay).not.toContain("BEFORE_EDIT_4420");
+    expect(replay).not.toContain("secret-memo.txt");
+    expect(store.getMessageByIdForViewer(saved.message_id, alice)).toMatchObject({
+      body: "keep my own note\n\n原消息已撤回", attachments: [], forwarded_message: null,
+    });
+    expect(store.searchPlatform({viewerActorId: alice, query:"secret-memo.txt"}).messages).toHaveLength(0);
 
     // Raw SQLite inspection confirms physical erasure of body & attachments_json
     const handle=gateway.platformStore.getDatabaseHandle();

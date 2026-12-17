@@ -9177,6 +9177,17 @@ export class PlatformStore {
       this.needsFtsUnigramV14Migration = false;
     }
 
+    this.db.exec("CREATE INDEX IF NOT EXISTS im_saved_source_idx ON im_messages(forwarded_message_id) WHERE forwarded_message_id IS NOT NULL");
+    if (!this.db.prepare("SELECT 1 FROM platform_meta WHERE meta_key='saved_recall_v1'").get()) {
+      this.runInTransaction(() => {
+        const uploads = new Set<string>();
+        const now = new Date().toISOString();
+        this.scrubSavedPreviews(null, uploads, now);
+        this.deleteOrphanedMessageUploads(uploads);
+        this.db.prepare("INSERT INTO platform_meta (meta_key,meta_value,updated_at) VALUES ('saved_recall_v1','1',?) ON CONFLICT DO NOTHING").run(now);
+      });
+    }
+
     this.backfillDealMilestonesForSignedContractsIfMissing();
 
     if (!this.needsFtsUnigramV14Migration) {
@@ -15759,6 +15770,66 @@ export class PlatformStore {
     });
   }
 
+  // Older Saved Messages entries embedded a generated excerpt and reused the
+  // source uploads. Only follow links inside private saved threads. Independent
+  // sends, user notes and memories have their own lifetimes.
+  private scrubSavedPreviews(source: string | null, uploads: Set<string>, now: string): readonly string[] {
+    const copies = this.db.prepare(
+      `WITH RECURSIVE saved(id) AS (
+         SELECT message_id FROM im_messages WHERE ${source ? "message_id = ?" : "retracted_at IS NOT NULL"}
+         UNION
+         SELECT m.message_id FROM im_messages m JOIN saved s ON m.forwarded_message_id = s.id
+         JOIN im_threads t ON t.thread_id=m.thread_id WHERE t.is_saved_messages=1
+       )
+       SELECT m.* FROM im_messages m JOIN saved s ON s.id=m.message_id
+       WHERE m.retracted_at IS NULL AND m.forwarded_message_id IS NOT NULL
+         AND m.thread_id IN (SELECT thread_id FROM im_threads WHERE is_saved_messages=1)`
+    ).all(...(source ? [source] : [])) as unknown as MessageRow[];
+    for (const copy of copies) {
+      const marker = copy.body.indexOf("\n\n> ⭐ 收藏消息：");
+      const note = copy.body.startsWith("⭐ 收藏消息：") ? "" :
+        marker >= 0 ? copy.body.slice(0, marker) : copy.body;
+      const body = note ? note + "\n\n原消息已撤回" : "原消息已撤回";
+      for (const file of safeJsonParse<PlatformMessageAttachment[]>(copy.attachments_json, [])) {
+        if (file.upload_id) uploads.add(file.upload_id);
+      }
+      this.db.prepare(`UPDATE im_messages SET body=?, attachments_json='[]', forwarded_message_id=NULL,
+        message_kind='text', updated_at=? WHERE message_id=?`).run(body, now, copy.message_id);
+      this.syncMessageFtsIndex({messageId:copy.message_id, threadId:copy.thread_id, body, attachmentsJson:"[]"});
+      this.db.prepare("UPDATE bc_idempotency_keys SET response_json=? WHERE resource_id=?")
+        .run(JSON.stringify({message_id:copy.message_id, thread_id:copy.thread_id}),copy.message_id);
+    }
+    return copies.map(copy => copy.message_id);
+  }
+
+  private deleteOrphanedMessageUploads(candidateUploadIds: Set<string>): string[] {
+    const deletedUploadIds: string[] = [];
+    for (const uploadId of candidateUploadIds) {
+      const stillReferenced = this.db
+        .prepare(
+          `SELECT 1 FROM im_messages
+           WHERE attachments_json != '[]'
+             AND retracted_at IS NULL
+             AND attachments_json LIKE ?
+           LIMIT 1`,
+        )
+        .get(`%${uploadId}%`);
+      if (!stillReferenced) {
+        const uploadMeta = this.prepareStmt(
+          "SELECT blob_relpath FROM platform_uploads WHERE upload_id = ?",
+        ).get(uploadId) as { readonly blob_relpath: string | null } | undefined;
+        this.db
+          .prepare("DELETE FROM platform_uploads WHERE upload_id = ?")
+          .run(uploadId);
+        if (uploadMeta) this.maybeUnlinkOrphanedBlob(uploadId, uploadMeta.blob_relpath);
+        this.revokeUploadIdFromActiveGrants(uploadId);
+        deletedUploadIds.push(uploadId);
+      }
+    }
+
+    return deletedUploadIds;
+  }
+
   retractMessage(params: {
     readonly messageId: string;
     readonly actorId: string;
@@ -15767,6 +15838,7 @@ export class PlatformStore {
     readonly thread: PlatformThreadSummary;
     readonly unpinned: boolean;
     readonly deleted_upload_ids: readonly string[];
+    readonly scrubbedSavedIds: readonly string[];
     readonly memberActorIds: readonly string[];
   } {
     const row = this.db
@@ -15810,13 +15882,8 @@ export class PlatformStore {
       row.attachments_json,
       [],
     );
-    const candidateUploadIds = Array.from(
-      new Set(
-        oldAttachments
-          .map((a) => a.upload_id)
-          .filter((id): id is string => typeof id === "string" && id.length > 0),
-      ),
-    );
+    const candidateUploadIds = new Set<string>();
+    for (const file of oldAttachments) if (file.upload_id) candidateUploadIds.add(file.upload_id);
 
     return this.runInTransaction(() => {
       // Physical erasure: scrub body, attachments, mentions, commands & reactions in SQLite
@@ -15866,29 +15933,8 @@ export class PlatformStore {
         unpinned = true;
       }
 
-      const deletedUploadIds: string[] = [];
-      for (const uploadId of candidateUploadIds) {
-        const stillReferenced = this.db
-          .prepare(
-            `SELECT 1 FROM im_messages
-             WHERE message_id != ?
-               AND retracted_at IS NULL
-               AND attachments_json LIKE ?
-             LIMIT 1`,
-          )
-          .get(row.message_id, `%${uploadId}%`);
-        if (!stillReferenced) {
-          const uploadMeta = this.prepareStmt(
-            "SELECT blob_relpath FROM platform_uploads WHERE upload_id = ?",
-          ).get(uploadId) as { readonly blob_relpath: string | null } | undefined;
-          this.db
-            .prepare("DELETE FROM platform_uploads WHERE upload_id = ?")
-            .run(uploadId);
-          if (uploadMeta) this.maybeUnlinkOrphanedBlob(uploadId, uploadMeta.blob_relpath);
-          this.revokeUploadIdFromActiveGrants(uploadId);
-          deletedUploadIds.push(uploadId);
-        }
-      }
+      const scrubbedSavedIds = this.scrubSavedPreviews(row.message_id, candidateUploadIds, nowIso);
+      const deletedUploadIds = this.deleteOrphanedMessageUploads(candidateUploadIds);
 
       const updatedMsg = this.db
         .prepare("SELECT * FROM im_messages WHERE message_id = ?")
@@ -15900,6 +15946,7 @@ export class PlatformStore {
         thread: this.hydrateThreadSummary(updatedThread, params.actorId),
         unpinned,
         deleted_upload_ids: Object.freeze(deletedUploadIds),
+        scrubbedSavedIds,
         memberActorIds: this.getThreadMemberActorIds(thread.thread_id),
       });
     });

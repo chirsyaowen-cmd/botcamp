@@ -4015,6 +4015,7 @@ export async function handlePlatformRoute(
       });
       return {
         status: 200,
+        headers: { "cache-control": "private, no-store" },
         body: Object.freeze({
           ...data,
           active_typers: ctx.events.getActiveTypers(
@@ -4689,6 +4690,9 @@ export async function handlePlatformRoute(
       actorId: me.actor_id,
     });
 
+    // Saved copies can be nested or pinned. Their IDs are private to the
+    // collector and must never be included in the sender's response or event.
+    ctx.events.forgetMessages(res.scrubbedSavedIds);
     const retractTargets = ctx.store.filterNonBlockedTargetActorIds(
       me.actor_id,
       res.memberActorIds,
@@ -4926,6 +4930,7 @@ export async function handlePlatformRoute(
 
     return {
       status: 200,
+      headers: { "cache-control": "private, no-store" },
       body: result,
     };
   }
