@@ -348,6 +348,7 @@ export type ReverseMcpToolName =
   | "personal.review"
   | "personal.pending"
   | "personal.main_turn"
+  | "personal.compare_drafts"
   | "personal.sync"
   | "personal.sync_prompt"
   | "personal.sync_preview"
@@ -379,6 +380,8 @@ export interface CollaborationMcpScope {
       /** The owner chooses a delivery in that task. The caller cannot substitute another. */
       readonly reply_to_message_id?: string;
     };
+    /** The host fixes both deliveries. Does not grant task history access. */
+    readonly compareDrafts?: DraftComparisonInput;
     readonly drafts?: boolean;
     readonly pendingCount?: boolean;
     readonly syncWriteKey?: string;
@@ -403,6 +406,21 @@ export interface CollaborationMcpScope {
     readonly allowSuggest?: boolean;
     readonly search?: {readonly query: string; readonly consentTo: RegionCode};
   };
+}
+
+export interface DraftComparisonInput {
+  readonly task_id: string;
+  readonly from_artifact_id: string;
+  readonly to_artifact_id: string;
+}
+
+export function draftComparisonEndpoint(input: Partial<DraftComparisonInput>): string | undefined {
+  const {task_id, from_artifact_id, to_artifact_id} = input;
+  if (typeof task_id !== "string" || !task_id.trim() || task_id === "." || task_id === ".." ||
+      typeof from_artifact_id !== "string" || !from_artifact_id.trim() ||
+      typeof to_artifact_id !== "string" || !to_artifact_id.trim()) return undefined;
+  const query = new URLSearchParams({from_artifact_id, to_artifact_id});
+  return "/v1/platform/workspace/tasks/" + encodeURIComponent(task_id) + "/compare?" + query;
 }
 
 /** A dedicated route prevents an old server from silently treating a circle action as global. */
