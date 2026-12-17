@@ -441,3 +441,72 @@ it("checks the session and draft again after generation and never stores a parti
   expect(store.getWorkspaceTask(taskId).revision).toBe(2);
   expect(calls).toBe(4);
 });
+
+it("publishes only the confirmed file as an independent post and rechecks authority on retry", async () => {
+  const owner = account("post_writer");
+  const reader = account("post_reader");
+  const { bot } = await owner.request<{bot: {actor_id: string}}>("bots", {
+    display_name: "编辑", bot_engine: "builtin",
+  }, 201);
+  const store = gateway.platformStore;
+  const taskId = store.createWorkspaceTask({
+    threadId: null, title: "hidden-title", goal: "hidden-goal", requestedByActorId: owner.id,
+    assignedBotActorId: bot.actor_id, status: "running",
+  }).task_id;
+  const deliver = (revision: number, content: string) => store.completeWorkspaceTaskDelivery({
+    taskId, expectedRevision: revision, summary: "hidden-summary",
+    artifacts: [
+      {filename: "hidden-name.md", language: "markdown", content, summary: "hidden-note"},
+      {filename: "hidden-other.md", language: "markdown", content: "hidden-other", summary: "hidden-other"},
+    ],
+  }).task;
+  const first = deliver(1, "selected text");
+  const file = first.artifacts.find(a => a.content === "selected text");
+  if (!file) throw new Error("Missing test delivery");
+  store.beginWorkspaceTaskRevision({taskId, actorId: owner.id, feedback: "hidden-feedback", skipInsertingUserMessage: true});
+  const before = deliver(2, "hidden-latest");
+  const url = "workspace/tasks/" + taskId;
+  await owner.request(url + "/publish-to-feed", {}, 409);
+  const source = {task_id: taskId, artifact_id: file.artifact_id, revision: 1, content: file.content};
+  const input = {author_actor_id: owner.id, confirmed: true, body: "What do you think?",
+    client_post_id: randomUUID(), draft_source: source};
+  const posts = "social/posts";
+  for (const extra of [{confirmed:false},{artifact:file},{allow_template_reuse:true},{channel_thread_id:"x"}]) {
+    await owner.request(posts, {...input,...extra}, 400);
+  }
+  for (const change of [{revision:2},{revision:99},{content:"substitution"},{artifact_id:"missing"}]) {
+    await owner.request(posts, {...input,draft_source:{...source,...change}}, 409);
+  }
+  await reader.request(posts, input, 403);
+  const foreign = {...input, author_actor_id: reader.id};
+  await reader.request(posts, foreign, 403);
+  const grant = async (scope: string) => (await owner.request<{grant:{grant_id:string}}>("ledger/grants", {
+    resource_kind:"task", resource_id:taskId, grantee_actor_id:reader.id, scope,
+  }, 201)).grant.grant_id;
+  const revoke = (id: string) => owner.request("ledger/grants/" + id + "/revoke", {});
+  const read = await grant("read");
+  await reader.request(posts, foreign, 403);
+  await revoke(read);
+  const execute = await grant("execute");
+  await reader.request(url);
+  await revoke(execute);
+  await reader.request(posts, foreign, 403);
+  const send = () => owner.request<{post:{post_id:string}}>(posts, input, 201);
+  const [{post}, retry] = await Promise.all([send(), send()]);
+  expect(retry.post.post_id).toBe(post.post_id);
+  await owner.request(posts, {...input,body:"different"}, 409);
+  expect(store.getWorkspaceTask(taskId)).toEqual(before);
+  await reader.request(url, undefined, 403);
+  const detail = await reader.request(posts + "/" + post.post_id);
+  expect(detail).toMatchObject({post:{
+    body:input.body, source_task_id:null, reusable_template:null, channel:null, circle:null,
+    artifact:{content:file.content, task_id:null, unified_diff:null},
+  }});
+  for (const value of ["hidden-", taskId, file.artifact_id]) expect(JSON.stringify(detail)).not.toContain(value);
+  gateway.close();
+  gateway = open();
+  expect((await send()).post.post_id).toBe(post.post_id);
+  gateway.platformStore.getDatabaseHandle().prepare("DELETE FROM workspace_artifacts WHERE artifact_id = ?").run(file.artifact_id);
+  await owner.request(posts, {...input, client_post_id:randomUUID()}, 409);
+  expect(await reader.request(posts + "/" + post.post_id)).toMatchObject({post:{artifact:{content:file.content}}});
+});

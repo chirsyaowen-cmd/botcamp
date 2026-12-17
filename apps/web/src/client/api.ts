@@ -1,4 +1,4 @@
-import type { MemorySyncAction, MemorySyncView } from "@botcamp/contracts";
+import type { ConfirmedPostInput, MemorySyncAction, MemorySyncView } from "@botcamp/contracts";
 import { collaborationEndpoint, type CircleHubAction, type CircleHubView, type RankAction, type RankView, type PersonalAction, type PersonalView, type MobileNotifyAction, type MobileNotifyView } from "@botcamp/contracts";
 import { IM_PAGE_SIZE, type MessageRange } from "./im-message-window.js";
 import type { RegistrationMode, RegionAction, RegionHome, RegionMessagePage, RegionSyncResult, V55Action, V55Home, V55RoomLink } from "@botcamp/contracts";
@@ -901,12 +901,14 @@ export const platformApi = {
   searchPlatform(params: {
     readonly q: string;
     readonly scope?: PlatformSearchScope;
+    readonly recent_artifacts?: boolean;
     readonly thread_id?: string;
     readonly limit?: number;
   }): Promise<PlatformGlobalSearchResult> {
     const query = new URLSearchParams();
     query.set("q", params.q);
     if (params.scope) query.set("scope", params.scope);
+    if (params.recent_artifacts) query.set("recent_artifacts", "1");
     if (params.thread_id) query.set("thread_id", params.thread_id);
     if (params.limit !== undefined) query.set("limit", String(params.limit));
     return apiRequest(`/v1/platform/search?${query.toString()}`);
@@ -1001,7 +1003,7 @@ export const platformApi = {
     return apiRequest(`/v1/platform/social/posts/${encodeURIComponent(postId)}`);
   },
 
-  createPost(params: {
+  createPost(params: ConfirmedPostInput | {
     readonly title?: string;
     readonly body: string;
     readonly post_category?: SocialPostCategory;

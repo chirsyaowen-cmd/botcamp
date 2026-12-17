@@ -1,3 +1,4 @@
+import type { ConfirmedPostInput } from "./confirmed-post.js";
 import type { DraftSource } from "./draft-activity.js";
 import type { RegionCode } from "./region.js";
 /**
@@ -350,6 +351,7 @@ export type ReverseMcpToolName =
   | "personal.pending"
   | "personal.main_turn"
   | "personal.compare_drafts"
+  | "personal.publish_confirmed"
   | "personal.sync"
   | "personal.sync_prompt"
   | "personal.sync_preview"
@@ -384,6 +386,8 @@ export interface CollaborationMcpScope {
     };
     /** The host fixes both deliveries. Does not grant task history access. */
     readonly compareDrafts?: DraftComparisonInput;
+    /** The trusted host supplies only the exact post already confirmed by the owner. */
+    readonly confirmedPost?: ConfirmedPostInput;
     readonly drafts?: boolean;
     readonly pendingCount?: boolean;
     readonly syncWriteKey?: string;

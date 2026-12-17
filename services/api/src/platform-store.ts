@@ -1,5 +1,5 @@
 import {checkDraftAccess, locateDraft} from "./draft-excerpt.js";
-import type { ReviewConsent } from "@botcamp/contracts";
+import { isConfirmedPost, type ReviewConsent } from "@botcamp/contracts";
 import { draftByline, draftSelection, draftReviewIntent, type DraftActivity } from "@botcamp/contracts";
 import { draftView, endDraft, startDraft, isWritingRequest, isEditingRequest, asksAboutDraft, explainDraft, type DraftRecord } from "./draft-activity.js";
 import { SocialInbox } from "./social-inbox.js";
@@ -16072,6 +16072,7 @@ export class PlatformStore {
     readonly threadId?: string | null;
     readonly limit?: number;
     readonly delivery?: { readonly from: string; readonly until: string };
+    readonly recentArtifacts?: boolean;
   }): PlatformGlobalSearchResult {
     this.requireActorRowById(params.viewerActorId);
     const query = params.query.trim();
@@ -16092,7 +16093,7 @@ export class PlatformStore {
         : "all";
     const limit = Math.min(Math.max(Math.floor(params.limit ?? 20), 1), 50);
 
-    if (query.length === 0) {
+    if (query.length === 0 && !(scope === "artifacts" && params.recentArtifacts)) {
       return Object.freeze({
         query: "",
         scope,
@@ -18471,7 +18472,54 @@ export class PlatformStore {
     return this.getSocialPostEventTargetActorIds(row?.channel_thread_id ?? null);
   }
 
+  // A snapshot is an ordinary post, never a publication of the task itself.
+  // Do not attach task IDs, private filenames, notes, patches or template rights.
+  async createConfirmedPost(actorId: string, input: unknown) {
+    if (!isConfirmedPost(input)) {
+      throw new BotCampApiError(API_ERROR_CODES.VALIDATION_FAILED, 400, "请核对帖子和引用内容后再确认发布。");
+    }
+    if (input.author_actor_id !== actorId || this.requireActorRowById(actorId).kind !== "human") {
+      throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403, "仅本人可以确认发布。");
+    }
+    const source = input.draft_source;
+    const readQuote = () => {
+      if (!source) return null;
+      const task = this.assertCanReadWorkspaceTask(source.task_id, actorId);
+      this.assertCanManageWorkspaceTaskLifecycle(source.task_id, actorId, "引用该成果发帖");
+      if (task.thread_id && !this.getMemberRow(task.thread_id, actorId)) {
+        throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403, "已无权引用此任务。");
+      }
+      const matches = task.revision_history?.filter(v => v.revision === source.revision)
+        .flatMap(v => v.artifacts).filter(file => file.task_id === task.task_id &&
+          file.revision === source.revision && file.artifact_id === source.artifact_id);
+      const file = matches?.[0];
+      if (!file || matches?.length !== 1 || file.content_base64 != null ||
+          file.content !== source.content || !this.getHydratedArtifactsForRevision(task.task_id, source.revision)
+            .some(a => a.artifact_id === file.artifact_id && a.content === file.content)) {
+        throw new BotCampApiError(API_ERROR_CODES.POLICY_VIOLATION, 409, "稿件已变化或版本不存在，请重新选择。");
+      }
+      return {title: "引用正文", filename: "quote.txt", content: file.content};
+    };
+    const path = "/v1/platform/social/posts";
+    const receipt = await this.ledger.executeIdempotent({
+      actorId, routeKey: "POST:" + path, method: "POST", path,
+      idempotencyKey: input.client_post_id, businessParams: input,
+      handler: () => this.runInTransaction(() => {
+        const post = this.createSocialPost({
+          authorActorId: actorId, body: input.body, artifact: readQuote(),
+          squareOnly: true, skipAutoPairing: true,
+        });
+        return {status: 201, body: {postId: post.post_id}, resourceId: post.post_id};
+      }),
+    });
+    if (receipt.replayed) readQuote();
+    const post = this.getSocialPostById(receipt.body.postId, actorId);
+    if (!post) throw new BotCampApiError(API_ERROR_CODES.NOT_FOUND, 404, "已发布的帖子不可用。");
+    return {post, replayed: receipt.replayed};
+  }
+
   createSocialPost(params: {
+    readonly squareOnly?: boolean;
     readonly authorActorId: string;
     readonly postCategory?: SocialPostCategory | string;
     readonly title?: string;
@@ -18578,6 +18626,7 @@ export class PlatformStore {
       ...(params.circleId !== undefined
         ? { explicitCircleIdOrSlug: params.circleId }
         : {}),
+      squareOnly: params.squareOnly === true,
       hasMediaOrArtifact: artifact !== null,
       nowMs: params.enrichNowMs ?? safeCreatedMs,
     });

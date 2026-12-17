@@ -3,7 +3,7 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { redactSensitiveDiagnostics } from "@botcamp/agent-adapter";
 import {
-  importMemory, reviewMemory, personalPrompt, parsePersonalSummary, collaborationEndpoint, draftComparisonEndpoint,
+  importMemory, reviewMemory, personalPrompt, parsePersonalSummary, collaborationEndpoint, draftComparisonEndpoint, isConfirmedPost, type ConfirmedPostInput,
   isSyncWriteKey, previewMemorySupplement, previewMemorySync, syncInboxReceipt, syncInboxRequest, syncTemplate,
   personalKinds, memorySyncStatementLimit, memorySyncPacketLimit, memorySyncItemLimit,
   collaborationMcpStatus, regionProjectStatus, type RegionHome, type RegionAction,
@@ -200,6 +200,8 @@ const personalTools: readonly ReverseMcpToolDescriptor[] = Object.freeze([
   {name:"personal.review",description:"Compare a draft to an optional supplied excerpt locally. Returns evidence and questions for the owner. Never grants consent.",
     inputSchema:{type:"object",additionalProperties:false,required:["draft"],
       properties:{draft:{type:"string",maxLength:800},original:{type:"string",maxLength:8000}}}},
+  {name:"personal.publish_confirmed",description:"Submit the single square post already approved by the owner. Cannot select or change content.",
+    inputSchema:{type:"object",additionalProperties:false,properties:{}}},
   {name:"personal.compare_drafts",description:"Read and compare only the two draft versions selected by the owner.",
     inputSchema:{type:"object",additionalProperties:false,properties:{}}},
   {name:"personal.main_turn",description:"Submit or recheck the exact private request delegated by the owner.",
@@ -817,6 +819,7 @@ class CollaborationTools {
     this.#scope = {
       projectIds: [...scope.projectIds],
       personal: {
+        ...(isConfirmedPost(scope.personal?.confirmedPost) ? {confirmedPost: structuredClone(scope.personal.confirmedPost)} : {}),
         ...(scope.personal?.compareDrafts ? {compareDrafts: {...scope.personal.compareDrafts}} : {}),
         ...(scope.personal?.mainTurn ? {mainTurn: {...scope.personal.mainTurn}} : {}),
         drafts:scope.personal?.drafts===true,pendingCount:scope.personal?.pendingCount===true,
@@ -840,7 +843,7 @@ class CollaborationTools {
   }
 
   // Resolve the session on every request. Never forward caller-supplied action objects.
-  async #request(path: string, message?: {kind:"status"} | NonNullable<CollaborationMcpScope["personal"]>["mainTurn"] | Extract<V55Action, { kind: "message" }> | RegionAction | RankAction |
+  async #request(path: string, message?: ConfirmedPostInput | {kind:"status"} | NonNullable<CollaborationMcpScope["personal"]>["mainTurn"] | Extract<V55Action, { kind: "message" }> | RegionAction | RankAction |
     Extract<CircleHubAction, { kind: "view" | "suggest" }>) {
     let response: Response;
     let result: unknown;
@@ -872,6 +875,7 @@ class CollaborationTools {
     if (this.#scope.circleIds?.length) tools.push(...circleTools);
     const personal = this.#scope.personal;
     tools.push(...personalTools.filter(t => t.name === "personal.main_turn" ? !!personal?.mainTurn :
+      t.name === "personal.publish_confirmed" ? !!personal?.confirmedPost :
       t.name === "personal.compare_drafts" ? !!personal?.compareDrafts :
       t.name === "personal.pending" ? personal?.pendingCount :
       t.name === "personal.sync" ? !!personal?.syncWriteKey : personal?.drafts));
@@ -1007,6 +1011,11 @@ class CollaborationTools {
     if (tool_name.startsWith("personal.")) {
       checkCollaborationArguments(input);
       const done=(data:Record<string,unknown>):ReverseMcpToolCallResult=>({ok:true,tool_name,trace_id:"trc_"+randomUUID(),data});
+      if (tool_name === "personal.publish_confirmed") {
+        const approved = this.#scope.personal?.confirmedPost;
+        if (!approved) throw humanOnly();
+        return done(await this.#request("/v1/platform/social/posts", approved) as Record<string, unknown>);
+      }
       if (tool_name === "personal.compare_drafts") {
         const selection = this.#scope.personal?.compareDrafts;
         const path = selection && draftComparisonEndpoint(selection);

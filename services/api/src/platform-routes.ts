@@ -4907,6 +4907,7 @@ export async function handlePlatformRoute(
       viewerActorId: me.actor_id,
       query: q,
       scope,
+      recentArtifacts: searchParams.get("recent_artifacts") === "1",
       threadId,
       ...(limit !== undefined ? { limit } : {}),
     });
@@ -5098,6 +5099,7 @@ export async function handlePlatformRoute(
 
   if (method === "POST" && pathname === "/v1/platform/social/posts") {
     const payload = asObject(req.body);
+    const confirmed = "client_post_id" in payload || "draft_source" in payload || "confirmed" in payload;
     const title = asStrictOptionalNullableString(payload["title"], "title");
     const body = asStrictOptionalString(payload["body"], "body") ?? "";
     const postCategory = asStrictOptionalString(
@@ -5210,7 +5212,9 @@ export async function handlePlatformRoute(
       }
     }
 
-    const post = ctx.store.createSocialPost({
+    const result = confirmed ? await ctx.store.createConfirmedPost(me.actor_id, payload) : null;
+    if (result?.replayed) return {status: 201, body: {post: result.post}};
+    const post = result?.post ?? ctx.store.createSocialPost({
       authorActorId: me.actor_id,
       ...(postCategory !== undefined ? { postCategory } : {}),
       ...(title !== undefined && title !== null ? { title } : {}),
