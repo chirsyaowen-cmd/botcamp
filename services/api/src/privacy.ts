@@ -6,6 +6,8 @@ import type { PlatformStore } from "./platform-store.js";
 import { active, resolveMatch } from "./botrank/recommend.js";
 import { currentIdentity, validatePrivacy } from "./botrank/privacy-policy.js";
 import { access, atomic, denied, digest, stale, unavailable } from "./botrank/store.js";
+import { prechats } from "./botrank/prechat.js";
+import { clearGrant } from "./botrank/prechat-grant.js";
 import { botRankFor } from "./botrank/service.js";
 import { listPrivacyFiles, privacyFiles, privacyFileVisible } from "./privacy-files.js";
 import { introductionPause, matchedGroups, privacyGroup } from "./privacy-group.js";
@@ -48,13 +50,19 @@ function pair(store:PlatformStore,owner:string,matchId:string) {
   const self=policy(db,mine.id),other=policy(db,peer.id);
   const control=(actor:string)=>db.prepare("SELECT * FROM prechat_controls WHERE match_id=? AND owner=?").get(matchId,actor);
   const ours=control(owner),theirs=control(peer.owner);
+  const automatic=db.prepare("SELECT session_json FROM br_prechats WHERE id=?").get(matchId);
+  const session=automatic?JSON.parse(String(automatic.session_json)) as {
+    expires:number; state:string; parties:{owner:string;human:boolean}[]
+  }:undefined;
   const started=db.prepare("SELECT created FROM prechat_messages WHERE match_id=? AND seq=1").get(matchId);
   const text=mine.summary+" "+peer.summary;
   const horizon=/今天|今晚|尽快|急需/u.test(text)?day:/本周|周[一二三四五六日天]|这周/u.test(text)?7*day:30*day;
-  const expires=Math.min(mine.expires,peer.expires,Number(started?.created??Date.now())+horizon);
-  const enabled=!!(self.chat && other.chat && expires>Date.now() &&
+  const expires=Math.min(session?.expires??Infinity,mine.expires,peer.expires,Number(started?.created??Date.now())+horizon);
+  const enabled=!!(self.chat && other.chat && expires>Date.now() && (!session || session.state==="open") &&
     !introductionPause(store,owner).paused && !introductionPause(store,peer.owner).paused);
-  return {mine,peer,self,other,expires,enabled,takeover:!!ours?.takeover,peerTaken:!!theirs?.takeover,
+  return {mine,peer,self,other,expires,enabled,automatic:!!session,
+    takeover:session?.parties.find(p=>p.owner===owner)?.human??!!ours?.takeover,
+    peerTaken:session?.parties.find(p=>p.owner===peer.owner)?.human??!!theirs?.takeover,
     guidance:String(ours?.guidance??"")};
 }
 type Pair = ReturnType<typeof pair>;
@@ -143,6 +151,9 @@ function speak(store:PlatformStore,owner:string,input:Input) {
   const db=store.getDatabaseHandle();
   const matchId=clean(input.matchId,128,"匹配");
   const m=pair(store,owner,matchId);
+  // The versioned conversation owns both speakers, idempotency and the
+  // shared limit. A stale privacy client must not start a second exchange.
+  if(m.automatic)denied("请进入完整预聊记录发言或交还。");
   if(!m.enabled)denied("请检查双方的预聊许可和有效期。");
   const key=clean(input.clientId,128,"请求编号");
   const hash=digest(matchId,String(input.op),String(input.topic),String(input.text));
@@ -183,7 +194,7 @@ function speak(store:PlatformStore,owner:string,input:Input) {
 function view(store:PlatformStore,owner:string,matchId:string,agent:boolean) {
   const db=store.getDatabaseHandle();
   const m=pair(store,owner,matchId);
-  if(agent && (!m.enabled || m.takeover))denied();
+  if(agent && (m.automatic || !m.enabled || m.takeover))denied();
   const peer=currentIdentity(db,m.peer.owner);
   const messages=db.prepare(`SELECT id,sender,agent,body,permission,token,created
     FROM prechat_messages WHERE match_id=? ORDER BY seq`).all(matchId).map(row=>{
@@ -203,7 +214,7 @@ function view(store:PlatformStore,owner:string,matchId:string,agent:boolean) {
     }
     return {...item,text};
   });
-  return {messages,peer,summary:m.peer.summary,mine:m.mine.summary,active:m.enabled,
+  return {messages,peer,...(m.automatic?{automatic:true}:{}),summary:m.peer.summary,mine:m.mine.summary,active:m.enabled,
     ...(agent?{}:{takeover:m.takeover,guidance:m.guidance,group:privacyGroup(store,owner,matchId)})};
 }
 
@@ -247,7 +258,11 @@ export function privacyRequest(store:PlatformStore,owner:string,input:Input,agen
   access(db,owner);
   migrate(db);
   if(op==="group")return privacyGroup(store,owner,clean(input.matchId,128,"匹配"),input);
-  if(op==="pauseIntroductions"||op==="resumeIntroductions")return introductionPause(store,owner,input);
+  if(op==="pauseIntroductions"||op==="resumeIntroductions")return store.runAtomicTransaction(()=>{
+    const state=introductionPause(store,owner,input);
+    if(op==="pauseIntroductions")prechats(store).pauseOwner(owner);
+    return state;
+  });
   if(["share","request","access","download","approve","deny","revoke","extend"].includes(op)){
     return privacyFiles(store,owner,input,{agent,check(matchId){
       const m=pair(store,owner,matchId);
@@ -269,6 +284,9 @@ export function privacyRequest(store:PlatformStore,owner:string,input:Input,agen
       const result=db.prepare(`UPDATE br_privacy SET chat=?,auto_group=?,project=?,ceiling=?,notes=?,revision=revision+1
         WHERE intent=? AND revision=?`).run(Number(p.chat),Number(p.group),p.project,p.ceiling,p.notes,intent,previous.revision);
       if(!result.changes)stale();
+      // This older editor never reviews the automatic topics or public
+      // conditions. It cannot silently carry them to a new privacy revision.
+      if(clearGrant(db,intent))prechats(store).changed(intent,"revoked");
       return {ok:true};
     }
     if(["decide","deliver","cancel"].includes(op))return decision(store,owner,input);

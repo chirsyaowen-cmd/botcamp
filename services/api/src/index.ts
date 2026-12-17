@@ -4,6 +4,7 @@ import { collaborationFor, closeCollaboration } from "./a2a/v55-projects.js";
 import { handleMobileRemote, isMobileRemoteForm } from "./mobile-remote.js";
 import { tickMobileNotifications, stopMobileNotifications } from "./mobile-notify.js";
 import {PostgresTasks} from "./storage/pg-async.js";
+import {sweepPrechats} from "./botrank/prechat.js";
 import {botRankFor} from "./botrank/service.js";
 import {sweepMemorySync} from "./botrank/memory-sync.js";
 import {isPostgres} from "./storage/postgres.js";
@@ -2627,6 +2628,9 @@ export class BotCampApiGateway {
     collaborationFor(this.platformStore).advanceDue();
     tickMobileNotifications(this.platformStore);
     sweepMemorySync(this.platformStore.getDatabaseHandle(),nowMs);
+    void sweepPrechats(this.platformStore,nowMs,this.cloudLlmDriver)?.catch(()=>{
+      if (!this.gatewayClosed) process.emitWarning("BotRank pending conversation sweep failed");
+    });
 
     return Object.freeze({
       expired_runner_jobs: expiredJobs.length,

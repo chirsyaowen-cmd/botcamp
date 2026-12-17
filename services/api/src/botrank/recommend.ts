@@ -126,7 +126,10 @@ function saveMatches(db: DatabaseSync, owner:string, id:string, scope:string,
   db.prepare("INSERT OR IGNORE INTO br_matches(id,scope,a,b) VALUES "+
     local.map(()=>"(?,?,?,?)").join(",")).run(...local.flatMap(({row,card})=>[card.matchId,scope,...[id,row.id].sort()]));
   if(clarify){
-    const prompts=local.flatMap(({row,card})=>!card.managed && card.status==="UNKNOWN"?
+    // Legacy missing-field questions must not bypass reviewed topics or revocation.
+    const managed = new Set(db.prepare("SELECT intent FROM br_prechat_grants WHERE intent IN ("+
+      [id,...local].map(()=>"?").join(",")+")").all(id,...local.map(c=>c.row.id)).map(r=>r.intent));
+    const prompts=local.flatMap(({row,card})=>!card.managed && card.status==="UNKNOWN"&&!managed.has(id)&&!managed.has(row.id)?
       card.missing.slice(0,6).map(label=>[card.matchId,row.owner,label,now]):[]);
     if(prompts.length)db.prepare("INSERT OR IGNORE INTO br_questions(match_id,recipient,label,created) VALUES "+
       prompts.map(()=>"(?,?,?,?)").join(",")).run(...prompts.flat());

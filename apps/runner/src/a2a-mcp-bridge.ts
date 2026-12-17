@@ -239,6 +239,8 @@ const rankTools: readonly ReverseMcpToolDescriptor[] = [
       properties:{circleId:{type:"string"},recommendationId:{type:"string"},feedback:{enum:["useful","viewed","mismatch"]}}}},
   {name:"botrank.ask",description:"Relay missing condition names only when the owner has authorized clarification.",
     inputSchema:{type:"object",required:["matchId"],additionalProperties:false,properties:{circleId:{type:"string"},matchId:{type:"string"}}}},
+  {name:"botrank.prechat_status",description:"Read progress and handoff status for an explicitly delegated member match. No messages or private instructions.",
+    inputSchema:{type:"object",required:["matchId"],additionalProperties:false,properties:{matchId:{type:"string",minLength:1}}}},
   {name:"botrank.negotiate",description:"View negotiation or send one pre-approved tentative alternative.",
     inputSchema:{type:"object",required:["matchId","op"],additionalProperties:false,properties:{circleId:{type:"string"},matchId:{type:"string"},op:{enum:["view","delegate"]},version:{type:"integer"}}}},
   {name:"botrank.arrange",description:"Propose participants from current matches without reserving resources.",
@@ -843,6 +845,7 @@ class CollaborationTools {
         ...(isSyncWriteKey(scope.personal?.syncWriteKey) ? {syncWriteKey:scope.personal.syncWriteKey} : {})},
       ...(scope.botrank?{botrank:{
         members:scope.botrank.members===true,circleIds:[...(scope.botrank.circleIds??[])],
+        prechatMatchIds:[...(scope.botrank.prechatMatchIds??[])],
         feedback:scope.botrank.feedback===true,clarify:scope.botrank.clarify===true,counteroffer:scope.botrank.counteroffer===true,
       }}:{}),
       ...(scope.regional ? {regional: {
@@ -903,6 +906,7 @@ class CollaborationTools {
       t.name === "personal.sync" ? !!personal?.syncWriteKey : personal?.drafts));
     const rank=this.#scope.botrank;
     if(rank?.members||rank?.circleIds?.length)tools.push(...rankTools.filter(t=>
+      t.name==="botrank.prechat_status"?rank.members && rank.prechatMatchIds?.length:
       t.name==="botrank.feedback"?rank.feedback:t.name==="botrank.ask"?rank.clarify:true));
     const regional = this.#scope.regional;
     if (!regional) return tools;
@@ -986,6 +990,9 @@ class CollaborationTools {
       action={kind:"feedback",feedback:args.feedback,recommendationId:args.recommendationId};
     }else if(tool_name==="botrank.ask" && scope.clarify && typeof args.matchId==="string"){
       action={kind:"ask",matchId:args.matchId,confirmed:true};
+    }else if(tool_name==="botrank.prechat_status" && scope.members && typeof args.matchId==="string" &&
+      scope.prechatMatchIds?.includes(args.matchId)){
+      action={kind:"prechat",op:"status",matchId:args.matchId};
     }else if(tool_name==="botrank.negotiate" && typeof args.matchId==="string" && args.op==="view"){
       action={kind:"negotiate",matchId:args.matchId,action:{op:"view"}};
     }else if(tool_name==="botrank.negotiate" && scope.counteroffer && typeof args.matchId==="string" &&
@@ -998,6 +1005,13 @@ class CollaborationTools {
     }else throw humanOnly();
     const result=await this.#request("/v1/platform/botrank/assistant",{...action,...(typeof circle==="string"?{circleId:circle}:{})}) as RankView;
     if(result.circleId!==circle)throw humanOnly();
+    if(action.kind==="prechat"){
+      const status=result.prechatStatus;
+      if(!status || status.matchId!==action.matchId)throw humanOnly();
+      const {matchId,version,state,mineHuman,peerHuman,rounds,expiresAt}=status;
+      return {ok:true,tool_name,trace_id:"trc_"+randomUUID(),
+        data:{prechatStatus:{matchId,version,state,mineHuman,peerHuman,rounds,expiresAt}}};
+    }
     return {ok:true,tool_name,trace_id:"trc_"+randomUUID(),data:{...result}};
   }
 

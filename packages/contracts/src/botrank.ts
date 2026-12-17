@@ -1,3 +1,4 @@
+import type { PrechatAction, PrechatGrant, PrechatStatus, PrechatView } from "./botrank-prechat.js";
 import type { CollaborationFields } from "./collaboration-suggestion.js";
 import type { BotRankConstraint, BotRankFacts, BotRankIntent, BotRankPreference, BotRankDomain, BotRankRole } from "./botrank-intent.js";
 import type { BotRankAllocation, BotRankComparison, BotRankMarketInput, BotRankNegotiationAction, BotRankNegotiationView, BotRankWeights } from "./botrank-market.js";
@@ -34,9 +35,12 @@ export interface RankCard extends RankReference {
   /** Only present if a short-lived signed introduction was imported. */
   external?: boolean;
   negotiationId?: string;
+  prechatId?: string;
   questions?: string[];
 }
 export interface RankListing {
+  prechat?: PrechatGrant;
+  grantVersion?: number;
   managed?: true;
   personalBound?: true;
   organizationName?: string;
@@ -50,6 +54,9 @@ export interface RankListing {
   disclosed: string[];
 }
 export interface RankView {
+  preChats?: PrechatView[];
+  preChat?: PrechatView;
+  prechatStatus?: PrechatStatus;
   circleId?: string;
   intents: RankListing[];
   paused?: RankListing[];
@@ -74,13 +81,15 @@ export interface RankView {
 }
 
 export type RankAction = {circleId?:string} & (
+  | PrechatAction
+  | {kind:"prechatGrant";intentId:string;version:number;previousRevision?:number;privacy?:RankPrivacy;autonomy:BotRankIntent["autonomy"];prechat?:PrechatGrant;confirmed:true}
   | {kind:"list";intentId?:string;weights?:BotRankWeights}
   | {kind:"preview";text:string;personalRef?:PersonalRef;agentId?:string;organization?:true;domain?:BotRankDomain;role?:BotRankRole;previousId?:string;fields?:Record<string,string>;
       constraints?:BotRankConstraint[];preferences?:BotRankPreference[];model?:"local"|"cloud";confirmed?:true;capability?:CapabilityProfile}
-  | {kind:"publish";draftId:string;summary:string;alias?:string;privacy?:RankPrivacy;
+  | {kind:"publish";prechat?:PrechatGrant;previousGrantVersion?:number;draftId:string;summary:string;alias?:string;privacy?:RankPrivacy;
       /** Required when replacing a profile-based listing. Use the revision shown to the approving owner. */
       previousRevision?:number;disclosed:string[];expiresAt?:number;autonomy?:BotRankIntent["autonomy"];confirmed:true}
-  | {kind:"suggestion";id:string;confirmed:true;decision:"dismiss"|"confirm";fields?:Omit<CollaborationFields,"alias"> & {alias?:string};privacy?:RankPrivacy}
+  | {kind:"suggestion";prechat?:PrechatGrant;autonomy?:BotRankIntent["autonomy"];id:string;confirmed:true;decision:"dismiss"|"confirm";fields?:Omit<CollaborationFields,"alias"> & {alias?:string};privacy?:RankPrivacy}
   | {kind:"pause"|"resume";intentId:string;confirmed:true}
   | {kind:"withdraw";intentId:string;confirmed:true}
   | {kind:"consent";enabled:boolean;confirmed:true}

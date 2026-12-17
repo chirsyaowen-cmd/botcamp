@@ -171,8 +171,15 @@ export function stopUnsigned(db:DatabaseSync,id:string) {
   const talks=new BotRankNegotiations(db);
   for(const m of rows)talks.stopPending(String(m.id));
 }
+// Personal-memory and credential revocations also withdraw bound listings.
+// Invalidate conversations in the same transaction on every withdrawal path.
+const withdrawalHandlers = new WeakMap<DatabaseSync, (intentId: string) => void>();
+export function onWithdrawal(db: DatabaseSync, handler: (intentId: string) => void) {
+  withdrawalHandlers.set(db, handler);
+}
 export function withdraw(db:DatabaseSync,index:BotRankIndex,row:IntentRow) {
   stopUnsigned(db,row.id);
+  if (row.scope === "members") withdrawalHandlers.get(db)?.(row.id);
   index.remove("rank:"+row.scope,row.id);
   db.prepare(`UPDATE br_privacy SET revision=revision+1,chat=0,auto_group=0,
     project='',ceiling='',notes='' WHERE intent=?`).run(row.id);

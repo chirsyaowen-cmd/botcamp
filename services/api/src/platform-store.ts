@@ -9,6 +9,7 @@ import { SocialInbox } from "./social-inbox.js";
 import { missingDraft, requestedVersion, selectedText, type ReviewTarget } from "./draft-review.js";
 import { digest as draftDigest } from "./review-recovery.js";
 import { ProjectReviews } from "./project-review.js";
+import { stopBlockedPrechats } from "./botrank/prechat.js";
 import { propose, suggestionFor } from "./botrank/suggestions.js";
 import type { CollaborationSuggestion } from "@botcamp/contracts";
 import {initSharedState, policiesReady, rankContext} from "./storage/pg-runtime.js";
@@ -5610,6 +5611,7 @@ export class PlatformStore {
     this.governance = new GovernanceAndSharingService(this.db, {
       runInTransaction: (fn) => this.runInTransaction(fn),
       host: {
+        onBlock: (owner, peer) => stopBlockedPrechats(this, owner, peer),
         isSpaceMember: (spaceId, actorId) =>
           this.getMemberRow(spaceId, actorId) !== null,
         onModerationAction: ({ target_kind, target_id, action }) => {

@@ -2,6 +2,7 @@ import { booleanValue, currency, durationDays, inequality, type IntentReader, ma
 import { priceMatches } from "./intent-trade.js";
 
 const skills: Array<[string,RegExp]>=[
+  ["视频剪辑",/剪辑师|视频剪辑|短片剪辑|剪辑视频|剪辑短片|承接剪辑|提供剪辑/u],
   ["设计",/设计师|产品设计|界面设计|交互设计/u],
   ["KV Cache",/kv[\s_-]?cache|键值缓存/i],["数据库性能",/数据库(?:优化|性能)|database (?:performance|optimization)/i],
   ["分布式训练",/分布式训练|distributed training/i],["故障处理",/线上故障|incident response/i],

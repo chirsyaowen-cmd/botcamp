@@ -18,6 +18,10 @@ export interface NegotiationPrincipal {
   readonly checkTerms?: (terms: BotRankTerms) => BotRankStatus;
 }
 
+export const defaultRounds = 8;
+export const defaultCommunicationBudget = 8192;
+export const maxNegotiationSeconds = 604_800;
+
 type Side = 0 | 1;
 type Round = Omit<BotRankNegotiationView["rounds"][number], "mine"> & { side: Side };
 type Approvals = [string | null, string | null];
@@ -244,10 +248,10 @@ export class BotRankNegotiations {
     if (action.op === "open") {
       const session: Session = {
         negotiationId: "neg_" + randomUUID(), matchId, state: "open", version: 1, rounds: [],
-        maxRounds: action.maxRounds === undefined ? 8 : integer(action.maxRounds, 1, 32, "轮次"),
-        tokenBudget: action.tokenBudget === undefined ? 8192 : integer(action.tokenBudget, 1, 100_000, "通信预算"),
+        maxRounds: action.maxRounds === undefined ? defaultRounds : integer(action.maxRounds, 1, 32, "轮次"),
+        tokenBudget: action.tokenBudget === undefined ? defaultCommunicationBudget : integer(action.tokenBudget, 1, 100_000, "通信预算"),
         expiresAt: new Date(now + 1000 * (action.ttlSeconds === undefined ? 86_400 :
-          integer(action.ttlSeconds, 1, 604_800, "有效秒数"))).toISOString(),
+          integer(action.ttlSeconds, 1, maxNegotiationSeconds, "有效秒数"))).toISOString(),
         budgetUsed: 0, approvals: [null, null], deliveries: [null, null],
       };
       this.db.prepare(`INSERT INTO botrank_negotiations

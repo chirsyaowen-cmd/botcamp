@@ -465,7 +465,7 @@ async function collabCommand(args: readonly string[], stdinFd: number) {
   if (args[0] === "privacy" && ["--help","-h"].includes(args[1]??"")) return {
     usage: "collab privacy --api-url URL [--json -] (BOTCAMP_SESSION_TOKEN)",
     input: "Use stdin for private JSON. Omit input for state. Review each decision before supplying confirmed=true.",
-    matching: "Use collab botrank to preview and publish the public summary with privacy, disclosed=[] and autonomy=none.",
+    matching: "Use collab botrank to publish with privacy and disclosed=[]. Keep autonomy=none unless explicitly granting prechat topics and facts.",
     state: "Lists your policies, conversations, private questions, access requests and grants.",
     configure: "Supply intentId, revision, confirmed=true and privacy {chat, group, project, ceiling, notes}. Chat and group permissions are independent.",
     view: {op:"view", matchId:"…"},
@@ -489,7 +489,9 @@ async function collabCommand(args: readonly string[], stdinFd: number) {
   if (args[0] === "botrank" && ["--help","-h"].includes(args[1]??"")) return {
     usage:"collab botrank (--db-path FILE | --api-url URL | --postgres) [--json RankAction] (BOTCAMP_SESSION_TOKEN)",
     privacy:"For current identity and separate permissions see collab privacy --help.",
-    actions:["list","preview","suggestion","publish","pause","resume","withdraw","consent","ask","negotiate","feedback","trace","allocate","arrange","sample","agreements","agreement","attest","credentials","revokeAttestation","identity","export","import","revokeExport"],
+    actions:["list","preview","suggestion","publish","prechatGrant","prechat","pause","resume","withdraw","consent","ask","negotiate","feedback","trace","allocate","arrange","sample","agreements","agreement","attest","credentials","revokeAttestation","identity","export","import","revokeExport"],
+    prechat:"Read with op=list or op=status and matchId. Owner-only guide, say and handback require matchId, version, stable clientId and confirmed=true. Reuse the same request if the outcome is unknown.",
+    prechatGrant:"Provide intentId, current grant version as version, confirmed=true and autonomy=none to revoke or clarify/propose with prechat.topics and prechat.facts to grant. To change profile-based privacy in the same action include privacy and previousRevision.",
     example:{kind:"preview",text:"周六上午在杭州找网球搭子，只打单打，水平3.5"},
   };
   if (args[0] === "circle" && ["--help", "-h"].includes(args[1] ?? "")) return {
