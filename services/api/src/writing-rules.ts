@@ -1,5 +1,5 @@
 export const rulesHelp = "内置规则可写文章、缩短、续写或按指定文字替换。其他要求请连接模型。";
-function editDraft(previous: string, instruction: string): string {
+export function editDraft(previous: string, instruction: string): string {
   const replace = /(?:把|将)?[「“"]([^」”"]+)[」”"]\s*(?:改为|改成|替换为|换成)\s*[「“"]([^」”"]+)[」”"]/u.exec(instruction);
   const remove = /(?:删除|删掉|去掉)[「“"]([^」”"]+)[」”"]/u.exec(instruction);
   const literal = replace?.[1] ?? remove?.[1];

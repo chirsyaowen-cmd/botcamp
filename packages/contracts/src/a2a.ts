@@ -352,6 +352,7 @@ export type ReverseMcpToolName =
   | "personal.pending"
   | "personal.specialist_turn"
   | "personal.main_turn"
+  | "personal.timeline"
   | "personal.schedule_run"
   | "personal.prechat"
   | "personal.file_preview"
@@ -384,6 +385,11 @@ export type DelegatedPrivacyAction =
   | {op: "access"; token: string}
   | {op: "share"; matchId: string; clientId: string; peerId: string; workId: string; revision: number};
 
+/** A timeline grant never includes the complete directory or any other execution context. */
+export type DelegatedTimelineAction =
+  | {readonly main_id: string; readonly action: "read"; readonly thread_id: string}
+  | {readonly main_id: string; readonly action: "move"; readonly message_id: string; readonly thread_id: string | null};
+
 /** Explicit local delegation. A V54 task grant never implies access to a project. */
 export interface CollaborationMcpScope {
   /** Independent delegations. syncWriteKey is held by the trusted host only.
@@ -395,13 +401,21 @@ export interface CollaborationMcpScope {
       readonly main_id: string;
       readonly client_message_id: string;
       readonly body: string;
-      /** Start a named task, continue one, or omit both for the everyday DM. */
+      /** Only supplied after the owner has resolved an ambiguous request. */
+      readonly confirm_thread_id?: string;
+      /** Omit both fields for automatic routing. */
       readonly task_title?: string;
       readonly task_thread_id?: string;
       /** The owner chooses a delivery in that task. The caller cannot substitute another. */
       readonly reply_to_message_id?: string;
       readonly draft_source?: DraftSource;
+      readonly attachments?: readonly {
+        readonly upload_id: string;
+        readonly title: string;
+        readonly kind: "file" | "doc" | "image";
+      }[];
     };
+    readonly timeline?: DelegatedTimelineAction;
     /** A read-only grant for one run, never a schedule listing or a confirmation. */
     readonly scheduleRun?: ScheduleRunSelection;
     readonly prechat?: {readonly matchId: string};

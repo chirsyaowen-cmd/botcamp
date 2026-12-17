@@ -5128,10 +5128,11 @@ export class BotOrchestrator {
     });
   }
 
-  private solveBuiltinDocument(goal: string, message: PlatformMessageView) {
+  private solveBuiltinDocument(goal: string, message: PlatformMessageView, privateTask: boolean) {
     const uploads = message.attachments.filter(a => a.upload_id);
     if (uploads.length > 8) return unsupportedDocument;
     const inputs: Buffer[] = [];
+    let privateText = privateTask;
     let bytes = 0;
     for (const upload of uploads) {
       if (!upload.upload_id) return unsupportedDocument;
@@ -5139,12 +5140,14 @@ export class BotOrchestrator {
         const file = this.store.getUploadRawForActor(upload.upload_id, message.sender.actor_id);
         bytes += file.data.length;
         if (bytes > 4 * 1024 * 1024 || file.upload.thread_id !== message.thread_id) return unsupportedDocument;
+        privateText &&= /\.(?:txt|md|markdown)$/iu.test(file.upload.filename) &&
+          /^(?:text\/(?:plain|markdown)|application\/octet-stream)(?:;|$)/iu.test(file.upload.mime_type);
         inputs.push(file.data);
       } catch {
         return unsupportedDocument;
       }
     }
-    return builtinDocument(goal, inputs);
+    return builtinDocument(goal, inputs, privateText);
   }
 
   async replyToDraft(taskId: string, actor: PublicActorView, quote: SelectedQuote, authenticate: () => string) {
@@ -7898,7 +7901,7 @@ export class BotOrchestrator {
             pendingConfirmations: initialPendingConfirmations,
           });
       const exactLiteralSingle = extractExactLiteralOutputRequest(cleanGoal);
-      const specific = this.solveBuiltinDocument(cleanGoal, triggerMessage);
+      const specific = this.solveBuiltinDocument(cleanGoal, triggerMessage, thread.is_agent_task === true);
       if (specific && "error" in specific) return this.rejectBuiltinDocument(wsTask, specific.error);
       const deliverable = specific ?? buildDomainResponsiveBuiltinDeliverable({
         title: taskTitle,
@@ -7992,6 +7995,7 @@ export class BotOrchestrator {
         botActorId: bot.actor_id,
         body:
           exactLiteralSingle ??
+          (specific && thread.is_agent_task && triggerMessage.attachments.length ? specific.summary : undefined) ??
           (isSplitRoles
             ? `已完成《${deliverable.filename}》分工起草与结构要素核对，点击下方卡片即可查看或直接划词修改：`
             : `已为你整理好《${deliverable.filename}》，点击下方成果卡片即可阅读或划词修改：`),

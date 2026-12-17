@@ -1,3 +1,5 @@
+import { AgentTimeline } from "./agent-timeline.js";
+import { planAgentTurn, timelineRequest } from "./agent-routing.js";
 import { specialistIntent, specialistService } from "./specialists.js";
 import type { TimingInference } from "./agent-timing.js";
 import { introductionCommand, isRecommendationFeedbackTurn, preferencePlan } from "@botcamp/contracts";
@@ -3987,6 +3989,15 @@ export async function handlePlatformRoute(
     return { status: 200, body: { body } };
   }
 
+  if (pathname === "/v1/platform/im/main-agent/timeline" && method === "POST") {
+    const token=resolvePlatformSessionToken({method,headers,bearerToken,searchParams});
+    if (!token || searchParams.size || me.kind!=="human" || ctx.store.resolveActorBySessionToken(token)?.actor_id!==me.actor_id)
+      throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,403,"需要本人登录会话。");
+    assertJsonContentTypeForAuth(headers,req.rawBody);
+    return {status:200,headers:{"cache-control":"private, no-store"},
+      body:timelineRequest(ctx.store,me.actor_id,asObject(req.body))};
+  }
+
   const threadMessagesMatch =
     /^\/v1\/platform\/im\/threads\/([^/]+)\/messages$/.exec(pathname);
   const mainTurn = pathname === "/v1/platform/im/main-agent/turn" && method === "POST";
@@ -3995,13 +4006,18 @@ export async function handlePlatformRoute(
     let threadId: string;
     if (mainTurn) {
       const input = asObject(req.body);
-      if (!main || me.kind !== "human" || main.actor_id !== input["main_id"] ||
+      const token=resolvePlatformSessionToken({method,headers,bearerToken,searchParams});
+      assertJsonContentTypeForAuth(headers,req.rawBody);
+      if (!token || ctx.store.resolveActorBySessionToken(token)?.actor_id!==me.actor_id ||
+          !main || me.kind !== "human" || main.actor_id !== input["main_id"] ||
+          ("confirm_thread_id" in input && ("task_title" in input || "task_thread_id" in input)) ||
+          ("attachments" in input && (!Array.isArray(input["attachments"]) || "draft_source" in input)) ||
           !asOptionalString(input["client_message_id"])?.trim() || !asOptionalString(input["body"])?.trim() ||
           ("task_thread_id" in input && "task_title" in input) ||
           ("draft_source" in input && !("reply_to_message_id" in input)) ||
           ("reply_to_message_id" in input && (!("task_thread_id" in input) ||
             !asOptionalString(input["reply_to_message_id"])?.trim())) ||
-          Object.keys(input).some(k => !["main_id", "client_message_id", "body", "task_thread_id", "task_title", "reply_to_message_id", "draft_source"].includes(k))) {
+          Object.keys(input).some(k => !["main_id", "client_message_id", "body", "task_thread_id", "task_title", "reply_to_message_id", "draft_source", "attachments", "confirm_thread_id"].includes(k))) {
         throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403, "请核对主 Agent 和消息内容。");
       }
       if (!("task_thread_id" in input) && !("task_title" in input)) {
@@ -4016,7 +4032,9 @@ export async function handlePlatformRoute(
       if ("task_thread_id" in input) {
         threadId = asOptionalString(input["task_thread_id"]) ?? "";
         const task = ctx.store.getThreadSummaryForActor(threadId, me.actor_id);
-        if (!task.is_agent_task || task.peer_actor?.actor_id !== main.actor_id) {
+        const legacy = task.thread_kind==="group" && input["draft_source"] && task.members.some(m=>m.actor_id===main.actor_id)
+          && new AgentTimeline(ctx.store,me.actor_id,main.actor_id).read().rooms.some(r=>r.thread.thread_id===threadId);
+        if (!legacy && (!task.is_agent_task || task.peer_actor?.actor_id !== main.actor_id)) {
           throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403, "只能继续本人和当前主 Agent 的私人任务。");
         }
       } else {
@@ -4070,7 +4088,7 @@ export async function handlePlatformRoute(
     if (method === "POST") {
       const payload = asObject(req.body);
       const body = asOptionalString(payload["body"]) ?? "";
-      const replyToMessageId =
+      let replyToMessageId =
         asOptionalString(payload["reply_to_message_id"]) ?? null;
       const forwardedPostId =
         asOptionalString(payload["forwarded_post_id"]) ?? null;
@@ -4095,10 +4113,11 @@ export async function handlePlatformRoute(
       if (payload["main_agent"] === true || mainTurn) {
         const current = ctx.store.projectReviews.main(me.actor_id);
         const thread = ctx.store.getThreadSummaryForActor(threadId, me.actor_id);
-        if (!current || thread.thread_kind !== "direct" || thread.peer_actor?.actor_id !== current.actor_id) {
+        const legacy=mainTurn && thread.thread_kind==="group" && payload["draft_source"];
+        if (!current || (!legacy && (thread.thread_kind !== "direct" || thread.peer_actor?.actor_id !== current.actor_id))) {
           throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403, "主 Agent 已变更，请重新发起任务。");
         }
-        if (me.kind === "human" && !thread.is_agent_task && !replyToMessageId && !forwardedPostId &&
+        if (!legacy && me.kind === "human" && !thread.is_agent_task && !replyToMessageId && !forwardedPostId &&
             !forwardedMessageId && !taskId && !payload["private_draft"] && !payload["draft_source"] &&
             (!payload["attachments"] || (Array.isArray(payload["attachments"]) && !payload["attachments"].length))) {
           const feedback = isRecommendationFeedbackTurn(body);
@@ -4177,17 +4196,37 @@ export async function handlePlatformRoute(
       const serviceConsent = (message: PlatformMessageView) =>
         ctx.store.projectReviews.consents.forMessage(me.actor_id, message.message_id);
       const mainAgentTurn = mainTurn || payload["main_agent"] === true;
-      const expectedDraftTaskId = asOptionalString(payload["expected_draft_task_id"]) ?? null;
-      const draftSource = payload["draft_source"] === undefined ? null : asObject(payload["draft_source"]);
-      if (draftSource && (!replyToMessageId || !clientMessageId || !ctx.orchestrator || draft ||
+      let expectedDraftTaskId = asOptionalString(payload["expected_draft_task_id"]) ?? null;
+      let draftSource = payload["draft_source"] === undefined ? null : asObject(payload["draft_source"]);
+      let plan: Exclude<ReturnType<typeof planAgentTurn>, {kind:"clarify"}> | undefined;
+      let legacy=false;
+      if (main && clientMessageId) {
+        if (!("task_title" in payload || "task_thread_id" in payload)) {
+          const route=ctx.store.runAtomicTransaction(() => planAgentTurn(ctx.store,me.actor_id,main,payload,threadId));
+          if(route.kind==="clarify")return {status:200,body:{status:"clarify",body:route.body,candidates:route.candidates}};
+          plan=route;
+          threadId=route.thread_id;
+          replyToMessageId=route.reply_to_message_id??null;
+          draftSource=route.draft_source??null;
+          expectedDraftTaskId=route.expected_draft_task_id??null;
+        } else if(payload["attachments"]!==undefined) {
+          new AgentTimeline(ctx.store,me.actor_id,main.actor_id).checkUploads(payload["attachments"],threadId);
+        }
+        legacy=ctx.store.getThreadSummaryForActor(threadId,me.actor_id).thread_kind==="group";
+        if(legacy)replyToMessageId=null;
+      }
+      if (draftSource && ((!replyToMessageId && !legacy) || !clientMessageId || !ctx.orchestrator || draft ||
           forwardedPostId || forwardedMessageId || taskId || !body.trim())) {
         throw new BotCampApiError(API_ERROR_CODES.VALIDATION_FAILED, 400, "引用稿件需要原消息、请求编号和回复内容。");
       }
       const executeSendMessageCore = () => {
         const privateDraft = resolveDraft();
-        const res = ctx.store.sendMessage({
+        const save = () => ctx.store.sendMessage({
           threadId,
           mainAgentTurn,
+          ...(legacy?{legacyDraft:true}:{}),
+          ...(plan?.kind==="materials" || (main?.bot_engine==="builtin" && (plan?.kind==="chat" || plan?.kind==="discussion"))
+            ? {conversation:plan.kind} : {}),
           ...(timingInference?{timingInference}:{}),
           ...(draftSource ? {draftSource} : {}),
           expectedDraftTaskId,
@@ -4201,6 +4240,11 @@ export async function handlePlatformRoute(
           clientMessageId,
         });
 
+        const res = main && plan && clientMessageId ? ctx.store.runAtomicTransaction(() => {
+          const sent=save();
+          new AgentTimeline(ctx.store,me.actor_id,main.actor_id).remember(clientMessageId,payload,plan);
+          return sent;
+        }) : save();
         ctx.events.clearTypingSilently(threadId, me.actor_id);
 
         if (!res.deduplicated) {

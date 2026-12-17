@@ -15,6 +15,7 @@ import type {
   CircleHubView,
   CollaborationMcpScope,
   DelegatedPrivacyAction,
+  DelegatedTimelineAction,
   ReverseMcpToolCallInput,
   ReverseMcpToolCallResult,
   ReverseMcpToolName,
@@ -218,6 +219,8 @@ const personalTools: readonly ReverseMcpToolDescriptor[] = Object.freeze([
   {name:"personal.share_public_work",description:"Send the selected public portfolio revision to one prechat participant. Never shares private files.",
     inputSchema:{type:"object",additionalProperties:false,properties:{}}},
   {name:"personal.main_turn",description:"Submit or recheck the exact private request delegated by the owner.",
+    inputSchema:{type:"object",additionalProperties:false,properties:{}}},
+  {name:"personal.timeline",description:"Read the one task or apply the one message classification selected by the owner.",
     inputSchema:{type:"object",additionalProperties:false,properties:{}}},
   {name:"personal.pending",description:"Get only the owner's pending project count.",
     inputSchema:{type:"object",additionalProperties:false,properties:{}}},
@@ -850,7 +853,8 @@ class CollaborationTools {
         ...(scope.personal?.prechat ? {prechat: {...scope.personal.prechat}} : {}),
         ...(scope.personal?.filePreview ? {filePreview: {...scope.personal.filePreview}} : {}),
         ...(scope.personal?.publicWork ? {publicWork: {...scope.personal.publicWork}} : {}),
-        ...(scope.personal?.mainTurn ? {mainTurn: {...scope.personal.mainTurn}} : {}),
+        ...(scope.personal?.mainTurn ? {mainTurn: structuredClone(scope.personal.mainTurn)} : {}),
+        ...(scope.personal?.timeline ? {timeline: {...scope.personal.timeline}} : {}),
         drafts:scope.personal?.drafts===true,pendingCount:scope.personal?.pendingCount===true,
         ...(isSyncWriteKey(scope.personal?.syncWriteKey) ? {syncWriteKey:scope.personal.syncWriteKey} : {})},
       ...(scope.botrank?{botrank:{
@@ -876,7 +880,7 @@ class CollaborationTools {
 
   // Resolve the session on every request. Never forward caller-supplied action objects.
   async #request(path: string, message?: {action:"delegated";id:string;client_id:string;text:string} | ConfirmedPostInput | {kind:"status"} | NonNullable<CollaborationMcpScope["personal"]>["mainTurn"] | Extract<V55Action, { kind: "message" }> | RegionAction | RankAction |
-    DelegatedPrivacyAction | Extract<CircleHubAction, { kind: "view" | "suggest" }>) {
+    DelegatedPrivacyAction | DelegatedTimelineAction | Extract<CircleHubAction, { kind: "view" | "suggest" }>) {
     let response: Response;
     let result: unknown;
     try {
@@ -911,6 +915,7 @@ class CollaborationTools {
     if (this.#scope.circleIds?.length) tools.push(...circleTools);
     const personal = this.#scope.personal;
     tools.push(...personalTools.filter(t => t.name === "personal.main_turn" ? !!personal?.mainTurn :
+      t.name === "personal.timeline" ? !!personal?.timeline :
       t.name === "personal.recommendation_feedback" ? !!personal?.recommendationFeedback :
       t.name === "personal.specialist_turn" ? !!personal?.specialistTurn :
       t.name === "personal.publish_confirmed" ? !!personal?.confirmedPost :
@@ -1149,6 +1154,24 @@ class CollaborationTools {
           return done({feedbackReceipt:view.feedbackReceipt});
         throw new ReverseMcpError("Check recommendation rules before retrying.", 502, "OUTCOME_UNKNOWN_RECONCILE_REQUIRED");
       }
+      if (tool_name === "personal.timeline") {
+        const grant = this.#scope.personal?.timeline;
+        if (!grant) throw humanOnly();
+        const {action, main_id, thread_id} = grant;
+        const path = "/v1/platform/im/main-agent/timeline";
+        if (action === "move") {
+          const result = await this.#request(path, {action, main_id, thread_id, message_id:grant.message_id});
+          return done({ok: (result as {ok?:boolean})?.ok === true});
+        }
+        if (action !== "read" || typeof thread_id !== "string" || !thread_id.trim()) throw humanOnly();
+        const result = await this.#request(path, {action, main_id, thread_id}) as {
+          rooms?: {thread: {thread_id:string}}[];
+        };
+        // Even an older server ignoring the filter must not expose other tasks or classification links.
+        const room = result.rooms?.find(item => item.thread.thread_id === thread_id);
+        if (!room) throw new ReverseMcpError("Task unavailable.", 404, "NOT_FOUND");
+        return done({rooms:[room],moves:{}});
+      }
       if (tool_name === "personal.main_turn") {
         const turn = this.#scope.personal?.mainTurn;
         if (!turn) throw humanOnly();
@@ -1162,8 +1185,15 @@ class CollaborationTools {
           ...(task_thread_id !== undefined ? { task_thread_id } : {}),
           ...(turn.reply_to_message_id !== undefined ? {reply_to_message_id: turn.reply_to_message_id} : {}),
           ...(turn.draft_source ? {draft_source: turn.draft_source} : {}),
+          ...(turn.attachments ? {attachments: turn.attachments} : {}),
+          ...(turn.confirm_thread_id !== undefined ? {confirm_thread_id:turn.confirm_thread_id} : {}),
         });
-        if (reply && typeof reply==="object" && ("preference" in reply || "recommendationFeedback" in reply)) throw humanOnly();
+        if (reply && typeof reply === "object") {
+          if ("preference" in reply || "recommendationFeedback" in reply) throw humanOnly();
+          if ("candidates" in reply || ("status" in reply && reply.status === "clarify")) {
+            return done({status:"clarify"});
+          }
+        }
         return done(reply as Record<string, unknown>);
       }
       if(tool_name==="personal.pending" && this.#scope.personal?.pendingCount){

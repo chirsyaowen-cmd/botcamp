@@ -14536,6 +14536,8 @@ export class PlatformStore {
   sendMessage(params: {
     readonly excerptReceipt?: boolean;
     readonly mainAgentTurn?: boolean;
+    readonly conversation?: "chat" | "discussion" | "materials";
+    readonly legacyDraft?: boolean;
     readonly timingInference?: TimingInference;
     readonly expectedDraftTaskId?: string | null;
     readonly draftSource?: Record<string, unknown>;
@@ -14720,6 +14722,9 @@ export class PlatformStore {
           }
           uploadsToBind.push(uploadRow.upload_id);
         } else if (uploadRow.thread_id !== params.threadId || uploadRow.uploader_actor_id !== params.senderActorId) {
+          if (thread.direct_pair_key?.startsWith(AGENT_TASK_PREFIX) && uploadRow.thread_id !== params.threadId) {
+            throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403, "不能在私人任务中读取另一会话的附件。");
+          }
           this.assertActorCanAccessUpload(uploadRow, params.senderActorId);
         }
         const resolvedKind: PlatformMessageAttachment["kind"] =
@@ -14822,6 +14827,23 @@ export class PlatformStore {
           return {...inserted,selectionReply,memberActorIds:this.getThreadMemberActorIds(params.threadId)};
         }
       }
+      if (params.legacyDraft) {
+        const result = inserted.deduplicated ? {} : this.replyToLegacyDraft(inserted.message,params.draftSource);
+        return {...inserted,...result,memberActorIds:this.getThreadMemberActorIds(params.threadId)};
+      }
+      if (params.conversation && !inserted.deduplicated && (!attachments.length || params.conversation==="materials")) {
+        const main=this.projectReviews.main(params.senderActorId);
+        if(!main || (params.conversation!=="materials" && main.bot_engine!=="builtin") || !this.getMemberRow(params.threadId,main.actor_id))missingDraft();
+        const text=params.conversation==="materials" ? "已把附件收进这件事的资料里，原稿保留。"
+          : params.conversation==="discussion" ? (/融资|估值|资金|现金流/u.test(body)
+          ? "可以先从资金用途和时间表算起。把每月净支出乘以计划支撑的月数，加上一次性投入，再减去可用现金。你希望这轮资金支撑到哪个里程碑？"
+          : "这件事最需要先确定什么？可以从目标、时间和手头的资源开始。")
+          : /你好|嗨|您好/u.test(body) ? "你好，今天想聊点什么？"
+          : "我在。你可以直接说想写什么，或告诉我想接着改哪份稿件。";
+        const selectionReply=this.createBotPlaceholderMessage({threadId:params.threadId,botActorId:main.actor_id,
+          body:text,replyToMessageId:inserted.message.message_id,streamingState:"final"}).message;
+        return {...inserted,selectionReply,memberActorIds:this.getThreadMemberActorIds(params.threadId)};
+      }
       const intent = privateTask && !params.excerptReceipt && !attachments.length && !params.forwardedMessageId && !params.forwardedPostId &&
         !params.taskId ? draftReviewIntent(body) : undefined;
       const review = intent === "review" && !asksAboutDraft(body) &&
@@ -14879,6 +14901,32 @@ export class PlatformStore {
   private matchSuggestion(owner:string, id:string) {
     const suggestion = suggestionFor(this, owner, id);
     return suggestion ? {suggestion} : {};
+  }
+
+  // Pre-direct-message private rooms have no draft_activity receipts. Use only
+  // the owner's persisted snapshot, never client text or an arbitrary group.
+  private replyToLegacyDraft(request:PlatformMessageView,pin?:Record<string,unknown>){
+    const owner=request.sender.actor_id;
+    const main=this.projectReviews.main(owner);
+    const room=this.getThreadSummaryForActor(request.thread_id,owner);
+    const task=this.getWorkspaceTaskOrNull(String(pin?.["task_id"]));
+    if(!main || room.thread_kind!=="group" || room.is_public || room.description!=="personal-task-v1" ||
+       room.members.length!==2 || !room.members.some(m=>m.actor_id===owner&&m.role==="owner") ||
+       !room.members.some(m=>m.actor_id===main.actor_id) || !task || task.requested_by.actor_id!==owner ||
+       task.assigned_bot.actor_id!==main.actor_id || task.thread_id!==request.thread_id || task.source_project_dir ||
+       request.attachments.length || task.revision!==pin?.["expected_revision"] || task.status!=="delivered")missingDraft();
+    this.assertCanControlWorkspaceTask(task.task_id,owner);
+    const version=task.revision_history?.find(v=>v.revision===pin["revision"]);
+    if(!version || version.artifacts.length!==1 || version.artifacts[0]?.artifact_id!==pin["artifact_id"] ||
+       pin["selection"] || draftReviewIntent(request.body))missingDraft();
+    if(!isEditingRequest(request.body)&&!isWritingRequest(request.body)&&!/再试|调整/u.test(request.body) ||
+       /[？?吗呢]$|不要改|不用改|为什么/u.test(request.body)){
+      const selectionReply=this.createBotPlaceholderMessage({threadId:request.thread_id,botActorId:main.actor_id,
+        body:"已保留原稿。请告诉我想怎样修改这一版。",replyToMessageId:request.message_id,streamingState:"final"}).message;
+      return {selectionReply};
+    }
+    return {quotedRevision:this.startRevision({taskId:task.task_id,actorId:owner,expectedRevision:task.revision,
+      feedback:request.body,skipInsertingUserMessage:true},version)};
   }
 
   private replyToDraft(
@@ -14944,11 +14992,11 @@ export class PlatformStore {
         .run(JSON.stringify(reviewTarget), request.message_id);
       return {reviewTarget};
     }
-    const count = /多少字|字数|几个字|读多久|几秒/u.test(text);
+    const count = /多少个?字|字数|几个字|读多久|几秒/u.test(text);
     const authors = asksAboutDraft(text) || /署名/u.test(text);
     const question = /为什么|怎么理解|什么意思|不要改|不用改|先别改|无需修改|[吗呢？?]$/u.test(text);
     if (authors || question || (!isEditingRequest(text) && !isWritingRequest(text) &&
-        !/调整|换个|换成|再试|缩成|只留|替换|简短|扩写|改一版|更.{1,6}一点/u.test(text))) {
+        !/调整|自然一点|再短|换一版|先说结论|直接说重点|换个|换成|再试|缩成|只留|替换|简短|扩写|改一版|更.{1,6}一点/u.test(text))) {
       const length = Array.from((selection?.text ?? artifact.content).replace(/\s/gu, "")).length;
       return respond(authors ? explainDraft(activity) : count
         ? "共 " + length + " 字（含标点），约 " + Math.ceil(length / 4) + " 秒。"
