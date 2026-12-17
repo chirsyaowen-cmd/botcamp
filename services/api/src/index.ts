@@ -2613,6 +2613,7 @@ export class BotCampApiGateway {
     readonly pruned_static_assets: number;
   } {
     const expiredJobs = this.platformStore.sweepExpiredRunnerJobLeases(nowMs);
+    this.botOrchestrator.reconcileReviews();
     if (expiredJobs.length > 0) {
       this.publishReconciledRunnerJobs(expiredJobs, "verification_required");
     }
@@ -4657,6 +4658,7 @@ export class BotCampApiGateway {
         });
         const ownerKey = this.resolveOwnerKey(claims.owner_principal_id);
         this.recordRunnerHeartbeatSnapshot(snapshot, ownerKey);
+        this.botOrchestrator.reconcileReviews({owner:ownerKey, device:claims.device_id});
         if (!pausedLocally && runtimeInspections.length > 0) {
           try {
             this.cliMemoryService.onRunnerHeartbeat({
@@ -5606,6 +5608,9 @@ export class BotCampApiGateway {
                 });
               }
 
+              if (res.job.review_id && res.job.owner_actor_id) {
+                this.botOrchestrator.reconcileReviews({owner:res.job.owner_actor_id, device:claims.device_id});
+              }
               // Single-hop depth=1 handoff hook (`TASK-V09-STEP2`):
               // Triggered ONLY for depth=0 primary `execute` jobs (NEVER for review jobs or depth >= 1!)
               if (

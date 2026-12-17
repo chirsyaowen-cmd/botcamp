@@ -41,3 +41,15 @@ export function explainDraft(activity: DraftActivity) {
     activity.review === "none" ? "没有另行核对项目的记录。" : check,
   ].filter(Boolean).join("");
 }
+
+// A plain model response has no artifact envelope. Require a writing request
+// before treating that text as a manuscript. Explicit files use the usual path.
+export function isWritingRequest(body: string) {
+  return !asksAboutDraft(body) && !/(?:怎么|如何|为什么|是否|不要|不用|别|无需).{0,6}(?:写|起草|生成|改)/u.test(body) &&
+    /起草|撰写|写(?:一|两|个|份|段|封|篇|出|下|好|给|稿|文案|邮件|脚本|介绍|口播)|(?:生成|整理|拟|给我|输出|来).{0,12}(?:文案|稿|开场|邀请|口播|邮件|脚本|方案|介绍)|\b(?:write|draft|compose)\b/iu.test(body);
+}
+
+export function isEditingRequest(body: string) {
+  return !asksAboutDraft(body) && !/(?:怎么|如何|为什么|是否|不要|不用|别|无需).{0,6}(?:改|润色|删|重写)/u.test(body) &&
+    /改(?:为|成|到|稿|一下|下|写|短|长|得|掉|好|一改)|把.{1,30}改|修订|修改|润色|重写|精简|缩(?:短|到)|压缩|删(?:掉|除|去)|补(?:充|上)|换(?:成|个|一)|再.{0,6}(?:点|些)|再(?:写|来|改)一版|口语化|\b(?:revise|rewrite|shorten|polish)\b/iu.test(body);
+}

@@ -837,7 +837,7 @@ class CollaborationTools {
   }
 
   // Resolve the session on every request. Never forward caller-supplied action objects.
-  async #request(path: string, message?: {kind:"status"} | {main_id:string; client_message_id:string; body:string} | Extract<V55Action, { kind: "message" }> | RegionAction | RankAction |
+  async #request(path: string, message?: {kind:"status"} | NonNullable<CollaborationMcpScope["personal"]>["mainTurn"] | Extract<V55Action, { kind: "message" }> | RegionAction | RankAction |
     Extract<CircleHubAction, { kind: "view" | "suggest" }>) {
     let response: Response;
     let result: unknown;
@@ -1006,8 +1006,12 @@ class CollaborationTools {
       if (tool_name === "personal.main_turn") {
         const turn = this.#scope.personal?.mainTurn;
         if (!turn) throw humanOnly();
-        const {main_id, client_message_id, body} = turn;
-        const reply = await this.#request("/v1/platform/im/main-agent/turn", {main_id, client_message_id, body});
+        const {main_id, client_message_id, body, task_title, task_thread_id} = turn;
+        const reply = await this.#request("/v1/platform/im/main-agent/turn", {
+          main_id, client_message_id, body,
+          ...(task_title !== undefined ? { task_title } : {}),
+          ...(task_thread_id !== undefined ? { task_thread_id } : {}),
+        });
         return done(reply as Record<string, unknown>);
       }
       if(tool_name==="personal.pending" && this.#scope.personal?.pendingCount){

@@ -369,7 +369,14 @@ export interface CollaborationMcpScope {
    * It can submit drafts to one inbox, never read an archive or confirm a change. */
   readonly personal?: {
     /** An immutable, owner-specified request. No DM listing or permission changes. */
-    readonly mainTurn?: {readonly main_id: string; readonly client_message_id: string; readonly body: string};
+    readonly mainTurn?: {
+      readonly main_id: string;
+      readonly client_message_id: string;
+      readonly body: string;
+      /** Start a named task, continue one, or omit both for the everyday DM. */
+      readonly task_title?: string;
+      readonly task_thread_id?: string;
+    };
     readonly drafts?: boolean;
     readonly pendingCount?: boolean;
     readonly syncWriteKey?: string;

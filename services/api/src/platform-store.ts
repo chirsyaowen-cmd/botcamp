@@ -1,5 +1,6 @@
-import type { DraftActivity } from "@botcamp/contracts";
-import { draftView, endDraft, startDraft, type DraftRecord } from "./draft-activity.js";
+import type { ReviewConsent } from "@botcamp/contracts";
+import { draftByline, type DraftActivity } from "@botcamp/contracts";
+import { draftView, endDraft, startDraft, isWritingRequest, type DraftRecord } from "./draft-activity.js";
 import { ProjectReviews } from "./project-review.js";
 import {initSharedState, policiesReady, rankContext} from "./storage/pg-runtime.js";
 import {isPostgres, openPostgres, pgNative, prepareHotRead, type PostgresOptions} from "./storage/postgres.js";
@@ -1637,6 +1638,7 @@ export interface PlatformLastMessagePreview {
 }
 
 export interface PlatformThreadSummary {
+  readonly is_agent_task?: boolean;
   readonly thread_id: string;
   readonly thread_kind: PlatformThreadKind;
   readonly handle: string | null;
@@ -1938,6 +1940,7 @@ export interface DeliverableVariantCandidate {
 }
 
 export interface WorkspaceTaskRevisionSnapshot {
+  readonly byline?: string;
   readonly revision: number;
   readonly summary: string;
   readonly artifacts: readonly WorkspaceArtifactView[];
@@ -1988,6 +1991,8 @@ export interface WorkspaceTaskView {
 }
 
 export interface PlatformMessageView {
+  readonly review_consent?: ReviewConsent;
+  readonly recovery?: {task_id: string; revision: number; state: string};
   readonly draft_count?: number;
   readonly draft_activity?: DraftActivity;
   readonly message_id: string;
@@ -3997,6 +4002,9 @@ function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
     return fallback;
   }
 }
+
+// Task DMs use a separate namespace from the ordinary owner/agent conversation.
+const AGENT_TASK_PREFIX = "agent-task:";
 
 function buildDirectPairKey(actorA: string, actorB: string): string {
   return actorA < actorB ? `${actorA}::${actorB}` : `${actorB}::${actorA}`;
@@ -11967,6 +11975,7 @@ export class PlatformStore {
       let avatarEmoji = thread.avatar_emoji;
 
       const isSavedMessages = thread.is_saved_messages === 1;
+      const isAgentTask = thread.direct_pair_key?.startsWith(AGENT_TASK_PREFIX);
       const isScreeningThread = thread.is_screening_thread === 1;
       const screeningSession: ScreeningSessionView | null =
         isScreeningThread && thread.screening_session_id
@@ -12000,6 +12009,10 @@ export class PlatformStore {
               : `@${peerActor.handle}`;
           avatarHue = peerActor.avatar_hue;
           avatarEmoji = peerActor.avatar_emoji;
+          if (isAgentTask) {
+            displayTitle = thread.title;
+            displaySubtitle = `我的 Agent · ${peerActor.display_name} · 私人任务`;
+          }
         }
       } else if (isScreeningThread && screeningSession) {
         displaySubtitle = `${screeningSession.status_label_zh} · ${screeningSession.host.display_name} / ${screeningSession.applicant.display_name}`;
@@ -12076,6 +12089,7 @@ export class PlatformStore {
           source_project_dir: thread.source_project_dir ?? null,
           is_public: thread.is_public === 1,
           is_saved_messages: isSavedMessages,
+          ...(isAgentTask ? { is_agent_task: true } : {}),
           is_screening_thread: isScreeningThread,
           screening_session: screeningSession,
           pinned_message: pinnedMessage,
@@ -12510,6 +12524,7 @@ export class PlatformStore {
   createOrGetDirectThread(
     initiatorActorId: string,
     targetHandle: string,
+    task?: { readonly clientThreadId: string; readonly title: string },
   ): {
     readonly thread: PlatformThreadSummary;
     readonly created: boolean;
@@ -12526,14 +12541,30 @@ export class PlatformStore {
     }
     this.assertNotBlockedEitherDirection(initiator.actor_id, target.actor_id);
 
-    const pairKey = buildDirectPairKey(initiator.actor_id, target.actor_id);
+    const title = task?.title.trim() ?? "";
+    if (task) {
+      if (initiator.kind !== "human" || this.projectReviews.main(initiatorActorId)?.actor_id !== target.actor_id) {
+        throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403, "请先确认当前主 Agent。");
+      }
+      if (!/^[A-Za-z0-9_.:-]{1,128}$/u.test(task.clientThreadId) || !title || title.length > 80) {
+        throw new BotCampApiError(API_ERROR_CODES.VALIDATION_FAILED, 400, "请提供有效的任务编号和标题。");
+      }
+    }
+    const pairKey = task
+      ? AGENT_TASK_PREFIX + createHash("sha256").update(JSON.stringify([initiatorActorId, task.clientThreadId])).digest("hex")
+      : buildDirectPairKey(initiator.actor_id, target.actor_id);
     const existing = this.db
       .prepare("SELECT * FROM im_threads WHERE direct_pair_key = ?")
       .get(pairKey) as ThreadRow | undefined;
 
     if (existing) {
+      const thread = this.getThreadSummaryForActor(existing.thread_id, initiatorActorId);
+      if (task && (thread.title !== title || thread.peer_actor?.actor_id !== target.actor_id)) {
+        throw new BcLedgerError(BC_LEDGER_ERROR_CODES.IDEMPOTENCY_CONFLICT, 409,
+          "该任务编号已用于其他标题或主 Agent。");
+      }
       return Object.freeze({
-        thread: this.hydrateThreadSummary(existing, initiatorActorId),
+        thread,
         created: false,
         memberActorIds: this.getThreadMemberActorIds(existing.thread_id),
       });
@@ -12549,11 +12580,12 @@ export class PlatformStore {
              thread_id, thread_kind, direct_pair_key, handle, title, description,
              avatar_hue, avatar_emoji, workspace_label, is_public,
              created_by_actor_id, created_at, updated_at, last_message_at
-           ) VALUES (?, 'direct', ?, NULL, '', '', ?, ?, NULL, 0, ?, ?, ?, ?)`,
+           ) VALUES (?, 'direct', ?, NULL, ?, '', ?, ?, NULL, 0, ?, ?, ?, ?)`,
         )
         .run(
           threadId,
           pairKey,
+          title,
           target.avatar_hue,
           target.avatar_emoji,
           initiator.actor_id,
@@ -13927,7 +13959,13 @@ export class PlatformStore {
     // Null is used internally for events to this DM. Explicit readers must own the turn.
     const visibleDraft = draft && (!viewerActorId || viewerActorId === draft.owner) &&
       !this.isBlockedEitherDirection(draft.owner, row.sender_actor_id) ? draftView(draft) : null;
+    const consent = viewerActorId === row.sender_actor_id && !row.retracted_at
+      ? this.projectReviews.consents.forMessage(viewerActorId, row.message_id) : undefined;
+    const recovery = viewerActorId === row.sender_actor_id && !row.retracted_at
+      ? this.projectReviews.recovery.result(viewerActorId, row.message_id) : undefined;
     return Object.freeze({
+      ...recovery,
+      ...(consent ? {review_consent: consent} : {}),
       message_id: row.message_id,
       thread_id: row.thread_id,
       seq: row.seq,
@@ -14376,6 +14414,11 @@ export class PlatformStore {
       ).get(thread.thread_id, params.senderActorId) as
         | { readonly actor_id: string }
         | undefined;
+      if (thread.direct_pair_key?.startsWith(AGENT_TASK_PREFIX) &&
+          (params.senderActorId !== thread.created_by_actor_id || !peerRow ||
+           this.projectReviews.main(params.senderActorId)?.actor_id !== peerRow.actor_id)) {
+        throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403, "请先恢复这个任务原来的主 Agent。");
+      }
       if (peerRow) {
         this.assertNotBlockedEitherDirection(
           params.senderActorId,
@@ -14448,7 +14491,10 @@ export class PlatformStore {
     }
 
     if (params.taskId) {
-      this.assertCanReadWorkspaceTask(params.taskId, params.senderActorId);
+      const linked = this.assertCanReadWorkspaceTask(params.taskId, params.senderActorId);
+      if (thread.direct_pair_key?.startsWith(AGENT_TASK_PREFIX) && linked.thread_id !== thread.thread_id) {
+        throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403, "不能关联其他任务的稿件。");
+      }
     }
 
     if (params.forwardedPostId) {
@@ -15912,7 +15958,7 @@ export class PlatformStore {
       let title = tr.title;
       if (tr.is_saved_messages === 1) {
         title = tr.title.trim().length > 0 ? tr.title : "我的收藏";
-      } else if (tr.thread_kind === "direct") {
+      } else if (tr.thread_kind === "direct" && !tr.direct_pair_key?.startsWith(AGENT_TASK_PREFIX)) {
         const peer = this.prepareStmt(
           `SELECT a.display_name
            FROM im_members m
@@ -20650,7 +20696,7 @@ export class PlatformStore {
               snap.artifacts.length > 0 &&
               snap.artifacts.every(
                 (a: WorkspaceArtifactView) =>
-                  typeof a.revision !== "number" || a.revision === snap.revision,
+                  a.task_id === row.task_id && a.revision === snap.revision,
               ),
           )
           .map((snap) => {
@@ -20661,6 +20707,7 @@ export class PlatformStore {
             );
             return Object.freeze({
               revision: snap.revision,
+              ...(typeof snap.byline === "string" ? { byline: snap.byline } : {}),
               summary: typeof snap.summary === "string" ? snap.summary : "",
               artifacts: Object.freeze([...snap.artifacts]),
               ...(hasVariantCandidates
@@ -20847,10 +20894,7 @@ export class PlatformStore {
       }
     }
     byRev.set(snapshot.revision, snapshot);
-    const sorted = Array.from(byRev.values()).sort(
-      (a, b) => a.revision - b.revision,
-    );
-    return sorted.length > 200 ? sorted.slice(sorted.length - 200) : sorted;
+    return Array.from(byRev.values()).sort((a, b) => a.revision - b.revision);
   }
 
   private hydrateWorkspaceTaskReviewRow(
@@ -23100,6 +23144,7 @@ export class PlatformStore {
       );
     }
 
+    this.projectReviews.consents.end(taskId);
     this.ledger.syncLedgerTaskFromWorkspaceTask({
       workspaceTaskId: taskId,
       workspaceStatus: "accepted",
@@ -25177,15 +25222,47 @@ export class PlatformStore {
   }
 
   draftForQuestion(request: PlatformMessageView, botId: string, privateReplyId?: string | null) {
+    return this.previousDraft(request, botId, privateReplyId)?.draft_activity ?? null;
+  }
+
+  creditProjectReview(taskId: string, revision: number, replyId: string, review: WorkspaceTaskReviewView) {
+    this.runInTransaction(() => {
+      const task = this.getWorkspaceTask(taskId);
+      if (task.revision !== revision || review.revision !== revision || review.status !== "completed" ||
+          !task.reviews.some(r => r.review_id === review.review_id)) return;
+      const row = this.db.prepare(`SELECT draft_activity_json FROM im_messages WHERE message_id=? AND task_id=?
+        AND sender_actor_id=? AND retracted_at IS NULL AND edited_at IS NULL AND streaming_state='final'`)
+        .get(replyId, taskId, task.assigned_bot.actor_id);
+      const data = safeJsonParse<DraftRecord | null>(String(row?.["draft_activity_json"]), null);
+      if (!data || data.revision !== revision || data.owner !== task.requested_by.actor_id) return;
+      const verified = review.verdict === "approved";
+      const activity: DraftRecord = {...data, review_id: review.review_id, review: verified ? "verified" : "partial",
+        issue: verified ? null : "仍有内容未核实。", contributors: [
+          ...data.contributors.filter(c => c.actor_id !== review.reviewer_bot.actor_id),
+          {actor_id:review.reviewer_bot.actor_id, name:review.reviewer_bot.display_name, role:verified ? "review" : "feedback"},
+        ]};
+      this.db.prepare("UPDATE im_messages SET draft_activity_json=? WHERE message_id=?")
+        .run(JSON.stringify(activity), replyId);
+      const meta = this.db.prepare("SELECT deliverable_meta_json FROM workspace_tasks WHERE task_id=?").get(taskId);
+      const info = safeJsonParse<StoredDeliverableMeta>(String(meta?.["deliverable_meta_json"]), {});
+      if (!info.revision_history) return;
+      const history = info.revision_history.map(v => v.revision === revision ? {...v, byline:draftByline(activity.contributors)} : v);
+      this.db.prepare("UPDATE workspace_tasks SET deliverable_meta_json=? WHERE task_id=? AND revision=?")
+        .run(JSON.stringify({...info,revision_history:history}),taskId,revision);
+    });
+  }
+
+  previousDraft(request: PlatformMessageView, botId: string, privateReplyId?: string | null, manuscript = false) {
     const owner = request.sender.actor_id;
     const target = privateReplyId === undefined ? request.reply_to?.message_id : privateReplyId;
     if (privateReplyId === null) return null;
     const row = this.db.prepare(`SELECT * FROM im_messages WHERE thread_id=? AND sender_actor_id=?
+      ${manuscript ? "AND task_id IN (SELECT task_id FROM workspace_artifacts)" : ""}
       AND seq < ? AND draft_activity_json IS NOT NULL AND retracted_at IS NULL AND edited_at IS NULL
       AND ${target ? "message_id=?" : "substr(message_id,1,10) <> 'msg_draft_'"}
       ORDER BY seq DESC LIMIT 1`)
       .get(request.thread_id, botId, request.seq, ...(target ? [target] : [])) as MessageRow | undefined;
-    return row ? this.hydrateMessageRow(row, owner).draft_activity : null;
+    return row ? this.hydrateMessageRow(row, owner) : null;
   }
 
   createBotPlaceholderMessage(params: {
@@ -25372,7 +25449,7 @@ export class PlatformStore {
         insertArtifact.run(
           `art_${randomUUID().replace(/-/g, "").slice(0, 14)}`,
           taskId,
-          art.revision ?? revision,
+          revision,
           safeName,
           art.language || inferLanguageFromFilename(safeName),
           art.content,
@@ -25405,6 +25482,9 @@ export class PlatformStore {
 
   completeWorkspaceTaskDelivery(params: {
     readonly taskId: string;
+    readonly expectedRevision?: number;
+    readonly draftMessageId?: string | null;
+    readonly finalText?: string;
     readonly summary: string;
     readonly artifacts?: readonly WorkspaceArtifactInput[];
     readonly hasSourceChanges?: boolean;
@@ -25475,16 +25555,16 @@ export class PlatformStore {
         : (current.active_job_id ?? null);
 
     return this.runInTransaction(() => {
-      const latestStatusRow = this.db
-        .prepare("SELECT status FROM workspace_tasks WHERE task_id = ?")
-        .get(params.taskId) as
-        | { readonly status: WorkspaceTaskStatus }
-        | undefined;
+      // One delivery per task revision. Fence stale workers before inserting
+      // artifacts, otherwise a replay can append files or replace snapshot metadata.
+      const latest = this.db
+        .prepare("SELECT status, revision, active_job_id FROM workspace_tasks WHERE task_id = ?")
+        .get(params.taskId) as Pick<WorkspaceTaskRow, "status" | "revision" | "active_job_id">;
       if (
-        latestStatusRow &&
-        (latestStatusRow.status === "stopped" ||
-          latestStatusRow.status === "failed" ||
-          latestStatusRow.status === "accepted")
+        (latest.status !== "queued" && latest.status !== "running") ||
+        latest.revision !== currentRevision ||
+        (params.expectedRevision !== undefined && params.expectedRevision !== currentRevision) ||
+        (params.activeJobId && params.activeJobId !== latest.active_job_id)
       ) {
         return Object.freeze({
           task: this.getWorkspaceTask(params.taskId),
@@ -25507,7 +25587,32 @@ export class PlatformStore {
         prevByFilename.set(prevArt.filename, prevArt);
       }
 
-      const incomingArtifacts = [...(params.artifacts ?? [])].map((art) => {
+      // Use the server's in-flight record before the IM placeholder becomes final.
+      // Only the byline belongs in a snapshot, never private review notes or IDs.
+      const message = params.draftMessageId && current.thread_id
+        ? this.db.prepare(`SELECT draft_activity_json FROM im_messages
+            WHERE message_id = ? AND task_id = ? AND thread_id = ? AND sender_actor_id = ?
+              AND retracted_at IS NULL AND edited_at IS NULL`)
+            .get(params.draftMessageId, params.taskId, current.thread_id, botActor.actor_id)
+        : null;
+      const draft = typeof message?.["draft_activity_json"] === "string"
+        ? safeJsonParse<DraftRecord | null>(message["draft_activity_json"], null) : null;
+      const matchedDraft = draft && draft.owner === reqActor.actor_id &&
+        draft.revision === currentRevision && draft.writer.actor_id === botActor.actor_id ? draft : null;
+      const byline = draftByline(matchedDraft
+        ? endDraft(matchedDraft, true).contributors
+        : [{ actor_id: botActor.actor_id, name: botActor.display_name,
+            role: currentRevision === 1 ? "draft" : "revision" }]);
+
+      const files = [...(params.artifacts ?? [])];
+      const previous = prevArtifactsForDiff.length === 1 ? prevArtifactsForDiff[0] : undefined;
+      if (!files.length && !hasSourceDiffApproval && params.finalText?.trim() &&
+          !effectiveSourceDir && (previous ? /[.](md|txt|markdown)$/iu.test(previous.filename)
+            : matchedDraft && currentRevision === 1 && isWritingRequest(current.goal))) {
+        files.push({ filename: previous?.filename ?? "draft.md", language: previous?.language ?? "markdown",
+          content: params.finalText, summary: params.summary });
+      }
+      const incomingArtifacts = files.map((art) => {
         const hasDiff =
           typeof art.unified_diff === "string" &&
           art.unified_diff.trim().length > 0;
@@ -25642,6 +25747,7 @@ export class PlatformStore {
         deliveredRevisionArtifacts.length > 0
           ? this.upsertRevisionHistorySnapshot(existingMeta.revision_history, {
               revision: currentRevision,
+              byline,
               summary: params.summary,
               artifacts: deliveredRevisionArtifacts,
               variant_candidates: effectiveVariants ? [...effectiveVariants] : [],
@@ -26992,14 +27098,14 @@ export class PlatformStore {
         current.deliverable_meta_json,
         {},
       );
+      // Legacy tasks can have many artifact rows but no stored snapshots.
+      const historyBeforeEdit = prevTask.revision_history ?? [];
       const preservedHistory =
         prevArtifacts.length > 0 &&
         prevArtifacts.every((a) => a.revision === prevRevision) &&
-        !(existingMetaForRev.revision_history ?? []).some(
-          (h) => h.revision === prevRevision,
-        )
+        !historyBeforeEdit.some((h) => h.revision === prevRevision)
           ? this.upsertRevisionHistorySnapshot(
-              existingMetaForRev.revision_history,
+              historyBeforeEdit,
               {
                 revision: prevRevision,
                 summary: prevTask.summary,
@@ -27009,7 +27115,7 @@ export class PlatformStore {
                 updated_at: prevTask.updated_at,
               },
             )
-          : existingMetaForRev.revision_history;
+          : historyBeforeEdit;
       const metaWithPrevHistory: StoredDeliverableMeta = {
         ...existingMetaForRev,
         checked_items_manual_override: false,
@@ -27039,6 +27145,7 @@ export class PlatformStore {
                apply_error = NULL,
                applied_paths_json = '[]',
                applied_at = NULL,
+               active_job_id = NULL,
                previous_artifacts_json = ?,
                last_annotations_json = ?,
                deliverable_meta_json = ?,
@@ -27072,6 +27179,7 @@ export class PlatformStore {
         updatedAt: nowIso,
       });
       if (reopenedFromAccepted) {
+        this.projectReviews.consents.end(params.taskId);
         this.db
           .prepare(
             `DELETE FROM platform_camp_harvests
@@ -29948,6 +30056,8 @@ export class PlatformStore {
           taskId: job.task_id,
           summary: truncatePreview(cleanText, 180),
           artifacts: mergedArtifacts,
+          draftMessageId: job.bot_message_id,
+          finalText: params.assistantText.trim() ? rawCleanText : "",
           sourceProjectDir: job.source_project_dir,
           activeJobId: job.job_id,
           ...(params.diffSha256 !== undefined

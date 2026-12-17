@@ -1494,6 +1494,7 @@ function computeTaskEntityHash(item: SyncTaskItem): string {
     .sort((a, b) => a.revision - b.revision)
     .map((snap) => ({
       revision: snap.revision,
+      ...(snap.byline ? { byline: snap.byline } : {}),
       summary: snap.summary,
       artifacts: normalizeArtifactsForCanonicalHash(
         snap.artifacts,
@@ -2078,6 +2079,7 @@ function sanitizeIncomingBundleWithDigest(raw: unknown): {
   }
 
   interface NormalizedTaskRevisionSnapshotRaw {
+    readonly byline?: string;
     readonly revision: number;
     readonly summary: string;
     readonly artifacts: readonly SyncTaskArtifactItem[];
@@ -2384,6 +2386,7 @@ function sanitizeIncomingBundleWithDigest(raw: unknown): {
           snapRev,
           Object.freeze({
             revision: snapRev,
+            ...(typeof s["byline"] === "string" ? { byline: s["byline"].slice(0, 1024) } : {}),
             summary:
               typeof s["summary"] === "string"
                 ? s["summary"].slice(0, 4000)
@@ -3149,6 +3152,7 @@ function sanitizeIncomingBundleWithDigest(raw: unknown): {
             t.revision_history.map((snap) =>
               Object.freeze({
                 revision: snap.revision,
+                ...(snap.byline ? { byline: snap.byline } : {}),
                 summary: snap.summary,
                 artifacts: snap.artifacts,
                 ...(snap.variant_candidates !== undefined
@@ -4687,6 +4691,7 @@ export class CloudSyncService {
           snapRev,
           Object.freeze({
             revision: snapRev,
+            ...(typeof s["byline"] === "string" ? { byline: s["byline"].slice(0, 1024) } : {}),
             summary: typeof s["summary"] === "string" ? s["summary"] : "",
             artifacts: dedupedSnapArts,
             ...(snapVars !== undefined ? { variant_candidates: snapVars } : {}),
@@ -8480,6 +8485,7 @@ export class CloudSyncService {
             }
             historySnapshotByRev.set(snap.revision, {
               revision: snap.revision,
+              ...(snap.byline ? { byline: snap.byline } : {}),
               summary: snap.summary,
               artifacts: [], // filled below with hydrated artifact_ids
               ...(snap.variant_candidates !== undefined

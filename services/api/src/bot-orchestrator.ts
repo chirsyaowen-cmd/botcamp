@@ -1,4 +1,4 @@
-import { asksAboutDraft, explainDraft, startDraft, type DraftRecord } from "./draft-activity.js";
+import { isEditingRequest, isWritingRequest, asksAboutDraft, explainDraft, startDraft, type DraftRecord } from "./draft-activity.js";
 import { planTurn, type CheckResult } from "./project-review.js";
 import { createHash } from "node:crypto";
 import { builtinDocument, reviseBuiltinDocument, unsupportedDocument } from "./builtin-document.js";
@@ -5355,6 +5355,7 @@ export class BotOrchestrator {
 
       const delivery = this.store.completeWorkspaceTaskDelivery({
         taskId: task.task_id,
+        expectedRevision: task.revision,
         summary: specific ? specific.summary :
           effectiveAnnotations.length > 0
             ? `已完成 v${String(task.revision)} 局部精确修订（共 ${String(effectiveAnnotations.length)} 处锚点更新）`
@@ -5525,14 +5526,16 @@ export class BotOrchestrator {
     const threadId = message.thread_id;
     let draft = startDraft(message.sender.actor_id, {actor_id: bot.actor_id, name: bot.display_name,
       role: revision > 1 ? "revision" : "draft"}, revision);
-    let placeholder = this.store.createBotPlaceholderMessage({
+    // Resume the same progress message after a human decision, including after restart.
+    const pending = message.review_consent && task ? this.store.projectReviews.waitingReply(message, bot) : null;
+    let placeholder = pending ? {message: pending, memberActorIds: [message.sender.actor_id]} : this.store.createBotPlaceholderMessage({
       privateDraft: privateRevision !== undefined, draft, threadId, botActorId: bot.actor_id, body: "",
       taskId: privateRevision === undefined ? task?.task_id ?? null : null,
       replyToMessageId: message.message_id, streamingState: "streaming",
     });
     const messageId = placeholder.message.message_id;
     const audience = {actorHandle: bot.handle, threadId, targetActorIds: placeholder.memberActorIds};
-    this.events.publish({...audience, type: "im.message.created",
+    if (!pending) this.events.publish({...audience, type: "im.message.created",
       payload: {thread_id: threadId, message: placeholder.message}});
     const update = (body: string, state: "streaming" | "final" | "error",
       attachments?: PlatformMessageView["attachments"]) => {
@@ -5554,9 +5557,18 @@ export class BotOrchestrator {
     return {update, progress, messageId, get placeholder() { return placeholder; }};
   }
 
+  publishReviewConsent(owner: string, taskId: string) {
+    const id = this.store.projectReviews.consents.notifyMessage(taskId);
+    const message = id && this.store.getMessageByIdForViewer(id, owner);
+    if (!message) return;
+    this.events.publish({type: "im.message.updated", threadId: message.thread_id,
+      actorHandle: message.sender.handle, targetActorIds: [owner],
+      payload: {thread_id: message.thread_id, message_id: message.message_id, message, update_kind: "review_consent"}});
+  }
+
   private async runMainTurn(bot: PublicActorView, thread: PlatformThreadSummary,
     message: PlatformMessageView, existing?: WorkspaceTaskView) {
-    const task = existing ?? this.newDraftTask(message, bot);
+    const task = existing ?? this.store.projectReviews.continueTask(message, bot) ?? this.newDraftTask(message, bot);
     const turn = this.openDraft(message, bot, task);
     try {
       await this.finishMainTurn(bot, thread, message, task, turn);
@@ -5567,13 +5579,25 @@ export class BotOrchestrator {
 
   private async finishMainTurn(bot: PublicActorView, thread: PlatformThreadSummary, message: PlatformMessageView,
     task: WorkspaceTaskView, turn: ReturnType<BotOrchestrator["openDraft"]>) {
-    const {receipt, reviewed} = await this.coordinate(message, bot, task, turn);
+    const {receipt, reviewed, pending} = await this.coordinate(message, bot, task, turn);
+    if (pending) return;
     if (this.store.getMessageById(turn.messageId)?.streaming_state !== "streaming") return;
     const owner = message.sender.actor_id;
     const current = this.store.getMessageByIdForViewer(message.message_id, owner);
+    const state = this.store.getWorkspaceTaskOrNull(task.task_id);
+    const reviewOnly = thread.is_agent_task && task.status === "delivered";
+    if (!state || (!reviewOnly && !["running", "queued"].includes(state.status)) ||
+        (reviewOnly && state.status !== "delivered") || state.revision !== task.revision) return;
     if (!current || current.is_retracted || current.edited_at ||
         this.store.projectReviews.main(owner)?.actor_id !== bot.actor_id) {
       turn.update("消息或主 Agent 已变更，未继续执行。", "error");
+      return;
+    }
+    if (reviewOnly) {
+      turn.update(receipt || "未收到项目核对结果。", "final");
+      const review = state.reviews.find(r => r.revision === state.revision && r.status === "completed");
+      const original = this.store.previousDraft(message, bot.actor_id, undefined, true);
+      if (reviewed && review && original) this.store.creditProjectReview(task.task_id, task.revision, original.message_id, review);
       return;
     }
     const plan = planTurn(message.body);
@@ -5593,7 +5617,9 @@ export class BotOrchestrator {
         message.attachments.length ? "内置助手未处理附件，无法据此起草。" : "", receipt].filter(Boolean).join("\n\n");
       if (!text && !reviewed) return turn.update(body || "没有生成正文，未能交稿。", "error");
       const delivery = this.store.completeWorkspaceTaskDelivery({
-        taskId: task.task_id, summary: receipt || "内置助手独立起草两版", checkedItems: [],
+        taskId: task.task_id,
+        expectedRevision: task.revision, draftMessageId: turn.messageId,
+        summary: receipt || "内置助手独立起草两版", checkedItems: [],
         artifacts: text ? [{filename: "drafts.md", language: "markdown", content: text, summary: "两版初稿"}] : [],
       });
       turn.update(body, "final", delivery.attachments);
@@ -5625,8 +5651,25 @@ export class BotOrchestrator {
     });
   }
 
+  private reviewReady(owner: string, assistant: PublicActorView, device: string) {
+    const runner = this.getLiveRunnerStatus(owner, device);
+    return runner.runnerOnline && runner.inspections.some(i =>
+      i.connector_id === `oar-${assistant.oar_runtime_family}-local` &&
+      i.state === "available" && i.authenticated && i.model_ready !== false);
+  }
+
+  reconcileReviews(target?: {owner: string; device: string}) {
+    const service = this.store.projectReviews;
+    const notices = service.recovery.reconcile(row =>
+      service.resume(row, (bot, device) => this.reviewReady(row.owner_id, bot, device)), target);
+    for (const {owner, handle, message} of notices) {
+      this.events.publish({type: "im.message.created", threadId: message.thread_id, actorHandle: handle,
+        targetActorIds: [owner], payload: {thread_id: message.thread_id, message}});
+    }
+  }
+
   private async coordinate(message: PlatformMessageView, bot: PublicActorView, task: WorkspaceTaskView | null,
-    turn: ReturnType<BotOrchestrator["openDraft"]>) {
+    turn: ReturnType<BotOrchestrator["openDraft"]>, source?: Parameters<PlatformStore["privateDraftContext"]>[0]) {
     const plan = planTurn(message.body);
     const owner = message.sender.actor_id;
     let receipt = "";
@@ -5637,12 +5680,13 @@ export class BotOrchestrator {
       let result: CheckResult = { completed: false, text: "本次未调用项目助手。" };
       if (task && plan.delegate) {
         try {
-          result = await this.store.projectReviews.verify(task, message, plan.check, (assistant, device) => {
-            const runner = this.getLiveRunnerStatus(owner, device);
-            return runner.runnerOnline && runner.inspections.some(i =>
-              i.connector_id === `oar-${assistant.oar_runtime_family}-local` &&
-              i.state === "available" && i.authenticated && i.model_ready !== false);
-          }, turn.progress);
+          result = await this.store.projectReviews.verify(task, message, plan.check, (assistant, device) =>
+            this.reviewReady(owner, assistant, device), turn.progress, source);
+          this.publishReviewConsent(owner, task.task_id);
+          if (!result.completed && result.pending) {
+            turn.progress("等待你确认本任务的只读许可");
+            return {receipt, reviewed, pending: true};
+          }
         } catch {
           result = { completed: false, text: "未能取得项目核对回执。" };
         }
@@ -5661,29 +5705,33 @@ export class BotOrchestrator {
         receipt = result.text + "「" + plan.check.slice(0, 100) + "」尚未核实，请勿当作已确认的事实使用。";
       }
     }
-    const summarizing = bot.bot_engine === "builtin" && (!plan.two || message.attachments.length > 0);
+    const summarizing = task?.status === "delivered" || (bot.bot_engine === "builtin" && (!plan.two || message.attachments.length > 0));
     if (summarizing) patch = {...patch, writer: {actor_id: bot.actor_id, name: bot.display_name, role: "summary"}};
     const progress = bot.bot_engine !== "builtin" && !this.isBotReady(bot, owner)
       ? "正在检查 " + bot.display_name + " 的连接" : bot.bot_engine === "local_oar" ? "等待 " + bot.display_name + " 领取任务" :
       bot.display_name + (summarizing ? " 正在汇总" : (turn.placeholder.message.draft_activity?.revision ?? 1) > 1 ? " 正在改稿" : " 正在起草");
     turn.progress((reviewed ? "已收到核对结果，" : "") + progress, patch);
-    return {receipt, reviewed};
+    return {receipt, reviewed, pending: false};
   }
 
   // Private turns never pass group transcripts or forwarded material to reviewers.
   private async runPrivateDraft(
     message: PlatformMessageView,
     context: ReturnType<PlatformStore["privateDraftContext"]>,
+    existingTaskId?: string,
   ): Promise<void> {
     const { bot, material, history } = context;
     const threadId = message.thread_id;
     const ownerId = message.sender.actor_id;
     if (asksAboutDraft(message.body)) return this.answerDraftQuestion(bot, message, context.previousId);
     const plan = planTurn(message.body);
-    const task = plan.check ? this.newDraftTask(message, bot) : null;
+    const task = !plan.check ? null : existingTaskId ? this.store.getWorkspaceTask(existingTaskId)
+      : this.store.projectReviews.continueTask(message, bot) ?? this.newDraftTask(message, bot);
     const turn = this.openDraft(message, bot, task, history.length + 1);
     const {messageId, update} = turn;
-    const receipt = (await this.coordinate(message, bot, task, turn)).receipt.replaceAll("<", "＜");
+    const review = await this.coordinate(message, bot, task, turn, context.source);
+    if (review.pending) return;
+    const receipt = review.receipt.replaceAll("<", "＜");
     if (this.store.getMessageById(messageId)?.streaming_state !== "streaming") return;
     const systemPrompt = [
       "你是本人的私密写作助手。只讨论和写稿，不调用工具、不发送消息、不批准操作。",
@@ -5720,7 +5768,8 @@ export class BotOrchestrator {
       });
       if (!result.fullText.trim()) return update("未生成内容，请重试。", "error");
       if (task) this.store.completeWorkspaceTaskDelivery({
-        taskId: task.task_id, summary: receipt, artifacts: [], checkedItems: [],
+        taskId: task.task_id,
+        expectedRevision: task.revision, summary: receipt, artifacts: [], checkedItems: [],
       });
       update([result.fullText, receipt].filter(Boolean).join("\n\n"), "final");
     } catch {
@@ -5757,7 +5806,7 @@ export class BotOrchestrator {
     }
 
     this.track(async () => {
-      if (params.privateDraft) return this.runPrivateDraft(message, params.privateDraft);
+      if (params.privateDraft) return this.runPrivateDraft(message, params.privateDraft, existingTaskId);
       if (params.reviewedGroupDraft && !message.mentions.some(handle => {
         const target = this.store.resolveActorByHandle(handle);
         return target?.kind === "bot" && this.store.getBotOwnerActorId(target.actor_id) === message.sender.actor_id;
@@ -7167,11 +7216,23 @@ export class BotOrchestrator {
         asksAboutDraft(triggerMessage.body) && this.store.projectReviews.main(triggerMessage.sender.actor_id)?.actor_id === bot.actor_id) {
       return this.answerDraftQuestion(bot, triggerMessage);
     }
+    // A named task is already a selection of the owner's draft. Resolve the
+    // previous delivery after message deduplication, without fabricating a quote.
     const plan = planTurn(triggerMessage.body);
-    if (thread.thread_kind === "direct" && (engine !== "builtin" || collabExecutionMode === "single") &&
+    const writing = isWritingRequest(triggerMessage.body) || isEditingRequest(triggerMessage.body) ||
+      triggerMessage.attachments.length > 0 || plan.two;
+    const previous = thread.is_agent_task && !existingTaskId && !triggerMessage.commands.length && (writing || plan.check)
+      ? this.store.previousDraft(triggerMessage, bot.actor_id, undefined, true) : null;
+    const priorTask = previous?.streaming_state === "final" && previous.task_card?.status === "delivered" &&
+      previous.task_card.thread_id === thread.thread_id &&
+      previous.task_card.requested_by.actor_id === triggerMessage.sender.actor_id &&
+      previous.task_card.assigned_bot.actor_id === bot.actor_id ? previous.task_card : null;
+    const mainTurn = thread.thread_kind === "direct" && (engine !== "builtin" || collabExecutionMode === "single") &&
         (plan.check || plan.two || (engine === "local_oar" && !existingTaskId && !triggerMessage.reply_to && !thread.source_project_dir)) &&
         (existingTaskId || !triggerMessage.commands.length) &&
-        this.store.projectReviews.main(triggerMessage.sender.actor_id)?.actor_id === bot.actor_id) {
+        this.store.projectReviews.main(triggerMessage.sender.actor_id)?.actor_id === bot.actor_id;
+    if (mainTurn && priorTask && !writing) return this.runMainTurn(bot, thread, triggerMessage, priorTask);
+    if (mainTurn && !priorTask) {
       return this.runMainTurn(bot, thread, triggerMessage, precreatedTask ?? undefined);
     }
 
@@ -7182,11 +7243,9 @@ export class BotOrchestrator {
     let linkedRevision: ReturnType<
       PlatformStore["beginWorkspaceTaskRevision"]
     > | null = null;
-    if (triggerMessage.reply_to) {
-      const repliedMsg = this.store.getMessageById(
-        triggerMessage.reply_to.message_id,
-      );
-      const linkedTask = repliedMsg?.task_card ?? null;
+    if (triggerMessage.reply_to || priorTask) {
+      const linkedTask = priorTask ?? (triggerMessage.reply_to
+        ? this.store.getMessageById(triggerMessage.reply_to.message_id)?.task_card : null);
       if (
         linkedTask &&
         linkedTask.assigned_bot.actor_id === bot.actor_id &&
@@ -7217,6 +7276,7 @@ export class BotOrchestrator {
       }
     }
 
+    if (mainTurn) return this.runMainTurn(bot, thread, triggerMessage, linkedRevision?.task);
     const context = this.buildThreadConversationContext({
       bot,
       thread,
@@ -7410,6 +7470,7 @@ export class BotOrchestrator {
           : undefined;
       const delivery = this.store.completeWorkspaceTaskDelivery({
         taskId: linkedRevision.task.task_id,
+        expectedRevision: linkedRevision.task.revision,
         summary: `已按回复意见更新至 v${String(linkedRevision.task.revision)}`,
         artifacts: revisedArtifacts,
         ...(revisedVariants ? { variantCandidates: revisedVariants } : {}),
@@ -7545,6 +7606,7 @@ export class BotOrchestrator {
 
       const delivery = this.store.completeWorkspaceTaskDelivery({
         taskId: wsTask.task_id,
+        expectedRevision: wsTask.revision,
         summary: secondaryDegraded
           ? `已生成方案 A 与内置模板降级版方案 B（${secondarySelection.unavailableReason ?? "无可用第二助手"}），请对比并点选「采用这一版」。`
           : `已生成方案 A 与方案 B 两版候选交付物，等待对比并点选「采用这一版」。`,
@@ -7687,6 +7749,7 @@ export class BotOrchestrator {
       });
       const delivery = this.store.completeWorkspaceTaskDelivery({
         taskId: wsTask.task_id,
+        expectedRevision: wsTask.revision,
         summary: specific ? specific.summary : isSplitRoles
           ? reviewerIsUnavailable
             ? `已完成《${deliverable.filename}》主责初稿，但交叉审校未执行（${reviewerSelection?.unavailableReason ?? "副手未就绪"}）。`
@@ -8924,6 +8987,7 @@ export class BotOrchestrator {
 
         const delivery = this.store.completeWorkspaceTaskDelivery({
           taskId: task.task_id,
+          expectedRevision: task.revision,
           summary: `已在广场评论区完成回复（${model}）。`,
           artifacts: result.artifacts,
         });
@@ -9422,6 +9486,9 @@ export class BotOrchestrator {
       const finalText = [result.fullText.trim() || "未生成正文。", params.mainReceipt].filter(Boolean).join("\n\n");
       const delivery = this.store.completeWorkspaceTaskDelivery({
         taskId: task.task_id,
+        expectedRevision: task.revision,
+        draftMessageId: placeholder.message.message_id,
+        finalText: result.fullText,
         ...(params.mainReceipt !== undefined ? {checkedItems: []} : {}),
         summary: params.mainReceipt || `${provider.display_name} (${model}) 流式生成完成${result.artifacts.length > 0 ? `，提取 ${String(result.artifacts.length)} 个结构化产物` : ""}。`,
         artifacts: result.artifacts,
