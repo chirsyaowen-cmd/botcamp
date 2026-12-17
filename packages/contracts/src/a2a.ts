@@ -376,6 +376,8 @@ export interface CollaborationMcpScope {
       /** Start a named task, continue one, or omit both for the everyday DM. */
       readonly task_title?: string;
       readonly task_thread_id?: string;
+      /** The owner chooses a delivery in that task. The caller cannot substitute another. */
+      readonly reply_to_message_id?: string;
     };
     readonly drafts?: boolean;
     readonly pendingCount?: boolean;

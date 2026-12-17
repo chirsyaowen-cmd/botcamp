@@ -3957,7 +3957,9 @@ export async function handlePlatformRoute(
       if (!main || me.kind !== "human" || main.actor_id !== input["main_id"] ||
           !asOptionalString(input["client_message_id"])?.trim() || !asOptionalString(input["body"])?.trim() ||
           ("task_thread_id" in input && "task_title" in input) ||
-          Object.keys(input).some(k => !["main_id", "client_message_id", "body", "task_thread_id", "task_title"].includes(k))) {
+          ("reply_to_message_id" in input && (!("task_thread_id" in input) ||
+            !asOptionalString(input["reply_to_message_id"])?.trim())) ||
+          Object.keys(input).some(k => !["main_id", "client_message_id", "body", "task_thread_id", "task_title", "reply_to_message_id"].includes(k))) {
         throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403, "请核对主 Agent 和消息内容。");
       }
       if ("task_thread_id" in input) {
@@ -4066,11 +4068,17 @@ export async function handlePlatformRoute(
         ctx.store.projectReviews.consents.forMessage(me.actor_id, message.message_id);
       const mainAgentTurn = mainTurn || payload["main_agent"] === true;
       const expectedDraftTaskId = asOptionalString(payload["expected_draft_task_id"]) ?? null;
+      const draftSource = payload["draft_source"] === undefined ? null : asObject(payload["draft_source"]);
+      if (draftSource && (!replyToMessageId || !clientMessageId || !ctx.orchestrator || draft ||
+          forwardedPostId || forwardedMessageId || taskId || !body.trim())) {
+        throw new BotCampApiError(API_ERROR_CODES.VALIDATION_FAILED, 400, "引用稿件需要原消息、请求编号和回复内容。");
+      }
       const executeSendMessageCore = () => {
         const privateDraft = resolveDraft();
         const res = ctx.store.sendMessage({
           threadId,
           mainAgentTurn,
+          ...(draftSource ? {draftSource} : {}),
           expectedDraftTaskId,
           senderActorId: me.actor_id,
           body,
@@ -4149,7 +4157,18 @@ export async function handlePlatformRoute(
               reason: "new_message",
             }),
           });
-          if (!res.selectionReply) ctx.orchestrator?.onHumanThreadMessage({
+          if (res.quotedRevision) {
+            const revision = res.quotedRevision;
+            ctx.events.publish({
+              type: "workspace.task.updated", actorHandle: me.handle,
+              targetActorIds: revision.memberActorIds,
+              payload: Object.freeze({action: "revise", task: revision.task}),
+            });
+            ctx.orchestrator?.reviseWorkspaceTask({
+              ...revision, requester: me, revisionMessage: res.message,
+              feedback: revision.effectiveFeedback, quoted: true,
+            });
+          } else if (!res.selectionReply) ctx.orchestrator?.onHumanThreadMessage({
             threadId,
             message: res.message,
             ...(privateDraft ? { privateDraft } : {}),
@@ -4187,6 +4206,7 @@ export async function handlePlatformRoute(
           businessParams: {
             thread_id: threadId,
             body: body.trim(),
+            ...(draftSource ? {draft_source: draftSource} : {}),
             ...(expectedDraftTaskId ? {expected_draft_task_id: expectedDraftTaskId} : {}),
             ...(draft ? { private_draft: draft } : {}),
             ...(reviewed ? { reviewed_group_draft: true } : {}),
