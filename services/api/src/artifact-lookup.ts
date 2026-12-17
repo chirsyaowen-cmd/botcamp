@@ -1,3 +1,4 @@
+import { collaborationTurn } from "@botcamp/contracts";
 import type { PlatformStore } from "./platform-store.js";
 
 // Calendar boundaries in China standard time, consistent with the platform's
@@ -22,7 +23,7 @@ function deliveryRange(period: string, now: Date) {
 export function lookupArtifacts(store: PlatformStore, viewerActorId: string, text: string) {
   const input = text.trim();
   const intent = input.match(/^(?:请你?|麻烦你?|帮我|帮忙|能不能|能否|可以|我想|给我)*\s*(查找|搜索|找回|找找?|搜搜?|查一下)(?:出|一下|下)?\s*([\s\S]*)$/u);
-  if (!intent) return null;
+  if (!intent || collaborationTurn(input)) return null;
   const raw = intent[2] ?? "";
   // Leave requests to find collaborators with the regular assistant.
   if (/(?:帮我|一起|适合|擅长|会).*(?:的人|的伙伴|的朋友|的合伙人)$/u.test(raw)) return null;

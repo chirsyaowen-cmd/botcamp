@@ -462,7 +462,7 @@ async function collabCommand(args: readonly string[], stdinFd: number) {
   }
   if (args[0] === "botrank" && ["--help","-h"].includes(args[1]??"")) return {
     usage:"collab botrank (--db-path FILE | --api-url URL | --postgres) [--json RankAction] (BOTCAMP_SESSION_TOKEN)",
-    actions:["list","preview","publish","withdraw","consent","ask","negotiate","feedback","trace","allocate","arrange","sample","agreements","agreement","attest","credentials","revokeAttestation","identity","export","import","revokeExport"],
+    actions:["list","preview","suggestion","publish","pause","resume","withdraw","consent","ask","negotiate","feedback","trace","allocate","arrange","sample","agreements","agreement","attest","credentials","revokeAttestation","identity","export","import","revokeExport"],
     example:{kind:"preview",text:"周六上午在杭州找网球搭子，只打单打，水平3.5"},
   };
   if (args[0] === "circle" && ["--help", "-h"].includes(args[1] ?? "")) return {

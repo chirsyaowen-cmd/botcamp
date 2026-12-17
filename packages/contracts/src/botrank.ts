@@ -1,3 +1,4 @@
+import type { CollaborationFields } from "./collaboration-suggestion.js";
 import type { BotRankConstraint, BotRankFacts, BotRankIntent, BotRankPreference, BotRankDomain, BotRankRole } from "./botrank-intent.js";
 import type { BotRankAllocation, BotRankComparison, BotRankMarketInput, BotRankNegotiationAction, BotRankNegotiationView, BotRankWeights } from "./botrank-market.js";
 import type { RankFeedback, RankTrace } from "./botrank-learning.js";
@@ -64,6 +65,7 @@ export type RankAction = {circleId?:string} & (
   | {kind:"preview";text:string;personalRef?:PersonalRef;agentId?:string;organization?:true;domain?:BotRankDomain;role?:BotRankRole;previousId?:string;fields?:Record<string,string>;
       constraints?:BotRankConstraint[];preferences?:BotRankPreference[];model?:"local"|"cloud";confirmed?:true;capability?:CapabilityProfile}
   | {kind:"publish";draftId:string;summary:string;alias:string;disclosed:string[];expiresAt?:number;autonomy?:BotRankIntent["autonomy"];confirmed:true}
+  | {kind:"suggestion";id:string;confirmed:true;decision:"dismiss"|"confirm";fields?:CollaborationFields}
   | {kind:"pause"|"resume";intentId:string;confirmed:true}
   | {kind:"withdraw";intentId:string;confirmed:true}
   | {kind:"consent";enabled:boolean;confirmed:true}

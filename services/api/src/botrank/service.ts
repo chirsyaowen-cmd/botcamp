@@ -1,3 +1,5 @@
+import { decideSuggestion } from "./suggestions.js";
+import { parseIntent } from "./intent.js";
 import {initRankPolicies,rankContext} from "../storage/pg-runtime.js";
 import {forgetLearnedPreferences, matchingSource, personalRequest, messageMemory, sourceFor} from "./personal.js";
 import {memorySyncRequest, receiveMemorySync, submitMemorySync} from "./memory-sync.js";
@@ -144,7 +146,12 @@ export class BotRankService {
           previous.evidence=previous.evidence.filter(e=>e.field!=="verified");
         }
         const cap=a.capability?checkedCapability(this.db,owner,a.capability):undefined;
-        const options=optionsFor(owner,a,previous,cap);
+        // A reviewed chat listing is a complete replacement, never a delta
+        // that silently carries removed details into the next match.
+        const fromChat = a.previousId && this.db.prepare(
+          "SELECT 1 FROM im_match_suggestions WHERE owner=? AND intent=?").get(owner,a.previousId);
+        const options=optionsFor(owner,a,fromChat ? undefined : previous,cap);
+        if(fromChat)options.role="demand";
         if(a.agentId!==undefined)options.agentId=this.agent(owner,a.agentId);
         const draft=await draftIntent(this.store,owner,a,options);
         if(!sessionCheck())denied();
@@ -248,6 +255,8 @@ export class BotRankService {
     const updated=db.prepare(`UPDATE br_intents SET status='active',expires=?,structured=?,alias=?,summary=?,disclosed=?,fingerprint=?,created=?
       WHERE id=? AND status='draft'`).run(expires,row.structured,row.alias,row.summary,row.disclosed,fingerprint,now,row.id);
     if(updated.changes!==1)stale();
+    if(row.previous)db.prepare("UPDATE im_match_suggestions SET intent=? WHERE owner=? AND intent=?")
+      .run(row.id,owner,row.previous);
     this.index.put(indexDocument(row));
     return recommendations(db,this.index,owner,g,row.id);
   }
@@ -316,6 +325,15 @@ export class BotRankService {
     if(a.kind==="identity")return {...empty(),issuer:identity(db,owner,scope).issuer};
     if(!delegated && !(a.kind==="negotiate"&&a.action?.op==="view") && (!("confirmed" in a)||a.confirmed!==true))
       denied("请先由本人确认。");
+    if(a.kind==="suggestion"){
+      return decideSuggestion(this.store,owner,a,(summary,alias)=>{
+        const draftId=randomUUID(), now=Date.now();
+        const draft=parseIntent(summary,{actorId:owner,role:"demand"});
+        db.prepare(`INSERT INTO br_intents(id,owner,scope,version,status,expires,structured,created)
+          VALUES(?,?,?,?,'draft',?,?,?)`).run(draftId,owner,g.scope,g.version,now+30*60_000,JSON.stringify(draft),now);
+        return this.publish(owner,g,{kind:"publish",draftId,summary,alias,confirmed:true,disclosed:[],autonomy:"none"});
+      });
+    }
     if(a.kind==="publish")return this.publish(owner,g,a);
     if(a.kind==="consent"){
       if(typeof a.enabled!=="boolean")invalid("请核对授权。");

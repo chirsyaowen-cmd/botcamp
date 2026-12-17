@@ -6,6 +6,8 @@ import { SocialInbox } from "./social-inbox.js";
 import { missingDraft, requestedVersion, selectedText, type ReviewTarget } from "./draft-review.js";
 import { digest as draftDigest } from "./review-recovery.js";
 import { ProjectReviews } from "./project-review.js";
+import { propose, suggestionFor } from "./botrank/suggestions.js";
+import type { CollaborationSuggestion } from "@botcamp/contracts";
 import {initSharedState, policiesReady, rankContext} from "./storage/pg-runtime.js";
 import {isPostgres, openPostgres, pgNative, prepareHotRead, type PostgresOptions} from "./storage/postgres.js";
 import { commercialEvent, inquiryRecommendation } from "./botrank/market-commerce.js";
@@ -2003,6 +2005,7 @@ export interface WorkspaceTaskView {
 export interface PlatformMessageView {
   readonly review_target?: ReviewTarget;
   readonly marked_revision?: number;
+  readonly suggestion?: CollaborationSuggestion;
   readonly review_consent?: ReviewConsent;
   readonly recovery?: {message_id?: string; task_id: string; revision: number; state: string};
   readonly draft_count?: number;
@@ -7629,6 +7632,14 @@ export class PlatformStore {
         UNIQUE (thread_id, sender_actor_id, client_message_id)
       );
       CREATE INDEX IF NOT EXISTS idx_im_messages_thread_seq ON im_messages(thread_id, seq);
+
+      CREATE TABLE IF NOT EXISTS im_match_suggestions (
+        owner TEXT NOT NULL REFERENCES platform_actors(actor_id) ON DELETE CASCADE,
+        source TEXT NOT NULL REFERENCES im_messages(message_id) ON DELETE CASCADE,
+        reply TEXT PRIMARY KEY REFERENCES im_messages(message_id) ON DELETE CASCADE,
+        need TEXT NOT NULL, revised TEXT, intent TEXT,
+        dismissed INTEGER NOT NULL DEFAULT 0, UNIQUE(owner,need)
+      );
 
       CREATE TABLE IF NOT EXISTS platform_uploads (
         upload_id TEXT PRIMARY KEY,
@@ -14017,6 +14028,8 @@ export class PlatformStore {
       ? this.projectReviews.recovery.result(viewerActorId, row.message_id) : undefined;
     return Object.freeze({
       ...recovery,
+      ...(viewerActorId && row.reply_to_message_id && row.message_kind === "bot_stream"
+        ? this.matchSuggestion(viewerActorId, row.message_id) : {}),
       ...(consent ? {review_consent: consent} : {}),
       message_id: row.message_id,
       thread_id: row.thread_id,
@@ -14730,6 +14743,22 @@ export class PlatformStore {
       // A task card is a live projection. Only the delivery receipt identifies
       // which version the author saw when replying to a particular message.
       const privateTask = thread.direct_pair_key?.startsWith(AGENT_TASK_PREFIX);
+      if (params.mainAgentTurn && !privateTask && thread.thread_kind === "direct" &&
+          !inserted.deduplicated && !params.replyToMessageId && !params.forwardedMessageId &&
+          !params.forwardedPostId && !params.taskId && !attachments.length && inserted.message.sender.kind === "human") {
+        const owner = params.senderActorId;
+        const main = this.projectReviews.main(owner);
+        if (main && this.getMemberRow(params.threadId, main.actor_id)) {
+          const reply = propose(this.db, owner, inserted.message.message_id, body, text =>
+            this.createBotPlaceholderMessage({threadId:params.threadId, botActorId:main.actor_id,
+              replyToMessageId:inserted.message.message_id, body:text, streamingState:"final"}).message.message_id);
+          if (reply) {
+            const selectionReply = this.getMessageByIdForViewer(reply, owner);
+            if (!selectionReply) throw new Error("Missing main agent reply");
+            return {...inserted, selectionReply, memberActorIds:this.getThreadMemberActorIds(params.threadId)};
+          }
+        }
+      }
       const intent = privateTask && !params.excerptReceipt && !attachments.length && !params.forwardedMessageId && !params.forwardedPostId &&
         !params.taskId ? draftReviewIntent(body) : undefined;
       const review = intent === "review" && !asksAboutDraft(body) &&
@@ -14782,6 +14811,11 @@ export class PlatformStore {
         memberActorIds: this.getThreadMemberActorIds(params.threadId),
       });
     });
+  }
+
+  private matchSuggestion(owner:string, id:string) {
+    const suggestion = suggestionFor(this, owner, id);
+    return suggestion ? {suggestion} : {};
   }
 
   private replyToDraft(

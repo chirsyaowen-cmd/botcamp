@@ -126,6 +126,7 @@ export class ProjectReviews {
       ...(consent ? {consent} : {}),
       ...(this.recovery.result(owner, request.message_id) ?? {}),
       thread_id: request.thread_id, message_id: request.message_id, status: consent?.status === "pending" ? "awaiting_approval" : reply?.streaming_state ?? "pending",
+      ...(reply?.suggestion ? {suggestion:reply.suggestion} : {}),
       ...(reply?.marked_revision ? {marked_revision: reply.marked_revision} : {}),
       ...(reply?.draft_activity ? {draft_activity: reply.draft_activity} : {}),
       body: reply && reply.streaming_state !== "streaming" ? reply.body : null,

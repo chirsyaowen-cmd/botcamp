@@ -1088,3 +1088,99 @@ it("matches the task room, filenames and dated historical content before applyin
     artifact_search:{counts:{artifacts:1},artifacts:[{task_id:a,revision:1}]}});
   expect(await lookup("帮我找本月提到寄样的稿件")).toMatchObject({artifact_search:{artifacts:[]}});
 });
+
+it("keeps chat suggestions private until the owner approves only the reviewed listing", async () => {
+  const {client,writer,peer,store,inputs,mine,path,codex} = await setup();
+  const db = store.getDatabaseHandle();
+  const server = gateway.createNodeHttpServer();
+  server.listen(0,"127.0.0.1");
+  await once(server,"listening");
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("Missing port");
+  const apiUrl = "http://127.0.0.1:" + address.port;
+  const turn = {main_id: writer.actor_id, client_message_id:"request-chat",
+    body:"我想找位有创业经历的设计师一起做内部代号。私聊备注保密。"};
+  const bridge = new LocalReverseMcpBridge({apiUrl,collaboration:{
+    sessionToken:mine.session_token,projectIds:[],personal:{mainTurn:turn},botrank:{members:true},
+  }});
+  const tool = (name:string,args:object) => bridge.handleMcpJsonRpcMessage({jsonrpc:"2.0",id:1,method:"tools/call",
+    params:{name,arguments:args}});
+  const cli = (action:string,json:object) => runCollabCli([action,"--api-url",apiUrl,"--token",mine.session_token,"--json",JSON.stringify(json)]);
+  try {
+    const first = await client<{suggestion:{id:string}}>("im/main-agent/turn",turn);
+    const {id} = first.suggestion;
+    expect(first.suggestion).toMatchObject({who:"设计师",goal:"做内部代号",requirements:"有创业经历",status:"pending"});
+    expect(await cli("main",turn)).toMatchObject({ok:true,data:first});
+    expect(await tool("personal.main_turn",{})).toMatchObject({result:{structuredContent:first}});
+    const repeat = await client("im/main-agent/turn",{...turn,client_message_id:"chat-repeat",body:"最近想找一个设计师，一起做内部代号"});
+    expect(repeat).not.toHaveProperty("suggestion");
+    const fields = {who:"设计师",goal:"做移动应用",requirements:"熟悉原型",alias:"小茶"};
+    const action = {kind:"suggestion",decision:"confirm",id,fields,confirmed:true};
+    await client("botrank",{...action,confirmed:false},403);
+    await client("botrank/assistant",action,403);
+    expect(await tool("botrank.suggestion",action)).toHaveProperty("error");
+    expect((await gateway.dispatch({method:"POST",path:"/v1/platform/botrank",
+      headers:{authorization:"Bearer "+peer.session_token},body:action})).status).toBe(403);
+    expect(store.getMessageByIdForViewer(id,writer.actor_id)?.suggestion).toBeUndefined();
+    await client("im/draft-agent",{bot_actor_id:codex.actor_id});
+    await client("botrank",action,403);
+    await client("im/draft-agent",{bot_actor_id:writer.actor_id});
+    await client("botrank",{...action,fields:{...fields,who:""}},400);
+    expect(db.prepare("SELECT COUNT(*) n FROM br_intents").get()?.n).toBe(0);
+    expect(db.prepare("SELECT COUNT(*) n FROM br_matches").get()?.n).toBe(0);
+    expect(inputs).toHaveLength(0);
+    const approved = await cli("botrank",action);
+    expect(approved).toMatchObject({ok:true,data:{intents:[{alias:"小茶",summary:"找设计师，一起做移动应用，熟悉原型",
+      autonomy:"none",disclosed:[],domain:"talent",role:"demand"}]}});
+    await client("botrank",action,409);
+    const rows = db.prepare("SELECT * FROM br_intents WHERE owner=?").all(mine.actor.actor_id);
+    expect(rows).toHaveLength(1);
+    expect(JSON.stringify(rows)).not.toMatch(/内部代号|私聊备注|创业经历/);
+    const intentId = rows[0]?.id;
+    const peerRank = async (body:object) => {
+      const response = await gateway.dispatch({method:"POST",path:"/v1/platform/botrank",
+        headers:{authorization:"Bearer "+peer.session_token},body});
+      expect(response.status).toBe(200);
+      return response.body as {draftId:string;cards:{alias:string;summary:string;negotiationId?:string}[]};
+    };
+    const offer = "我是设计师，愿意一起做移动应用";
+    const {draftId} = await peerRank({kind:"preview",text:offer});
+    const visible = await peerRank({kind:"publish",draftId,summary:offer,alias:"同行",confirmed:true,disclosed:[]});
+    expect(visible.cards).toContainEqual(expect.objectContaining({alias:"小茶",summary:"找设计师，一起做移动应用，熟悉原型"}));
+    expect(JSON.stringify(visible)).not.toMatch(/创业经历|私聊备注|内部代号|negotiationId/);
+    expect(db.prepare("SELECT 1 FROM br_questions").get()).toBeUndefined();
+    await client("botrank",{kind:"pause",confirmed:true,intentId});
+    expect((await peerRank({kind:"list"})).cards).toHaveLength(0);
+    expect(await client("im/main-agent/turn",turn)).toMatchObject({suggestion:{id,status:"paused",intentId}});
+    await client("botrank",action,409);
+    await client("botrank",{kind:"resume",confirmed:true,intentId});
+    const {messages} = await client<{messages:PlatformMessageView[]}>(path);
+    expect(messages.filter(m=>m.suggestion).map(m=>m.suggestion?.status)).toEqual(["matching"]);
+    const summary = "找工程师，一起开发工具";
+    const revised = await client<{draftId:string}>("botrank",{kind:"preview",previousId:intentId,text:summary});
+    await client("botrank",{kind:"publish",draftId:revised.draftId,summary,alias:"小茶",confirmed:true,disclosed:[]});
+    expect(await client("im/main-agent/turn",turn)).toMatchObject({suggestion:{id,status:"matching",intentId:revised.draftId,summary}});
+    expect(JSON.stringify(db.prepare("SELECT structured FROM br_intents WHERE id=?").get(revised.draftId))).not.toContain("设计");
+  } finally {
+    server.closeAllConnections();
+    server.close();
+  }
+});
+
+it("declines once without starting ranking and rejects a revoked session",async()=>{
+  const {client,writer,store,inputs,mine} = await setup();
+  const send = (body:string, client_message_id:string) => client<{suggestion?:{id:string}}>(
+    "im/main-agent/turn",{main_id:writer.actor_id,client_message_id,body});
+  expect(await send("我喜欢和有创业经历的设计师合作","preference")).not.toHaveProperty("suggestion");
+  expect(await send("以后有机会可能会找个设计师","maybe")).not.toHaveProperty("suggestion");
+  const {suggestion} = await send("最近想找一个设计师，一起做 BotCamp","one");
+  const decline = {kind:"suggestion",decision:"dismiss",id:suggestion?.id,confirmed:true};
+  await client("botrank",decline);
+  await client("botrank",{...decline,decision:"confirm"},409);
+  expect(await send("找个设计师一起做botcamp","two")).not.toHaveProperty("suggestion");
+  expect(await send("我想找位设计师一起做另一个项目","three")).toHaveProperty("suggestion");
+  expect(inputs).toHaveLength(0);
+  expect(store.getDatabaseHandle().prepare("SELECT 1 FROM br_intents WHERE owner=?").get(mine.actor.actor_id)).toBeUndefined();
+  await client("auth/logout",{});
+  await client("botrank",decline,401);
+});
