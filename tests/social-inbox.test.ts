@@ -86,3 +86,34 @@ it("keeps private portfolio fields and suspended matching outside discovery",asy
     expect(store.verifyPairedDeviceCredential(pair.credential_token)).toBeNull();
   }finally{gateway.close();}
 });
+
+it("updates group assistants atomically and retains the shared helper for other members",async()=>{
+  const gateway = new BotCampApiGateway({platformDbPath:":memory:",autoSeedPlatform:false,allowDevImpersonation:false,defaultBrowserPrincipalId:null});
+  try {
+    const store=gateway.platformStore;
+    store.inbox.enable();
+    const user=(handle:string)=>store.registerHumanAccount({handle,display_name:handle,password:"Group-test-5432"});
+    const owner=user("roomowner"), guest=user("roomguest");
+    const me=owner.actor.actor_id, peer=guest.actor.actor_id;
+    const {room}=store.inboxAction(me,{action:"create",title:"Test",members:[peer],client_thread_id:"example"}) as {room:string};
+    store.inboxAction(peer,{action:"agree",thread_id:room});
+    const result=await gateway.dispatch({method:"POST",path:"/v1/platform/bots",
+      headers:{authorization:"Bearer "+guest.session_token},body:{display_name:"Assistant",bot_engine:"local_oar",
+        oar_runtime_family:"codex",default_permission_profile:"read_only_probe"}});
+    const id=(result.body as {bot:{actor_id:string}}).bot.actor_id;
+    const members=()=>store.getThreadSummaryForActor(room,me).members.map(m=>m.actor_id);
+    const helper="act_bot_doc_writer";
+    expect(members()).toContain(helper);
+    store.openDraftAgent(peer,id);
+    expect(members()).toEqual(expect.arrayContaining([helper,id]));
+    const target={threadId:room,actorId:me,targetHandleOrActorId:id};
+    expect(()=>store.updateThreadMemberRole({...target,role:"admin"})).toThrow();
+    expect(()=>store.removeMemberFromThread(target)).toThrow();
+    store.openDraftAgent(peer,helper);
+    expect(members()).not.toContain(id);
+    store.openDraftAgent(peer,id);
+    store.removeMemberFromThread({threadId:room,actorId:peer,targetHandleOrActorId:peer});
+    expect(members()).not.toContain(id);
+    expect(members()).toContain(helper);
+  } finally {gateway.close();}
+});
