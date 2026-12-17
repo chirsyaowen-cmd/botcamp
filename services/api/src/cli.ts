@@ -309,6 +309,7 @@ const personalFields: Record<PersonalAction["kind"], string[]> = {
   list: [], suggestions: [], adopt: ["suggestionId", "confirmed"], save: ["items", "confirmed"],
   replace: ["id", "version", "item", "confirmed"], delete: ["id", "version", "confirmed"],
   clear: ["revision", "confirmed"],
+  "confirm-preference": ["main", "input", "clientId", "revision", "confirmed"],
   "get-message": ["threadId", "messageId", "updatedAt"],
   "save-message": ["threadId", "messageId", "updatedAt", "confirmed"],
 };

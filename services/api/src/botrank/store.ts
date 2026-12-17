@@ -106,6 +106,9 @@ export function migrate(db:DatabaseSync) {
       id TEXT PRIMARY KEY,owner TEXT NOT NULL REFERENCES platform_actors(actor_id) ON DELETE CASCADE,
       version INTEGER NOT NULL,updated INTEGER NOT NULL,expires INTEGER NOT NULL,
       entry_json TEXT NOT NULL, fingerprint TEXT NOT NULL,UNIQUE(owner,fingerprint));
+    CREATE TABLE IF NOT EXISTS br_preference_receipts(
+      owner TEXT NOT NULL REFERENCES platform_actors(actor_id) ON DELETE CASCADE,
+      request_id TEXT NOT NULL,memory TEXT NOT NULL,version INTEGER NOT NULL,created INTEGER NOT NULL,PRIMARY KEY(owner,request_id));
     CREATE INDEX IF NOT EXISTS br_personal_owner ON br_personal(owner,expires);
     CREATE INDEX IF NOT EXISTS br_personal_scope ON br_personal(
       owner,(COALESCE(json_extract(entry_json,'$.circleId'),'')),updated DESC,id,version);

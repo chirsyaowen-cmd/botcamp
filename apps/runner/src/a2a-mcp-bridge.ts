@@ -3,7 +3,7 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { redactSensitiveDiagnostics } from "@botcamp/agent-adapter";
 import {
-  importMemory, reviewMemory, personalPrompt, parsePersonalSummary, collaborationEndpoint, draftComparisonEndpoint, isConfirmedPost, type ConfirmedPostInput,
+  preferencePlan, importMemory, reviewMemory, personalPrompt, parsePersonalSummary, collaborationEndpoint, draftComparisonEndpoint, isConfirmedPost, type ConfirmedPostInput,
   isSyncWriteKey, previewMemorySupplement, previewMemorySync, syncInboxReceipt, syncInboxRequest, syncTemplate,
   personalKinds, memorySyncStatementLimit, memorySyncPacketLimit, memorySyncItemLimit,
   collaborationMcpStatus, regionProjectStatus, type RegionHome, type RegionAction,
@@ -1026,6 +1026,8 @@ class CollaborationTools {
         const turn = this.#scope.personal?.mainTurn;
         if (!turn) throw humanOnly();
         const {main_id, client_message_id, body, task_title, task_thread_id} = turn;
+        // Delegating a message grants neither archive access nor authority to confirm a preference.
+        if (!task_title && !task_thread_id && preferencePlan(body,[])) throw humanOnly();
         const reply = await this.#request("/v1/platform/im/main-agent/turn", {
           main_id, client_message_id, body,
           ...(task_title !== undefined ? { task_title } : {}),
@@ -1033,6 +1035,7 @@ class CollaborationTools {
           ...(turn.reply_to_message_id !== undefined ? {reply_to_message_id: turn.reply_to_message_id} : {}),
           ...(turn.draft_source ? {draft_source: turn.draft_source} : {}),
         });
+        if (reply && typeof reply==="object" && "preference" in reply) throw humanOnly();
         return done(reply as Record<string, unknown>);
       }
       if(tool_name==="personal.pending" && this.#scope.personal?.pendingCount){

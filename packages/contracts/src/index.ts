@@ -54,6 +54,7 @@ export * from "./botrank-learning.js";
 export * from "./botrank-capability.js";
 export * from "./botrank.js";
 export * from "./personal-agent.js";
+export * from "./private-preference.js";
 export * from "./review-consent.js";
 export * from "./memory-import.js";
 export * from "./memory-review.js";

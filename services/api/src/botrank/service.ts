@@ -1,5 +1,7 @@
 import { decideSuggestion } from "./suggestions.js";
 import { parseIntent } from "./intent.js";
+import {preferenceTurn} from "./private-preference.js";
+import type {PersonalAction} from "@botcamp/contracts";
 import {initRankPolicies,rankContext} from "../storage/pg-runtime.js";
 import {forgetLearnedPreferences, matchingSource, personalRequest, messageMemory, sourceFor} from "./personal.js";
 import {memorySyncRequest, receiveMemorySync, submitMemorySync} from "./memory-sync.js";
@@ -86,7 +88,15 @@ export class BotRankService {
     this.talks=new BotRankNegotiations(this.db);
   }
 
+  preference(owner:string,main:string,input:string,clientId:string) {
+    return preferenceTurn(this.store,this.index,owner,main,input,clientId).preference;
+  }
+
   personal(owner:string,input:unknown){
+    if (input && typeof input==="object" && "kind" in input && input.kind==="confirm-preference") {
+      const a=input as Extract<PersonalAction,{kind:"confirm-preference"}>;
+      return preferenceTurn(this.store,this.index,owner,a.main,a.input,a.clientId,a);
+    }
     if (input && typeof input === "object" && "kind" in input &&
         (input.kind === "get-message" || input.kind === "save-message")) {
       return messageMemory(this.store, this.index, owner, input);

@@ -96,6 +96,7 @@ export type PersonalRef = Pick<PersonalMemory, "id" | "version">;
 export type PersonalAction = {circleId?: string; ifRevision?: string; known?: PersonalRef[]} & (
   | {kind:"list"}
   | {kind:"suggestions"}
+  | {kind:"confirm-preference"; main:string; input:string; clientId:string; revision:string; confirmed:true}
   | {kind:"get-message"; threadId:string; messageId:string; updatedAt:string}
   | {kind:"save-message"; threadId:string; messageId:string; updatedAt:string; confirmed:true}
   | {kind:"adopt"; suggestionId:string; confirmed:true}

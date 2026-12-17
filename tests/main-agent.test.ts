@@ -1,4 +1,4 @@
-import type { ReviewConsent } from "../packages/contracts/src/index.js";
+import { preferencePlan, type PersonalView, type PreferenceResult, type ReviewConsent } from "../packages/contracts/src/index.js";
 import { once } from "node:events";
 import { runCollabCli } from "../services/api/src/cli.js";
 import { LocalReverseMcpBridge } from "../apps/runner/src/a2a-mcp-bridge.js";
@@ -1183,4 +1183,95 @@ it("declines once without starting ranking and rejects a revoked session",async(
   expect(store.getDatabaseHandle().prepare("SELECT 1 FROM br_intents WHERE owner=?").get(mine.actor.actor_id)).toBeUndefined();
   await client("auth/logout",{});
   await client("botrank",decline,401);
+});
+
+it("keeps private preferences outside IM and models, rechecks versions and never resurrects a deletion", async()=>{
+  const {client,peer,path,writer,inputs}=await setup(true);
+  for (const text of ["他说我喜欢开会","「我喜欢开会」","同事说：我喜欢开会","我今天喜欢开会","我喜欢开会吗？",
+    "我喜欢开会，但别记住","我喜欢开会，只是这次","请翻译我喜欢开会","如果我喜欢开会呢"]) {
+    expect(preferencePlan(text,[])?.change).toBeUndefined();
+  }
+  type Result={preference:PreferenceResult};
+  const turn=(body:string,client_message_id:string,status=200)=>client<Result>(path,{main_agent:true,client_message_id,body},status);
+  const list=()=>client<PersonalView>("personal-agent",{kind:"list"});
+  const first="我不喜欢开会，尽量用文字沟通";
+  const saved=await turn(first,"pref001");
+  expect(saved.preference).toMatchObject({status:"saved",item:{text:first,scope:"private",version:1}});
+  const item=saved.preference.item;
+  if (!item) throw Error("Missing memory");
+  expect(preferencePlan("我喜欢用邮件沟通",[item])?.status).toBe("saved");
+  expect(preferencePlan("我喜欢开会",[item])?.status).toBe("updated");
+  expect(preferencePlan("请推荐合作伙伴",[{...item,text:"我不太喜欢和设计师合作"}])?.criteria).toBeUndefined();
+  expect(await turn(first,"pref001")).toMatchObject({preference:{item:{id:item.id}}});
+  expect((await turn(first+"。","pref002")).preference.status).toBe("unchanged");
+  expect((await turn("今天开会改到下午三点","pref003")).preference.status).toBe("ignored");
+  const edit=await turn("不对，我现在更喜欢电话沟通","pref004");
+  expect(edit.preference).toMatchObject({status:"updated",previous:{text:first},item:{id:item.id,version:2}});
+  expect((await list()).items).toHaveLength(1);
+  await turn(first,"pref001",409);
+  const remove={kind:"delete",confirmed:true,id:item.id,version:2};
+  await client("personal-agent",{...remove,version:1},409);
+  const other=async(body:unknown)=>gateway.dispatch({method:"POST",path:"/v1/platform/personal-agent",
+    headers:{authorization:"Bearer "+peer.session_token},body});
+  expect((await other({kind:"list"})).body).toMatchObject({items:[]});
+  expect((await other(remove)).status).toBe(409);
+  await client("personal-agent",remove);
+  await turn("不对，我现在更喜欢电话沟通","pref004",409);
+  await turn(first+"。","pref002",409);
+  expect((await turn("我喜欢怎么沟通？","pref005")).preference.body).not.toContain("电话");
+  const input="我喜欢在心理治疗后散步";
+  const pending=await turn(input,"pref006");
+  expect(pending.preference.status).toBe("confirmation");
+  expect((await list()).items).toEqual([]);
+  const confirm={kind:"confirm-preference",main:writer.actor_id,clientId:"pref006",input,revision:pending.preference.revision};
+  await client("personal-agent",confirm,403);
+  await client("personal-agent",{...confirm,input:input+"两小时",confirmed:true},409);
+  expect((await other({...confirm,confirmed:true})).status).toBe(403);
+  expect((await turn("我喜欢用密码：abcdefgh","pref007")).preference.status).toBe("blocked");
+  expect((await list()).items).toEqual([]);
+  expect(await client("personal-agent",{...confirm,confirmed:true})).toMatchObject({items:[{text:input,scope:"private"}]});
+  expect((await client<{messages:unknown[]}>(path)).messages).toEqual([]);
+  expect(inputs).toEqual([]);
+});
+
+it("uses only visible contact evidence on demand, without grants, delegation or automatic outreach", async()=>{
+  const {client,store,mine,peer,writer}=await setup();
+  store.inbox.enable();
+  const id=peer.actor.actor_id, owner=mine.actor.actor_id;
+  store.inboxAction(owner,{action:"request",actor_id:id});
+  store.inboxAction(id,{action:"accept",actor_id:owner});
+  const profile=(revision:number,hidden:string[])=>gateway.dispatch({method:"POST",path:"/v1/platform/portfolio/"+id,
+    headers:{authorization:"Bearer "+peer.session_token},
+    body:{revision,career:"设计师，有两次创业经历",hidden,works:[],face:1,records:[]}});
+  expect((await profile(0,["career"])).status).toBe(200);
+  const server=gateway.createNodeHttpServer();
+  server.listen(0,"127.0.0.1");
+  await once(server,"listening");
+  try {
+    const address=server.address();
+    if(!address || typeof address==="string")throw Error();
+    const apiUrl="http://127.0.0.1:"+address.port;
+    const ask={main_id:writer.actor_id,client_message_id:"pref101",body:"请推荐合作伙伴"};
+    const input={...ask,client_message_id:"pref102",body:"我喜欢和有创业经历的设计师合作"};
+    const cli=(turn:typeof ask)=>runCollabCli(["main","--api-url",apiUrl,"--token",mine.session_token,"--json",JSON.stringify(turn)]);
+    expect(await cli(input)).toMatchObject({ok:true,data:{preference:{status:"saved"}}});
+    const read=()=>client<{body:string}>("im/main-agent/turn",ask);
+    expect((await read()).body).not.toContain("@chenmo");
+    expect((await profile(1,[])).status).toBe(200);
+    expect((await read()).body).toContain("@chenmo");
+    expect(await cli({...ask,body:"帮我找找合作伙伴"})).toMatchObject({ok:true,data:{body:expect.stringContaining("@chenmo")}});
+    const bridge=new LocalReverseMcpBridge({apiUrl,collaboration:{
+      sessionToken:mine.session_token,projectIds:[],personal:{mainTurn:ask}}});
+    const reply=await bridge.handleMcpJsonRpcMessage({jsonrpc:"2.0",id:1,method:"tools/call",
+      params:{name:"personal.main_turn",arguments:{}}});
+    expect(reply).toHaveProperty("error");
+    expect(JSON.stringify(reply)).not.toContain("创业");
+    expect(store.getDatabaseHandle().prepare("SELECT COUNT(*) n FROM br_intents WHERE owner=?").get(owner)?.["n"]).toBe(0);
+    expect(store.listThreadsForActor(id).some(t=>t.peer_actor?.actor_id===owner)).toBe(false);
+    const {revision}=await client<{revision:string}>("personal-agent",{kind:"list"});
+    await client("personal-agent",{kind:"clear",revision,confirmed:true});
+    expect((await read()).body).not.toMatch(/创业|chenmo/u);
+    await client("auth/logout",{});
+    await client("im/main-agent/turn",ask,401);
+  } finally {server.close();}
 });

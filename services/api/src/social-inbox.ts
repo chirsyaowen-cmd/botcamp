@@ -43,6 +43,13 @@ export class SocialInbox {
     this.active = true;
   }
 
+  friendIds(owner:string) {
+    if (!this.active) return [];
+    return this.db.prepare("SELECT a,b FROM im_contacts WHERE accepted=1 AND (a=? OR b=?) ORDER BY a,b")
+      .all(owner,owner).map(row=>String(row["a"]===owner?row["b"]:row["a"]))
+      .filter(id=>!this.store.isBlockedEitherDirection(owner,id));
+  }
+
   friends(a:string,b:string) {
     return !!this.db.prepare("SELECT 1 FROM im_contacts WHERE a=? AND b=? AND accepted=1").get(...[a,b].sort());
   }

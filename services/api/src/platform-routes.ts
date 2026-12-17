@@ -1,3 +1,4 @@
+import { preferencePlan } from "@botcamp/contracts";
 import { lookupArtifacts } from "./artifact-lookup.js";
 import { mobileRemoteEnabled } from "./mobile-remote.js";
 import { mobileNotifyFor } from "./mobile-notify.js";
@@ -3965,7 +3966,8 @@ export async function handlePlatformRoute(
         throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403, "请核对主 Agent 和消息内容。");
       }
       if (!("task_thread_id" in input) && !("task_title" in input)) {
-        const lookup = lookupArtifacts(ctx.store, me.actor_id, String(input["body"]));
+        const text = String(input["body"]);
+        const lookup = preferencePlan(text,[]) ? null : lookupArtifacts(ctx.store, me.actor_id, text);
         if (lookup) return { status: 200, body: lookup };
       }
       if (searchParams.has("lookup_only")) {
@@ -4048,7 +4050,7 @@ export async function handlePlatformRoute(
           ctx.store.getThreadSummaryForActor(threadId, me.actor_id).is_agent_task) {
         throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403, "私人任务由主 Agent 安排分工。");
       }
-      if (payload["main_agent"] === true) {
+      if (payload["main_agent"] === true || mainTurn) {
         const current = ctx.store.projectReviews.main(me.actor_id);
         const thread = ctx.store.getThreadSummaryForActor(threadId, me.actor_id);
         if (!current || thread.thread_kind !== "direct" || thread.peer_actor?.actor_id !== current.actor_id) {
@@ -4057,6 +4059,16 @@ export async function handlePlatformRoute(
         if (me.kind === "human" && !thread.is_agent_task && !replyToMessageId && !forwardedPostId &&
             !forwardedMessageId && !taskId && !payload["private_draft"] && !payload["draft_source"] &&
             (!payload["attachments"] || (Array.isArray(payload["attachments"]) && !payload["attachments"].length))) {
+          if (preferencePlan(body,[])) {
+            const token=resolvePlatformSessionToken({method,headers,bearerToken,searchParams});
+            if (searchParams.size || !token || ctx.store.resolveActorBySessionToken(token)?.actor_id!==me.actor_id)
+              throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,403,"需要本人登录会话。");
+            assertJsonContentTypeForAuth(headers,req.rawBody);
+            // Private answers must not enter IM history, events, jobs or the next model prompt.
+            const preference=botRankFor(ctx.store).preference(me.actor_id,current.actor_id,body,clientMessageId??"");
+            return {status:200,headers:{"cache-control":"private, no-store"},
+              body:{status:"final",thread_id:threadId,body:preference.body,preference}};
+          }
           const lookup = lookupArtifacts(ctx.store, me.actor_id, body);
           if (lookup) return { status: 200, body: lookup };
         }
