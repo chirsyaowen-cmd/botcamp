@@ -828,3 +828,90 @@ it("binds a delegated reply to the owner's delivery and rechecks access on repla
     server.close();
   }
 });
+
+it("resolves artifact lookups read-only and rechecks membership on every GUI, CLI and MCP request", async () => {
+  const {store, client, mine, peer, writer, path, inputs} = await setup();
+  const owner = mine.actor.actor_id;
+  const {thread} = store.createGroupThread({creatorActorId: peer.actor.actor_id,
+    memberHandles: [mine.actor.handle], title: "编辑部"});
+  const task = store.createWorkspaceTask({threadId:thread.thread_id, title:"校订年报", goal:"校订",
+    requestedByActorId:peer.actor.actor_id, assignedBotActorId: "act_bot_doc_writer", status:"delivered",
+    artifacts:[{filename:"report.md", language:"markdown", content:"季度预算和折旧率", summary:"财务报告"}]});
+  const turn = {main_id:writer.actor_id, client_message_id:"read-0001", body:"帮我找提到折旧率的文件"};
+  const search = () => client("search?scope=artifacts&q=" + encodeURIComponent("折旧率"));
+  const dm = () => client(path, {main_agent:true, body:turn.body, client_message_id:turn.client_message_id});
+  const route = "im/main-agent/turn";
+  const before = store.listWorkspaceTasks();
+  const server = gateway.createNodeHttpServer();
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const addr = server.address();
+  if (!addr || typeof addr === "string") throw new Error("No test port");
+  const apiUrl = "http://127.0.0.1:" + addr.port;
+  try {
+    const cli = () => runCollabCli(["main","--api-url",apiUrl,"--token",mine.session_token,"--json",JSON.stringify(turn)]);
+    const bridge = new LocalReverseMcpBridge({apiUrl, collaboration:{
+      sessionToken:mine.session_token,projectIds:[],personal:{mainTurn:turn},
+    }});
+    const mcp = () => bridge.handleMcpJsonRpcMessage({jsonrpc:"2.0",id:1,method:"tools/call",
+      params:{name:"personal.main_turn",arguments:{}}});
+    const found = await search();
+    expect(found).toMatchObject({counts:{artifacts:1},artifacts:[{task_id:task.task_id, thread_title:"编辑部",
+      revision:1, artifact_id:task.artifacts[0]?.artifact_id, snippet:expect.stringContaining("折旧率")}]});
+    for (const answer of [await dm(), (await cli()).data, await client(route,turn)]) {
+      expect(answer).toMatchObject({artifact_search:found});
+    }
+    expect(await mcp()).toMatchObject({result:{structuredContent:{artifact_search:found}}});
+    await client(route+"?lookup_only=1",{...turn,body:"写一份报告"},400);
+    store.removeMemberFromThread({threadId:thread.thread_id,actorId:peer.actor.actor_id,targetHandleOrActorId:owner});
+    const empty = await search();
+    expect(empty).toMatchObject({counts:{total:0,artifacts:0},artifacts:[]});
+    for (const answer of [await dm(), (await cli()).data, await client(route,turn)]) {
+      expect(answer).toMatchObject({artifact_search:empty});
+      expect(JSON.stringify(answer)).not.toMatch(/年报|季度预算|report\.md|编辑部/);
+    }
+    expect(await mcp()).toMatchObject({result:{structuredContent:{artifact_search:empty}}});
+    await client("workspace/tasks/"+task.task_id,undefined,403);
+    expect(store.listWorkspaceTasks()).toEqual(before);
+    expect(inputs).toEqual([]);
+  } finally { server.close(); }
+});
+
+it("matches the task room, filenames and dated historical content before applying the result limit", async () => {
+  const {store,client,mine,writer,peer} = await setup();
+  const owner = mine.actor.actor_id;
+  const create = (id:string,title:string) => store.createOrGetDirectThread(owner,writer.handle,
+    {clientThreadId:id,title}).thread.thread_id;
+  const make = (id:string, title:string) => store.createWorkspaceTask({threadId:create(id,title),title:"记录",
+    goal:"汇总",requestedByActorId:owner,assignedBotActorId:writer.actor_id,status:"running"}).task_id;
+  const deliver = (taskId:string, expectedRevision:number,content:string) =>
+    store.completeWorkspaceTaskDelivery({taskId,expectedRevision,summary:"已完成",
+      artifacts:[{filename:"notes.md",language:"markdown",content,summary:"纪要"}]}).task;
+  const a = make("original","项目研讨会议");
+  const first = deliver(a,1,"待办事项：寄样");
+  store.beginWorkspaceTaskRevision({taskId:a,actorId:owner,feedback:"改内容",skipInsertingUserMessage:true});
+  deliver(a,2,"待办事项：归档");
+  const b = make("another","每周例会");
+  deliver(b,1,"验收计划");
+  make("empty000","空白任务");
+  const search = (query:string,viewerActorId=owner) => store.searchPlatform({query,viewerActorId,scope:"artifacts"});
+  expect(search("项目研讨会议").counts.artifacts).toBe(2);
+  const room = first.thread_id;
+  if (!room) throw new Error("Missing source thread");
+  expect(store.getThreadSummaryForActor(room,owner).latest_task_status).toBe("delivered");
+  expect(search("空白任务").counts.artifacts).toBe(0);
+  expect(search("notes.md").counts.artifacts).toBe(3);
+  expect(search("notes.md",peer.actor.actor_id).counts.total).toBe(0);
+  expect(search("寄样").artifacts).toMatchObject([{revision:1,artifact_id:first.artifacts[0]?.artifact_id}]);
+  store.getDatabaseHandle().prepare("UPDATE workspace_artifacts SET created_at=? WHERE task_id=? AND revision=1")
+    .run("2026-12-31T15:59:59.999Z",a);
+  store.getDatabaseHandle().prepare("UPDATE workspace_artifacts SET created_at=? WHERE task_id=? AND revision=2")
+    .run("2026-12-31T16:00:00.000Z",a);
+  vi.useFakeTimers({toFake:["Date"]});
+  vi.setSystemTime(new Date("2027-01-01T01:00:00Z"));
+  const lookup = (body:string) => client("im/main-agent/turn",{main_id:writer.actor_id,body,client_message_id:"search001"});
+  expect(await lookup("帮我找文件名为notes.md")).toMatchObject({artifact_search:{counts:{artifacts:3}}});
+  expect(await lookup("帮我找上个月提到待办事项的文件")).toMatchObject({
+    artifact_search:{counts:{artifacts:1},artifacts:[{task_id:a,revision:1}]}});
+  expect(await lookup("帮我找本月提到寄样的稿件")).toMatchObject({artifact_search:{artifacts:[]}});
+});

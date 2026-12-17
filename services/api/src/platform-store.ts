@@ -1640,6 +1640,7 @@ export interface PlatformLastMessagePreview {
 
 export interface PlatformThreadSummary {
   readonly is_agent_task?: boolean;
+  readonly latest_task_status?: WorkspaceTaskStatus;
   readonly thread_id: string;
   readonly thread_kind: PlatformThreadKind;
   readonly handle: string | null;
@@ -1855,6 +1856,9 @@ export interface PlatformSearchArtifactHit {
   readonly artifact_id: string;
   readonly task_id: string;
   readonly task_title: string;
+  readonly thread_title: string | null;
+  readonly is_agent_task: boolean;
+  readonly revision: number;
   readonly thread_id: string | null;
   readonly filename: string;
   readonly language: string;
@@ -11542,6 +11546,7 @@ export class PlatformStore {
       { readonly unread_count: number; readonly unread_mention_count: number }
     >();
     const pendingDecisionByThread = new Map<string, number>();
+    const latestStatusByThread = new Map<string, WorkspaceTaskStatus>();
     const lastMsgByThread = new Map<
       string,
       {
@@ -11660,19 +11665,24 @@ export class PlatformStore {
         });
       }
 
-      // Q4: Batched pending workspace task decision counts grouped by thread_id
+      // Q4: Recent task status without returning all draft contents to the client.
       const decisionRows = this.db
         .prepare(
-          `SELECT thread_id, COUNT(*) AS cnt
-           FROM workspace_tasks
-           WHERE thread_id IN (${placeholders}) AND needs_user_decision = 1
-           GROUP BY thread_id`,
+          `SELECT t.thread_id,
+             (SELECT COUNT(*) FROM workspace_tasks w
+              WHERE w.thread_id = t.thread_id AND w.needs_user_decision = 1) AS cnt,
+             (SELECT w.status FROM workspace_tasks w
+              WHERE w.thread_id = t.thread_id AND w.requested_by_actor_id = ?
+              ORDER BY w.updated_at DESC, w.task_id LIMIT 1) AS latest_status
+           FROM im_threads t WHERE t.thread_id IN (${placeholders})`,
         )
-        .all(...chunkIds) as {
+        .all(viewerActorId, ...chunkIds) as {
         readonly thread_id: string;
+        readonly latest_status: WorkspaceTaskStatus | null;
         readonly cnt: number;
       }[];
       for (const dr of decisionRows) {
+        if (dr.latest_status) latestStatusByThread.set(dr.thread_id, dr.latest_status);
         pendingDecisionByThread.set(dr.thread_id, Number(dr.cnt ?? 0));
       }
 
@@ -12052,6 +12062,7 @@ export class PlatformStore {
       const pendingDecisionCount =
         pendingDecisionByThread.get(thread.thread_id) ?? 0;
 
+      const latestStatus = latestStatusByThread.get(thread.thread_id);
       const lastMsgRow = lastMsgByThread.get(thread.thread_id);
       const lastMessage: PlatformLastMessagePreview | null = lastMsgRow
         ? Object.freeze({
@@ -12104,6 +12115,7 @@ export class PlatformStore {
           is_public: thread.is_public === 1,
           is_saved_messages: isSavedMessages,
           ...(isAgentTask ? { is_agent_task: true } : {}),
+          ...(myMembership && latestStatus ? {latest_task_status: latestStatus} : {}),
           is_screening_thread: isScreeningThread,
           screening_session: screeningSession,
           pinned_message: pinnedMessage,
@@ -15947,6 +15959,7 @@ export class PlatformStore {
     readonly scope?: PlatformSearchScope;
     readonly threadId?: string | null;
     readonly limit?: number;
+    readonly delivery?: { readonly from: string; readonly until: string };
   }): PlatformGlobalSearchResult {
     this.requireActorRowById(params.viewerActorId);
     const query = params.query.trim();
@@ -16683,14 +16696,24 @@ export class PlatformStore {
             : "(wt.thread_id IS NULL AND wt.requested_by_actor_id = ?)";
       const artTokenPredicates: string[] = [];
       const artTokenArgs: SQLInputValue[] = [];
+      // Public channel visitors can open only the current revision.
+      artTokenPredicates.push(`(wa.revision = wt.revision OR wt.thread_id IS NULL
+        OR EXISTS (SELECT 1 FROM im_members m WHERE m.thread_id = wt.thread_id AND m.actor_id = ?)
+        OR wt.requested_by_actor_id = ? OR wt.assigned_bot_actor_id = ?)`);
+      artTokenArgs.push(params.viewerActorId, params.viewerActorId, params.viewerActorId);
+      if (params.delivery) {
+        artTokenPredicates.push("wa.created_at >= ? AND wa.created_at < ?");
+        artTokenArgs.push(params.delivery.from, params.delivery.until);
+      }
       for (const pat of tokenLikePatterns) {
         artTokenPredicates.push(`(
           LOWER(wa.filename) LIKE ? ESCAPE '\\'
           OR LOWER(wa.summary) LIKE ? ESCAPE '\\'
           OR LOWER(wa.content) LIKE ? ESCAPE '\\'
+          OR LOWER(origin.title) LIKE ? ESCAPE '\\'
           OR LOWER(wt.title) LIKE ? ESCAPE '\\'
         )`);
-        artTokenArgs.push(pat, pat, pat, pat);
+        artTokenArgs.push(pat, pat, pat, pat, pat);
       }
       const artArgs: SQLInputValue[] = [
         ...scopedThreadIds,
@@ -16700,6 +16723,7 @@ export class PlatformStore {
       const artWhereSql = `
         FROM workspace_artifacts wa
         JOIN workspace_tasks wt ON wt.task_id = wa.task_id
+        LEFT JOIN im_threads origin ON origin.thread_id = wt.thread_id
         WHERE ${threadClause}
           AND ${artTokenPredicates.join(" AND ")}
       `;
@@ -16713,9 +16737,9 @@ export class PlatformStore {
         const artRows = this.db
           .prepare(
             `SELECT wa.artifact_id, wa.task_id, wt.thread_id, wt.title AS task_title,
-                    wa.filename, wa.language, wa.summary, wa.content, wa.created_at
+                    origin.title AS thread_title, origin.direct_pair_key, wa.revision, wa.filename, wa.language, wa.summary, wa.content, wa.created_at
              ${artWhereSql}
-             ORDER BY wa.created_at DESC
+             ORDER BY wa.created_at DESC, wa.revision DESC, wa.artifact_id
              LIMIT ?`,
           )
           .all(...artArgs, limit) as {
@@ -16723,6 +16747,9 @@ export class PlatformStore {
           readonly task_id: string;
           readonly thread_id: string | null;
           readonly task_title: string;
+          readonly thread_title: string | null;
+          readonly direct_pair_key: string | null;
+          readonly revision: number;
           readonly filename: string;
           readonly language: string;
           readonly summary: string;
@@ -16731,18 +16758,21 @@ export class PlatformStore {
         }[];
 
         for (const r of artRows) {
-          const snippetText = r.content.toLowerCase().includes(primaryToken)
-            ? r.content
-            : `${r.filename} — ${r.summary || r.task_title}`;
+          const contentToken = searchTokens.find(token => r.content.toLowerCase().includes(token));
+          const summaryToken = searchTokens.find(token => r.summary.toLowerCase().includes(token));
+          const snippetText = !contentToken && summaryToken ? r.summary : r.content || r.summary;
           artifactHits.push(
             Object.freeze({
               artifact_id: r.artifact_id,
               task_id: r.task_id,
               thread_id: r.thread_id,
               task_title: r.task_title,
+              thread_title: r.thread_title,
+              is_agent_task: r.direct_pair_key?.startsWith(AGENT_TASK_PREFIX) ?? false,
+              revision: r.revision,
               filename: r.filename,
               language: r.language,
-              snippet: buildSearchSnippet(snippetText, primaryToken),
+              snippet: buildSearchSnippet(snippetText, contentToken ?? summaryToken ?? primaryToken),
               created_at: r.created_at,
             }),
           );

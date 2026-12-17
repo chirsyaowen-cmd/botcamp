@@ -1,3 +1,4 @@
+import { lookupArtifacts } from "./artifact-lookup.js";
 import { mobileRemoteEnabled } from "./mobile-remote.js";
 import { mobileNotifyFor } from "./mobile-notify.js";
 import { memberProfile } from "./member-profile.js";
@@ -3962,6 +3963,13 @@ export async function handlePlatformRoute(
           Object.keys(input).some(k => !["main_id", "client_message_id", "body", "task_thread_id", "task_title", "reply_to_message_id"].includes(k))) {
         throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403, "请核对主 Agent 和消息内容。");
       }
+      if (!("task_thread_id" in input) && !("task_title" in input)) {
+        const lookup = lookupArtifacts(ctx.store, me.actor_id, String(input["body"]));
+        if (lookup) return { status: 200, body: lookup };
+      }
+      if (searchParams.has("lookup_only")) {
+        throw new BotCampApiError(API_ERROR_CODES.VALIDATION_FAILED, 400, "请提供查找稿件的请求。");
+      }
       if ("task_thread_id" in input) {
         threadId = asOptionalString(input["task_thread_id"]) ?? "";
         const task = ctx.store.getThreadSummaryForActor(threadId, me.actor_id);
@@ -4044,6 +4052,12 @@ export async function handlePlatformRoute(
         const thread = ctx.store.getThreadSummaryForActor(threadId, me.actor_id);
         if (!current || thread.thread_kind !== "direct" || thread.peer_actor?.actor_id !== current.actor_id) {
           throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403, "主 Agent 已变更，请重新发起任务。");
+        }
+        if (me.kind === "human" && !thread.is_agent_task && !replyToMessageId && !forwardedPostId &&
+            !forwardedMessageId && !taskId && !payload["private_draft"] && !payload["draft_source"] &&
+            (!payload["attachments"] || (Array.isArray(payload["attachments"]) && !payload["attachments"].length))) {
+          const lookup = lookupArtifacts(ctx.store, me.actor_id, body);
+          if (lookup) return { status: 200, body: lookup };
         }
       }
       const reviewed = payload["reviewed_group_draft"] === true;
