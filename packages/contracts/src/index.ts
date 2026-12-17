@@ -59,4 +59,4 @@ export * from "./memory-review.js";
 export * from "./mobile-notify.js";
 export * from "./memory-sync.js";
 export * from "./memory-sync-bridge.js";
-export { draftByline, draftSelection, type DraftActivity, type DraftContribution } from "./draft-activity.js";
+export { draftByline, draftSelection, draftReviewIntent, type DraftSource, type DraftActivity, type DraftContribution } from "./draft-activity.js";

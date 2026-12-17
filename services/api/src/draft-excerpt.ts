@@ -53,7 +53,7 @@ export function commitDraftReply(store: PlatformStore, taskId: string, actorId: 
     const {start, end, source_revision} = quote.selection;
     const body = "引用第 " + source_revision + " 版「" + quote.excerpt + "」\n" + quote.instruction;
     const request = task.thread_id ? store.sendMessage({
-      threadId: task.thread_id, senderActorId: actorId, body,
+      threadId: task.thread_id, senderActorId: actorId, body, excerptReceipt: true,
     }) : null;
     let updated = task;
     let attachments;

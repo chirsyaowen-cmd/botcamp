@@ -485,7 +485,7 @@ async function collabCommand(args: readonly string[], stdinFd: number) {
     review: "collab review-consent --api-url URL --json '{\"action\":\"allow\",\"consent_id\":\"…\",\"limit_reads\":3}' (owner only, decline or revoke without limit_reads)",
     compare: 'collab compare-drafts --api-url URL --json \'{"task_id":"…","from_artifact_id":"…","to_artifact_id":"…"}\'',
     actions: ["home", "review-consent", "main", "compare-drafts", ...collabActions, "shelf","personal","mobile-notify"],
-    privateTask: "For main, add task_title to start a task. To continue, pass the returned thread_id as task_thread_id with a new client_message_id. Pass a prior draft_message_id as reply_to_message_id to refer to that version.",
+    privateTask: "For main, add task_title to start a task. To continue, pass the returned thread_id as task_thread_id with a new client_message_id. Pass a prior draft_message_id as reply_to_message_id to refer to that version. For a selected passage add draft_source {task_id,revision,expected_revision,artifact_id,selection:{start,text}} (UTF-16 offset).",
     regional: "collab region --help",
     circles: "collab circle --help",
     ranking: "collab botrank --help",

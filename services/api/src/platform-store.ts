@@ -1,8 +1,10 @@
 import {checkDraftAccess, locateDraft} from "./draft-excerpt.js";
 import type { ReviewConsent } from "@botcamp/contracts";
-import { draftByline, draftSelection, type DraftActivity } from "@botcamp/contracts";
+import { draftByline, draftSelection, draftReviewIntent, type DraftActivity } from "@botcamp/contracts";
 import { draftView, endDraft, startDraft, isWritingRequest, isEditingRequest, asksAboutDraft, explainDraft, type DraftRecord } from "./draft-activity.js";
 import { SocialInbox } from "./social-inbox.js";
+import { missingDraft, requestedVersion, selectedText, type ReviewTarget } from "./draft-review.js";
+import { digest as draftDigest } from "./review-recovery.js";
 import { ProjectReviews } from "./project-review.js";
 import {initSharedState, policiesReady, rankContext} from "./storage/pg-runtime.js";
 import {isPostgres, openPostgres, pgNative, prepareHotRead, type PostgresOptions} from "./storage/postgres.js";
@@ -1999,9 +2001,10 @@ export interface WorkspaceTaskView {
 }
 
 export interface PlatformMessageView {
+  readonly review_target?: ReviewTarget;
   readonly marked_revision?: number;
   readonly review_consent?: ReviewConsent;
-  readonly recovery?: {task_id: string; revision: number; state: string};
+  readonly recovery?: {message_id?: string; task_id: string; revision: number; state: string};
   readonly draft_count?: number;
   readonly draft_activity?: DraftActivity;
   readonly message_id: string;
@@ -2461,6 +2464,7 @@ interface MemberRow {
 
 interface MessageRow {
   readonly marked_revision?: number | null;
+  readonly review_target_json?: string | null;
   readonly draft_activity_json?: string | null;
   readonly message_id: string;
   readonly thread_id: string;
@@ -8331,6 +8335,7 @@ export class PlatformStore {
     ]);
     ensureColumns("im_messages", [
       { name: "marked_revision", definition: "INTEGER DEFAULT NULL" },
+      { name: "review_target_json", definition: "TEXT DEFAULT NULL" },
       { name: "draft_activity_json", definition: "TEXT DEFAULT NULL" },
       { name: "edited_at", definition: "TEXT DEFAULT NULL" },
       { name: "retracted_at", definition: "TEXT DEFAULT NULL" },
@@ -14002,6 +14007,8 @@ export class PlatformStore {
     const draft = !row.retracted_at && !row.edited_at && row.draft_activity_json
       ? safeJsonParse<DraftRecord | null>(row.draft_activity_json, null) : null;
     // Null is used internally for events to this DM. Explicit readers must own the turn.
+    const reviewTarget = viewerActorId === row.sender_actor_id && !row.retracted_at && !row.edited_at && row.review_target_json
+      ? safeJsonParse<ReviewTarget | null>(row.review_target_json, null) : null;
     const visibleDraft = draft && (!viewerActorId || viewerActorId === draft.owner) &&
       !this.isBlockedEitherDirection(draft.owner, row.sender_actor_id) ? draftView(draft) : null;
     const consent = viewerActorId === row.sender_actor_id && !row.retracted_at
@@ -14019,6 +14026,7 @@ export class PlatformStore {
       ...(row.message_id.startsWith("msg_draft_") && !row.retracted_at && row.streaming_state === "final"
         ? {draft_count: row.body.match(/<draft>[^]*?<\/draft>/gu)?.length ?? 0} : {}),
       ...(row.marked_revision && !row.retracted_at && !row.edited_at ? {marked_revision: row.marked_revision} : {}),
+      ...(reviewTarget ? {review_target: reviewTarget} : {}),
       ...(visibleDraft ? {draft_activity: visibleDraft} : {}),
       streaming_state: row.streaming_state,
       sender,
@@ -14046,6 +14054,7 @@ export class PlatformStore {
   }
 
   private insertMessageInternal(params: {
+    readonly draftSource?: Record<string, unknown>;
     readonly threadId: string;
     readonly senderActorId: string;
     readonly senderSnapshotJson?: string | null;
@@ -14076,6 +14085,7 @@ export class PlatformStore {
             sender_actor_id: params.senderActorId,
             message_kind: messageKind,
             body: params.body,
+            ...(params.draftSource ? {draft_source: params.draftSource} : {}),
             reply_to_message_id: params.replyToMessageId ?? null,
             forwarded_post_id: params.forwardedPostId ?? null,
             forwarded_message_id: params.forwardedMessageId ?? null,
@@ -14467,6 +14477,7 @@ export class PlatformStore {
   }
 
   sendMessage(params: {
+    readonly excerptReceipt?: boolean;
     readonly mainAgentTurn?: boolean;
     readonly expectedDraftTaskId?: string | null;
     readonly draftSource?: Record<string, unknown>;
@@ -14700,6 +14711,7 @@ export class PlatformStore {
         forwardedMessageId: params.forwardedMessageId ?? null,
         attachments,
         taskId: params.taskId ?? null,
+        ...(params.draftSource ? {draftSource: params.draftSource} : {}),
         clientMessageId: params.clientMessageId ?? null,
       });
 
@@ -14718,15 +14730,44 @@ export class PlatformStore {
       // A task card is a live projection. Only the delivery receipt identifies
       // which version the author saw when replying to a particular message.
       const privateTask = thread.direct_pair_key?.startsWith(AGENT_TASK_PREFIX);
-      const target = privateTask && params.replyToMessageId
+      const intent = privateTask && !params.excerptReceipt && !attachments.length && !params.forwardedMessageId && !params.forwardedPostId &&
+        !params.taskId ? draftReviewIntent(body) : undefined;
+      const review = intent === "review" && !asksAboutDraft(body) &&
+        ((!isWritingRequest(body) && !isEditingRequest(body)) ||
+          /是否需要|需不需要|要不要|哪些.{0,6}需要|建议|只.{0,3}意见|不要改|不用改|先别改/u.test(body));
+      let target = privateTask && params.replyToMessageId
         ? this.getMessageByIdForViewer(params.replyToMessageId, params.senderActorId) : null;
-      const quote = params.draftSource || target?.task_card || (privateTask && params.mainAgentTurn && params.replyToMessageId)
+      if (!params.replyToMessageId && !inserted.deduplicated && (review || intent === "skip")) {
+        const main = this.projectReviews.main(params.senderActorId);
+        if (!main) missingDraft();
+        target = this.previousDraft(inserted.message, main.actor_id, undefined, true);
+        const revision = requestedVersion(body);
+        if (target && revision === undefined && target.draft_activity?.revision !== target.task_card?.revision) missingDraft();
+        if (revision !== undefined && target?.draft_activity?.revision !== revision) {
+          const receipt = this.db.prepare(`SELECT message_id,draft_activity_json FROM im_messages
+            WHERE thread_id=? AND task_id=? AND sender_actor_id=? AND seq<? AND draft_activity_json IS NOT NULL
+            ORDER BY seq DESC`).all(params.threadId, target?.task_card?.task_id ?? "", main.actor_id, inserted.message.seq)
+            .find(row => {
+              const draft = safeJsonParse<DraftRecord | null>(String(row["draft_activity_json"]), null);
+              return draft?.revision === revision && ["draft", "revision"].includes(draft.writer.role);
+            });
+          if (!receipt) missingDraft();
+          target = this.getMessageByIdForViewer(String(receipt["message_id"]), params.senderActorId);
+        }
+        if (!target && (intent === "skip" || /这句|这段|这版|这篇|原稿|整稿|选中|这份稿/u.test(body))) {
+          if (intent !== "skip") missingDraft();
+          const selectionReply = this.createBotPlaceholderMessage({threadId:params.threadId, botActorId:main.actor_id,
+            replyToMessageId:inserted.message.message_id, body:"好的，不复核。", streamingState:"final"}).message;
+          return {...inserted, selectionReply, memberActorIds:this.getThreadMemberActorIds(params.threadId)};
+        }
+      }
+      const quote = params.draftSource || target?.task_card || (privateTask && (params.mainAgentTurn || review) && params.replyToMessageId)
         ? this.replyToDraft(inserted.message, target, params.draftSource, inserted.deduplicated)
         : null;
 
       // Keep the request, selection and acknowledgement in the same transaction.
       // A replay must not move the marker back after a later selection.
-      const selection = !inserted.deduplicated && params.mainAgentTurn &&
+      const selection = !quote && !inserted.deduplicated && params.mainAgentTurn &&
         thread.direct_pair_key?.startsWith(AGENT_TASK_PREFIX) && !params.replyToMessageId &&
         !params.forwardedMessageId && !params.forwardedPostId && !params.taskId && !attachments.length
         ? draftSelection(body) : null;
@@ -14736,7 +14777,7 @@ export class PlatformStore {
       return Object.freeze({
         ...(selectionReply ? {selectionReply} : {}),
         ...quote,
-        message: inserted.message,
+        message: quote && "reviewTarget" in quote && quote.reviewTarget ? {...inserted.message, review_target:quote.reviewTarget} : inserted.message,
         deduplicated: inserted.deduplicated,
         memberActorIds: this.getThreadMemberActorIds(params.threadId),
       });
@@ -14772,20 +14813,51 @@ export class PlatformStore {
     if (replay) return null;
 
     const text = request.body;
+    if (pin && Object.keys(pin).some(k => !["task_id","artifact_id","revision","expected_revision","selection"].includes(k))) missingDraft();
+    const intent = draftReviewIntent(text);
+    let selection = selectedText(artifact.content, pin?.["selection"]);
+    const respond = (body: string) => ({selectionReply: this.createBotPlaceholderMessage({
+      threadId: request.thread_id, botActorId: main.actor_id, body: "V" + version.revision + " " + body,
+      replyToMessageId: request.message_id, streamingState: "final",
+    }).message});
+    if (intent === "skip") return respond("好的，不复核，保留原稿。");
+    if (intent === "review" && !asksAboutDraft(text)) {
+      const specified = requestedVersion(text);
+      // A typed literal cannot disambiguate two occurrences. Ask for an
+      // actual selection instead of widening a sentence request to a document.
+      if (!selection && /这句|这段|原话|这句话/u.test(text)) {
+        const literals = [...text.matchAll(/[“「"]([^”」"]+)[”」"]/gu)];
+        const literal = literals[0]?.[1];
+        if (literals.length !== 1 || !literal?.trim()) missingDraft();
+        const start = artifact.content.indexOf(literal);
+        if (start < 0 || start !== artifact.content.lastIndexOf(literal)) missingDraft();
+        selection = {start, text: literal};
+      }
+      if (task.status !== "delivered" || (specified !== undefined && specified !== version.revision) ||
+          (!selection && /这句|这段|选中|上面那句/u.test(text))) missingDraft();
+      if (selection) locateDraft(task, {
+        artifact_filename: artifact.filename, anchor_kind: "text_quote", excerpt: selection.text, instruction: text,
+        selection: {artifact_id: artifact.artifact_id, source_revision: version.revision, expected_revision: task.revision,
+          start: selection.start, end: selection.start + selection.text.length, request_id: request.message_id},
+      });
+      const reviewTarget: ReviewTarget = {task_id:task.task_id, revision:version.revision,
+        expected_revision:task.revision, delivery_id:target.message_id, artifact_id:artifact.artifact_id,
+        content_hash:draftDigest(artifact.content), ...(selection ? {selection} : {})};
+      this.db.prepare("UPDATE im_messages SET review_target_json=? WHERE message_id=?")
+        .run(JSON.stringify(reviewTarget), request.message_id);
+      return {reviewTarget};
+    }
     const count = /多少字|字数|几个字|读多久|几秒/u.test(text);
     const authors = asksAboutDraft(text) || /署名/u.test(text);
     const question = /为什么|怎么理解|什么意思|不要改|不用改|先别改|无需修改|[吗呢？?]$/u.test(text);
     if (authors || question || (!isEditingRequest(text) && !isWritingRequest(text) &&
         !/调整|换个|换成|再试|缩成|只留|替换|简短|扩写|改一版|更.{1,6}一点/u.test(text))) {
-      const length = Array.from(artifact.content.replace(/\s/gu, "")).length;
-      const answer = authors ? explainDraft(activity) : count
+      const length = Array.from((selection?.text ?? artifact.content).replace(/\s/gu, "")).length;
+      return respond(authors ? explainDraft(activity) : count
         ? "共 " + length + " 字（含标点），约 " + Math.ceil(length / 4) + " 秒。"
-        : "已保留原稿。可以问我字数、署名，或告诉我具体要怎么改。";
-      return {selectionReply: this.createBotPlaceholderMessage({
-        threadId: request.thread_id, botActorId: main.actor_id, body: "V" + version.revision + " " + answer,
-        replyToMessageId: request.message_id, streamingState: "final",
-      }).message};
+        : "已保留原稿。可以问我字数、署名，或告诉我具体要怎么改。");
     }
+    if (selection) return respond("未修改原稿。要修改整稿，请重新引用整篇并说明修改要求。");
     const quotedRevision = this.startRevision({
       taskId: task.task_id, actorId: owner, expectedRevision: task.revision,
       feedback: text, skipInsertingUserMessage: true,
@@ -29960,7 +30032,15 @@ export class PlatformStore {
             params.artifacts?.length || params.hasSourceChanges || params.unifiedDiff)) {
           throw new BotCampApiError(API_ERROR_CODES.POLICY_VIOLATION, 409, "授权已失效或没有有效的只读核对结果。");
         }
-        const parsed = parseReviewVerdictAndSummary(params.assistantText);
+        let parsed = parseReviewVerdictAndSummary(params.assistantText);
+        if (project && parsed.verdict === "approved") {
+          const request = this.getMessageByIdForViewer(project.messageId, job.owner_actor_id ?? null);
+          if (request?.review_target && /上线|release|ship/iu.test(request.body + parsed.summary) &&
+              (!/发布记录|发布说明|上线记录|部署记录|release(?:s| notes|[./])|changelog|https?:|[.](?:md|txt|json)\b/iu.test(parsed.summary) ||
+              /尚未|未核实|无依据|无法确认|(?:未|没|没有)(?:能)?(?:找到|发现|提供|查到|看到)?(?:发布|上线|部署)/u.test(parsed.summary))) {
+            parsed = {verdict: "comment", summary: "未提供可确认上线的证据，尚未核实。"};
+          }
+        }
         const verdictZh =
           parsed.verdict === "approved"
             ? "✅ 建议通过"

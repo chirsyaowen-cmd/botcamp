@@ -1,3 +1,4 @@
+import { startDraft, endDraft, type DraftRecord } from "./draft-activity.js";
 import { createHash } from "node:crypto";
 import type { PlatformStore, RunnerBotJobView, WorkspaceTaskView, PlatformMessageView } from "./platform-store.js";
 
@@ -64,11 +65,12 @@ export class ReviewRecovery {
 
   result(owner: string, message: string) {
     const row = this.db.prepare(`SELECT r.settled, r.task_id, r.job_id, r.revision,
+      (SELECT review_target_json FROM im_messages WHERE message_id=r.message_id) AS target,
       (SELECT body FROM im_messages n WHERE n.reply_to_message_id=r.draft_id AND n.sender_actor_id=r.main_id
         AND n.thread_id=r.thread_id AND n.retracted_at IS NULL AND n.edited_at IS NULL ORDER BY seq LIMIT 1) AS notice
       FROM im_review_recovery r WHERE r.owner_id=? AND r.message_id=?`).get(owner, message);
     if (!row) return;
-    return {recovery: {task_id: String(row["task_id"]), revision: Number(row["revision"]),
+    return {recovery: {message_id:message, task_id: String(row["task_id"]), revision: row["target"] ? Number(JSON.parse(String(row["target"])).revision) : Number(row["revision"]),
       state: row["settled"] ? "settled" : row["job_id"] ? "checking" : "waiting", notice: row["notice"]}};
   }
 
@@ -76,11 +78,11 @@ export class ReviewRecovery {
     return Boolean(this.db.prepare("SELECT 1 FROM im_review_recovery WHERE message_id=?").get(message));
   }
 
-  cancel(owner: string, taskId: string) {
+  cancel(owner: string, taskId: string, messageId?: string) {
     return this.store.runAtomicTransaction(() => {
       const row = this.db.prepare(`SELECT * FROM im_review_recovery
-        WHERE task_id=? AND owner_id=? AND settled=0 ORDER BY revision DESC LIMIT 1`)
-        .get(taskId, owner) as unknown as DeferredReview | undefined;
+        WHERE task_id=? AND owner_id=? AND settled=0 ${messageId ? "AND message_id=?" : ""} ORDER BY revision DESC LIMIT 1`)
+        .get(taskId, owner, ...(messageId ? [messageId] : [])) as unknown as DeferredReview | undefined;
       if (!row) return null;
       const job = row.job_id ? this.store.getRunnerBotJob(row.job_id) : null;
       if (job?.status === "completed") return null;
@@ -154,11 +156,13 @@ export class ReviewRecovery {
     if (!draft || draft.streaming_state === "streaming") return;
     if (draft.retracted_at || draft.streaming_state !== "final") return finish();
 
-    const tell = (text: string) => {
+    const target = this.store.getMessageByIdForViewer(row.message_id, row.owner_id)?.review_target;
+    const tell = (text: string, receipt?: DraftRecord) => {
       finish();
       const sent = this.store.createBotPlaceholderMessage({
         threadId: row.thread_id, botActorId: row.main_id, replyToMessageId: draft.message_id,
-        body: `第 ${row.revision} 版 · ${text}`, messageKind: "text", streamingState: "final",
+        ...(receipt ? {draft: receipt} : {}),
+        body: `第 ${target?.revision ?? row.revision} 版 · ${text}`, messageKind: "text", streamingState: "final",
       });
       return { owner: row.owner_id, handle: main.handle, message: sent.message };
     };
@@ -182,8 +186,18 @@ export class ReviewRecovery {
     const review = task.reviews.find(r => r.job_id === row.job_id);
     const job = this.store.getRunnerBotJobOrNull(row.job_id) && this.store.getRunnerBotJob(row.job_id);
     if (job?.status === "completed" && review?.status === "completed" && review.summary.trim()) {
-      this.store.creditProjectReview(row.task_id, row.revision, draft.message_id, review);
-      return tell(`@${review.reviewer_bot.handle} 已核对${review.verdict === "approved" ? "（仅限所列证据）" : "（仍有内容未核实）"}\n${review.summary}`);
+      if (target && (!this.store.projectReviews.binding(job)?.valid || target.revision !== review.revision)) {
+        return tell("原稿或授权已变更，未采用补查回执。");
+      }
+      const verified = review.verdict === "approved";
+      const receipt = target && endDraft({
+        ...startDraft(row.owner_id, {actor_id: row.main_id, name: main.display_name, role: "summary"}, target.revision),
+        review_id: review.review_id, review: verified ? "verified" : "partial",
+        issue: verified ? null : "证据不足，仍有内容未核实。",
+        contributors: [{actor_id: row.bot_id, name: review.reviewer_bot.display_name, role: verified ? "review" : "feedback"}],
+      }, true);
+      if (!target) this.store.creditProjectReview(row.task_id, row.revision, draft.message_id, review);
+      return tell(`@${review.reviewer_bot.handle} 已核对${review.verdict === "approved" ? "（仅限所列证据）" : "（仍有内容未核实）"}\n${review.summary}`, receipt);
     }
     if (job && ["queued", "running", "claimed"].includes(job.status)) return;
     if (job && ["stopped", "stop_requested"].includes(job.status)) return tell("核对已停止，内容尚未核实。");

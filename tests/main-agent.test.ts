@@ -20,7 +20,7 @@ afterEach(() => {
 
 const goal = "请写两版 30 秒的 BotCamp 介绍，并核实功能是否上线";
 const result = "第一版：从找伙伴开始。第二版：从拍片开始。";
-async function setup(persist = false) {
+async function setup(persist = false, manuscripts: string[] = []) {
   root = mkdtempSync(join(realpathSync(tmpdir()), "main-agent-"));
   const inputs: string[] = [];
   gateway = new BotCampApiGateway({
@@ -28,7 +28,7 @@ async function setup(persist = false) {
     cleanWorkspaceBootstrap: true, autoSeedPlatform: true,
     cloudLlmFetch: async (_, init) => {
       inputs.push(String(init?.body));
-      const content = inputs.at(-1)?.includes("<draft>") ? "<draft>第一版</draft><draft>第二版</draft>" : result;
+      const content = inputs.at(-1)?.includes("<draft>") ? "<draft>第一版</draft><draft>第二版</draft>" : manuscripts.shift() ?? result;
       return new Response(`data: ${JSON.stringify({ choices: [{ delta: { content } }] })}\n\ndata: [DONE]\n\n`,
         {headers: {"content-type": "text/event-stream"}});
     },
@@ -827,6 +827,179 @@ it("binds a delegated reply to the owner's delivery and rechecks access on repla
   } finally {
     server.close();
   }
+});
+
+const statement = "邀请会自动发送";
+const third = "开场🎬。" + statement + "。未公开的预算。" + statement + "。";
+async function deliveredReview() {
+  const ctx = await setup(true, ["第一份", "第二份", third, "下一份", "仅可手动邀请。"]);
+  const {client, writer} = ctx;
+  const {thread} = await client<{thread:PlatformThreadSummary}>("im/main-agent", {title:"邀请",client_thread_id:"invite001"});
+  const path = "im/threads/" + thread.thread_id + "/messages";
+  const read = async () => {
+    await gateway.botOrchestrator.waitForIdle();
+    return (await client<{messages:PlatformMessageView[]}>(path)).messages;
+  };
+  for (const body of ["写一段介绍", "改短一点", "再短一些", "再短一些", "再短一些", "第二版定稿"]) {
+    await client(path, {body, main_agent:true});
+    await gateway.botOrchestrator.waitForIdle();
+  }
+  const messages = await read();
+  const delivery = messages.find(m => m.draft_activity?.revision === 3);
+  const task = delivery?.task_card;
+  const artifact = task?.revision_history?.find(v => v.revision === 3)?.artifacts[0];
+  if (!artifact || !delivery || !task) throw Error("Missing third delivery");
+  expect(artifact.content).toBe(third);
+  expect(task).toMatchObject({revision:5, final_revision:2, artifacts:[{content:"仅可手动邀请。"}]});
+  const source = {task_id:task.task_id, revision:3, artifact_id:artifact.artifact_id, expected_revision:5};
+  const selection = {start:third.lastIndexOf(statement), text:statement};
+  const query = {main_id:writer.actor_id, client_message_id:"review003", task_thread_id:thread.thread_id,
+    body:"不要透露内部成本。请 Codex 查一下，这个功能上线了吗？", reply_to_message_id:delivery.message_id,
+    draft_source:{...source, selection}};
+  return {...ctx, path, query, source, read, task, route:"im/main-agent/turn"};
+}
+
+it("pins one repeated passage through consent, paired read-only execution, MCP and CLI replay", async () => {
+  const {client, route, query, read, store, task, device, online, authorize, decide, mine} = await deliveredReview();
+  await online();
+  await authorize();
+  const server = gateway.createNodeHttpServer();
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const addr = server.address();
+  if (!addr || typeof addr === "string") throw Error("No test port");
+  const apiUrl = "http://127.0.0.1:" + addr.port;
+  try {
+    const bridge = new LocalReverseMcpBridge({apiUrl, collaboration:{
+      sessionToken:mine.session_token, projectIds:[], personal:{mainTurn:query},
+    }});
+    const call = (args:object) => bridge.handleMcpJsonRpcMessage({jsonrpc:"2.0",id:1,method:"tools/call",
+      params:{name:"personal.main_turn",arguments:args}});
+    expect(await call({draft_source:{}})).toHaveProperty("error");
+    await call({});
+    const approval = (await read()).at(-2)?.review_consent;
+    if (!approval) throw Error("No consent");
+    expect(await client(route,query)).toMatchObject({status:"awaiting_approval",review_target:query.draft_source});
+    writeFileSync(join(root,"release.md"), "仅列出手动邀请，未找到自动邀请上线记录。");
+    const prompts: string[] = [];
+    const worker = new LocalBotJobWorker({apiUrl,deviceCredential:device.credential_token,
+      defaultSourceProjectDir:"/never/read", customRuntimes:{codex:createControlledScriptedRuntime({
+        id:"codex", model:"fixture", onTurn({prompt,cwd}) {
+          prompts.push(prompt);
+          expect(cwd).not.toBe(root);
+          return "[VERDICT:COMMENT] " + readFileSync(join(cwd,"release.md"),"utf8");
+        },
+      })}});
+    expect((await worker.pollOnce()).claimed).toBe(false);
+    await decide(approval.consent_id, "allow");
+    expect(await worker.pollOnce()).toMatchObject({claimed:true,status:"completed"});
+    const answer = (await read()).at(-1);
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]).toContain(JSON.stringify({question:"请 Codex 查一下，这个功能上线了吗",excerpt:statement}));
+    expect(prompts[0]).not.toMatch(/开场|预算|内部成本|仅可手动/u);
+    expect(answer).toMatchObject({task_card:null, draft_activity:{revision:3,review:"partial",contributors:[
+      {role:"summary"}, {role:"feedback"}]}});
+    expect(answer?.body).toContain("第 3 版 · 「" + statement + "」");
+    const receipt = {status:"final",review_target:query.draft_source,consent:{used_reads:1},reviews:[{verdict:"comment"}]};
+    expect(await call({})).toMatchObject({result:{structuredContent:receipt}});
+    expect(await runCollabCli(["main","--api-url",apiUrl,"--token",mine.session_token,"--json",JSON.stringify(query)]))
+      .toMatchObject({ok:true,data:receipt});
+    expect((await worker.pollOnce()).claimed).toBe(false);
+    expect(store.getWorkspaceTask(task.task_id)).toMatchObject({revision:5,final_revision:2,
+      revision_history:task.revision_history, reviews:[{revision:3,verdict:"comment"}]});
+  } finally { server.close(); }
+}, 20000);
+
+it("rejects stale, mismatched or missing selections and keeps questions and opt-outs read-only", async () => {
+  const {client, route, query, read, store, task, source, mine, authorize, online, claim} = await deliveredReview();
+  await online();
+  await authorize();
+  for (const patch of [{revision:5},{expected_revision:4},{task_id:"other"},{artifact_id:"other"},
+    {selection:{start:1,text:statement}},{selection:{start:-1,text:""}}]) {
+    await client(route,{...query,draft_source:{...query.draft_source,...patch}},409);
+  }
+  await client(route,{...query,body:"请核对第五版"},409);
+  await client(route,{...query,draft_source:source,body:"帮我复核这句"},409);
+  const other = await client<{thread:PlatformThreadSummary}>("im/main-agent",{title:"另一项",client_thread_id:"other003"});
+  const denied = await gateway.dispatch({method:"POST",path:"/v1/platform/"+route,
+    headers:{authorization:"Bearer "+mine.session_token},
+    body:{...query,task_thread_id:other.thread.thread_id}});
+  expect(denied.status).toBe(404);
+  await client(route,{...query,body:"不要复核"});
+  await client(route,{...query,body:"这句多少字？",client_message_id:"question01"});
+  expect((await read()).at(-1)?.body).toContain("V3 共");
+  expect(claim()).toBeNull();
+  expect(store.getWorkspaceTask(task.task_id)).toEqual(task);
+});
+
+it("resumes the specified whole delivery only once, and refuses to credit unsupported release claims", async () => {
+  const {client, path, read, store, task, authorize, online, claim, decide} = await deliveredReview();
+  await authorize();
+  const request = {main_agent:true,body:"检查第三版有哪些功能还没上线",client_message_id:"check003"};
+  await client(path,request);
+  const approval = (await read()).at(-2)?.review_consent;
+  if (!approval) throw Error("No consent");
+  await decide(approval.consent_id,"allow");
+  expect((await read()).at(-2)).toMatchObject({review_target:{revision:3},recovery:{revision:3,state:"waiting"}});
+  await online();
+  gateway.botOrchestrator.reconcileReviews();
+  const job = claim();
+  if (!job) throw Error("No job");
+  expect(job.prompt).toContain(third);
+  expect(job.prompt).not.toContain("仅可手动");
+  store.completeRunnerJob({jobId:job.job_id,leaseEpoch:job.lease_epoch,assistantText:"[VERDICT:APPROVED] 已上线"});
+  gateway.botOrchestrator.reconcileReviews();
+  await client(path,request);
+  const messages = await read();
+  expect(messages.at(-1)?.body).toContain("第 3 版");
+  expect(messages.at(-1)?.body).toContain("尚未核实");
+  expect(messages.at(-1)?.draft_activity).toMatchObject({revision:3,review:"partial"});
+  expect(claim()).toBeNull();
+  expect(store.getWorkspaceTask(task.task_id)).toMatchObject({revision:5,final_revision:2,reviews:[{revision:3}]});
+});
+
+it.each(["revoke","timeout","ended","changed"] as const)("discards a cited review on %s", async reason => {
+  const {client, route, query, read, task, store, authorize, online, claim, decide, path} = await deliveredReview();
+  await online();
+  await authorize();
+  await client(route,query);
+  const approval = (await read()).at(-2)?.review_consent;
+  if (!approval) throw Error("No consent");
+  await decide(approval.consent_id, "allow");
+  const job = claim();
+  if (!job) throw Error("No job");
+  await client(route,{...query,draft_source:{...query.draft_source,
+    selection:{start:third.indexOf(statement),text:statement}}},409);
+  if (reason === "revoke") await decide(approval.consent_id,"revoke");
+  if (reason === "timeout") store.getDatabaseHandle().prepare("UPDATE im_review_jobs SET deadline=? WHERE job_id=?")
+    .run(new Date(0).toISOString(),job.job_id);
+  if (reason === "ended") store.failWorkspaceTask(task.task_id,"已结束");
+  if (reason === "changed") await client(path,{body:"改短一点", main_agent:true});
+  expect(store.projectReviews.binding(job)?.valid).toBe(false);
+  expect(() => store.completeRunnerJob({jobId:job.job_id,leaseEpoch:job.lease_epoch,
+    assistantText:"[VERDICT:APPROVED] 不应显示的旧结果"})).toThrow();
+  const messages = await read();
+  expect(messages.map(m => m.body).join("")).not.toContain("不应显示的旧结果");
+  expect(messages.find(m => m.review_consent)?.review_consent?.used_reads).toBe(1);
+  expect(claim()).toBeNull();
+  expect(store.getWorkspaceTask(task.task_id)).toMatchObject({revision:reason==="changed"?6:5,final_revision:2});
+});
+
+it("does not silently substitute a reviewer or broaden a missing selection", async () => {
+  const {client, route, query, read, task, store, authorize, online, claim, decide, path} = await deliveredReview();
+  await online();
+  await authorize();
+  await client(path,{body:"帮我复核这句",main_agent:true},409);
+  await client(path,{body:"请检查第九版上线情况",main_agent:true},409);
+  await client(route,{...query,body:"请 other_codex 查一下，这个功能上线了吗？"});
+  expect((await read()).at(-1)?.body).toContain("尚未核实");
+  await client(route,{...query,client_message_id:"decline03",body:"帮我复核这句"});
+  const c = (await read()).at(-2)?.review_consent;
+  if (!c) throw Error("Missing consent");
+  await decide(c.consent_id,"decline");
+  expect((await read()).at(-1)?.body).toContain("尚未核实");
+  expect(claim()).toBeNull();
+  expect(store.getWorkspaceTask(task.task_id)).toEqual(task);
 });
 
 it("resolves artifact lookups read-only and rechecks membership on every GUI, CLI and MCP request", async () => {

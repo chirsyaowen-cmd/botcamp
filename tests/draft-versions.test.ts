@@ -360,6 +360,10 @@ it("revises a single historical text range once, preserving other files and reje
   await owner.request(path, {annotations: [{...annotation, selection: {}}], feedback: "next"}, 400);
   await owner.request(path, {annotations: [annotation, annotation]}, 400);
   await owner.request(path, {...body, expected_revision: 4}, 409);
+  for (const instruction of ["帮我复核这句", "不要复核"]) {
+    await owner.request(path, {annotations: [{...annotation, instruction,
+      selection: {...selection, request_id:randomUUID()}}]}, 400);
+  }
   const question = await owner.request<{answer:string}>(path, {annotations: [
     {...annotation, instruction:"多少字？", selection:{...selection, request_id:randomUUID()}},
   ]});

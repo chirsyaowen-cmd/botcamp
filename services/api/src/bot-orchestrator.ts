@@ -11,6 +11,7 @@ import {
   API_ERROR_CODES,
   BotCampApiError,
   OAR_RUNTIME_CATALOG,
+  draftReviewIntent,
 } from "@botcamp/contracts";
 import {
   CloudLlmAbortedError,
@@ -5160,6 +5161,10 @@ export class BotOrchestrator {
       handler: async () => {
         const task = assertSession();
         locateDraft(task, quote);
+        if (draftReviewIntent(quote.instruction)) {
+          throw new BotCampApiError(API_ERROR_CODES.VALIDATION_FAILED, 400,
+            "复核不修改稿件，请通过主 Agent 消息引用原稿。");
+        }
         const result = await this.generateDraftReply(task, quote);
         assertSession();
         const {task: updated, request, reply} = commitDraftReply(store, taskId, actor.actor_id, quote, result);
@@ -5626,15 +5631,15 @@ export class BotOrchestrator {
 
   private openDraft(message: PlatformMessageView, bot: PublicActorView, task: WorkspaceTaskView | null,
     privateRevision?: number) {
-    const revision = privateRevision ?? task?.revision ?? 1;
+    const revision = message.review_target?.revision ?? privateRevision ?? task?.revision ?? 1;
     const threadId = message.thread_id;
     let draft = startDraft(message.sender.actor_id, {actor_id: bot.actor_id, name: bot.display_name,
-      role: revision > 1 ? "revision" : "draft"}, revision);
+      role: message.review_target ? "summary" : revision > 1 ? "revision" : "draft"}, revision);
     // Resume the same progress message after a human decision, including after restart.
     const pending = message.review_consent && task ? this.store.projectReviews.waitingReply(message, bot) : null;
     let placeholder = pending ? {message: pending, memberActorIds: [message.sender.actor_id]} : this.store.createBotPlaceholderMessage({
       privateDraft: privateRevision !== undefined, draft, threadId, botActorId: bot.actor_id, body: "",
-      taskId: privateRevision === undefined ? task?.task_id ?? null : null,
+      taskId: !message.review_target && privateRevision === undefined ? task?.task_id ?? null : null,
       replyToMessageId: message.message_id, streamingState: "streaming",
     });
     const messageId = placeholder.message.message_id;
@@ -5643,7 +5648,7 @@ export class BotOrchestrator {
       payload: {thread_id: threadId, message: placeholder.message}});
     const update = (body: string, state: "streaming" | "final" | "error",
       attachments?: PlatformMessageView["attachments"]) => {
-      if (state === "error" && task) {
+      if (state === "error" && task && !message.review_target) {
         const failed = this.store.failWorkspaceTask(task.task_id, body);
         this.events.publish({...audience, type: "workspace.task.updated", payload: {action: "failed", task: failed}});
       }
@@ -5677,7 +5682,7 @@ export class BotOrchestrator {
     try {
       await this.finishMainTurn(bot, thread, message, task, turn);
     } catch {
-      turn.update("生成失败，未能交稿，请检查连接后重试。", "error");
+      turn.update(message.review_target ? "核对失败，尚未核实。" : "生成失败，未能交稿，请检查连接后重试。", "error");
     }
   }
 
@@ -5689,6 +5694,12 @@ export class BotOrchestrator {
     const owner = message.sender.actor_id;
     const current = this.store.getMessageByIdForViewer(message.message_id, owner);
     const state = this.store.getWorkspaceTaskOrNull(task.task_id);
+    const target = message.review_target;
+    if (target && (!state || state.status !== "delivered" || state.revision !== target.expected_revision ||
+        !current?.review_target || this.store.projectReviews.main(owner)?.actor_id !== bot.actor_id)) {
+      turn.update("原任务或稿件已变更，已停止核对。请重新选择原文。", "error");
+      return;
+    }
     const reviewOnly = thread.is_agent_task && task.status === "delivered";
     if (!state || (!reviewOnly && !["running", "queued"].includes(state.status)) ||
         (reviewOnly && state.status !== "delivered") || state.revision !== task.revision) return;
@@ -5696,6 +5707,10 @@ export class BotOrchestrator {
         this.store.projectReviews.main(owner)?.actor_id !== bot.actor_id) {
       turn.update("消息或主 Agent 已变更，未继续执行。", "error");
       return;
+    }
+    if (target) {
+      const scope = target.selection ? "「" + target.selection.text + "」" : "整稿";
+      return turn.update(`第 ${target.revision} 版 · ${scope}\n${receipt || "尚未核实。"}`, "final");
     }
     if (reviewOnly) {
       turn.update(receipt || "未收到项目核对结果。", "final");
@@ -5774,7 +5789,7 @@ export class BotOrchestrator {
 
   private async coordinate(message: PlatformMessageView, bot: PublicActorView, task: WorkspaceTaskView | null,
     turn: ReturnType<BotOrchestrator["openDraft"]>, source?: Parameters<PlatformStore["privateDraftContext"]>[0]) {
-    const plan = planTurn(message.body);
+    const plan = planTurn(message.body, !!message.review_target);
     const owner = message.sender.actor_id;
     let receipt = "";
     let reviewed = false;
@@ -5919,6 +5934,18 @@ export class BotOrchestrator {
         threadId,
         message.sender.actor_id,
       );
+
+      // Route a pinned review exactly once, including after consent. Mentions
+      // describe the requested reviewer, never a second chat recipient.
+      if (message.review_target) {
+        const owner = message.sender.actor_id;
+        const main = this.store.projectReviews.main(owner);
+        const task = this.store.getWorkspaceTaskOrNull(message.review_target.task_id);
+        if (!thread.is_agent_task || !main || !task || task.thread_id !== threadId ||
+            task.requested_by.actor_id !== owner || task.assigned_bot.actor_id !== main.actor_id ||
+            (existingTaskId && existingTaskId !== task.task_id) || !this.canUseAssistant(main, owner)) return;
+        return this.runMainTurn(main, thread, message, task);
+      }
 
       if (thread.thread_kind === "channel") {
         return;

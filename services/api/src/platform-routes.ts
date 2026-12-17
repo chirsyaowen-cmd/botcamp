@@ -3892,7 +3892,7 @@ export async function handlePlatformRoute(
       const owner = me.actor_id;
       const action = input["action"];
       if (action === "cancel_recovery") {
-        const stopped = service.recovery.cancel(owner, String(input["task_id"]));
+        const stopped = service.recovery.cancel(owner, String(input["task_id"]), asOptionalString(input["message_id"]) ?? undefined);
         if (!stopped) throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,403,"无法取消这次核对。");
         return {status:200,body:{settled:stopped.settled}};
       }
@@ -3958,9 +3958,10 @@ export async function handlePlatformRoute(
       if (!main || me.kind !== "human" || main.actor_id !== input["main_id"] ||
           !asOptionalString(input["client_message_id"])?.trim() || !asOptionalString(input["body"])?.trim() ||
           ("task_thread_id" in input && "task_title" in input) ||
+          ("draft_source" in input && !("reply_to_message_id" in input)) ||
           ("reply_to_message_id" in input && (!("task_thread_id" in input) ||
             !asOptionalString(input["reply_to_message_id"])?.trim())) ||
-          Object.keys(input).some(k => !["main_id", "client_message_id", "body", "task_thread_id", "task_title", "reply_to_message_id"].includes(k))) {
+          Object.keys(input).some(k => !["main_id", "client_message_id", "body", "task_thread_id", "task_title", "reply_to_message_id", "draft_source"].includes(k))) {
         throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403, "请核对主 Agent 和消息内容。");
       }
       if (!("task_thread_id" in input) && !("task_title" in input)) {

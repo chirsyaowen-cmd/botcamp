@@ -25,6 +25,7 @@ export function draftView(record: DraftRecord): DraftActivity {
 }
 
 export function asksAboutDraft(body: string) {
+  if (/(?:核对|核实).{0,20}(?:上线|发布|支持|实现)了?吗/u.test(body) && !/谁|有没有核|核[实对]过/u.test(body)) return false;
   return /谁.{0,10}(写|起草|改|参与|核对|核实|检查|润色|负责)|哪些助手|如何分工|怎么分工|分工[是情]|协作(记录|过程)|(?:助手|你|他|她|codex|claude).{0,8}做了什么|分别做|谁做的|谁帮[了忙]|哪些.{0,8}没.{0,4}核[实对]|核[实对].{0,12}(了吗|过吗|了什么|了哪些|完成了吗|结果如何)|有没有.{0,8}核[实对]|为什么.{0,8}没.{0,5}核[实对]/iu.test(body);
 }
 

@@ -1022,6 +1022,7 @@ class CollaborationTools {
           ...(task_title !== undefined ? { task_title } : {}),
           ...(task_thread_id !== undefined ? { task_thread_id } : {}),
           ...(turn.reply_to_message_id !== undefined ? {reply_to_message_id: turn.reply_to_message_id} : {}),
+          ...(turn.draft_source ? {draft_source: turn.draft_source} : {}),
         });
         return done(reply as Record<string, unknown>);
       }

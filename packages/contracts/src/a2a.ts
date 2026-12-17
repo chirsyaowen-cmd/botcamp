@@ -1,3 +1,4 @@
+import type { DraftSource } from "./draft-activity.js";
 import type { RegionCode } from "./region.js";
 /**
  * Frozen V54 A2A (Agent-to-Agent) Five-Pillar Contracts:
@@ -379,6 +380,7 @@ export interface CollaborationMcpScope {
       readonly task_thread_id?: string;
       /** The owner chooses a delivery in that task. The caller cannot substitute another. */
       readonly reply_to_message_id?: string;
+      readonly draft_source?: DraftSource;
     };
     /** The host fixes both deliveries. Does not grant task history access. */
     readonly compareDrafts?: DraftComparisonInput;

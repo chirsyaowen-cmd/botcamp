@@ -31,3 +31,22 @@ export function draftSelection(body: string): { revision: number | null } | null
   if (!n) return { revision: null };
   return { revision: /^\d+$/u.test(n) ? Number(n) : "零一二三四五六七八九十".indexOf(n) };
 }
+
+// The UI and API must agree before a request can be sent to a revision endpoint.
+export function draftReviewIntent(body: string): "review" | "skip" | undefined {
+  const text = body.replace(/[“「"][^”」"]*[”」"]/gu, "").trim();
+  if (/(?:不用|不要|别|不必|先不|无需|不需要|暂不)(?:再|帮我|\s|请|让|codex|claude){0,8}(?:复核|检查|核实|核对|查证|查)/iu.test(text)) {
+    return /改成|换成|缩短|精简|改为|替换|润色|改得|改短|改写|改稿/u.test(text) ? undefined : "skip";
+  }
+  if (/复核清单|核对清单|核对表|谁.{0,8}(核对|复核|检查|核实)|为什么.{0,6}没核对|核对过吗/u.test(text)) return;
+  if (/复核|检查|核实|核对|查证|查一?下|查查|审查|校对|有没有问题|上线了?吗|是否.{0,5}上线|确认.{0,16}(上线|发布|支持)|fact[- ]?check|verify/iu.test(text)) return "review";
+}
+
+export interface DraftSource {
+  readonly task_id: string;
+  readonly revision: number;
+  readonly artifact_id: string;
+  readonly expected_revision: number;
+  /** UTF-16 offset and exact selected text within the specified artifact. */
+  readonly selection?: { readonly start: number; readonly text: string };
+}

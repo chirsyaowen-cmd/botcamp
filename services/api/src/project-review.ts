@@ -1,7 +1,8 @@
+import { reviewText } from "./draft-review.js";
 import { ReviewRecovery, digest, type DeferredReview } from "./review-recovery.js";
 import { ReviewConsents, type Source, type ReviewScope } from "./review-consent.js";
 import { randomUUID } from "node:crypto";
-import { API_ERROR_CODES, BotCampApiError } from "@botcamp/contracts";
+import { API_ERROR_CODES, BotCampApiError, draftReviewIntent } from "@botcamp/contracts";
 import { redactSensitiveDiagnostics } from "@botcamp/agent-adapter";
 import type { PlatformStore, PlatformMessageView, PublicActorView, RunnerBotJobView, WorkspaceTaskView } from "./platform-store.js";
 
@@ -9,17 +10,18 @@ interface Scope extends ReviewScope {
   task_id: string | null;
 }
 
-export function planTurn(request: string) {
+export function planTurn(request: string, pinned = false) {
   const clauses = request.split(/[，。！？；,;!\n]/u);
-  const check = clauses.find(part => !/核对表|核对清单|核实清单|复核清单/u.test(part) &&
+  const check = pinned ? clauses.filter(part => draftReviewIntent(part) === "review" ||
+    /上线|发布|是否支持|是否实现|有依据吗/u.test(part)).join("，") : clauses.find(part => !/核对表|核对清单|核实清单|复核清单/u.test(part) &&
     /核实|核对|查证|复核|(?:功能|消息|群聊).{0,8}(?:支持|能否|能).{1,14}(?:吗|么)|查(?:一)?下.{0,24}(功能|上线|发布)|确认.{0,20}(上线|发布|支持)|(?:是否|真的|有没有).{0,8}(上线|发布)|fact[- ]?check|verify/i.test(part) &&
     !/(不用|不必|无需|别|不要|不需要|暂不|先不|无需再).{0,8}(核实|核对|查证|复核|确认|查)/u.test(part));
   const independent = /自己(?:来|写|做|处理|完成)|独立(?:写|完成)|不要(?:调用|找|请)|不用其他助手|只(?:用|看|根据)(?:上面|这份|附件|原文)/u.test(request);
   return {
     two: !/(?:这|那|上面)(?:两|2)版|两版.{0,10}(?:字数|区别|多少|哪|吗)/u.test(request) && /(?:两|二|2)\s*(?:个)?(?:版|种(?:开场|方案|写法|风格|文案|表达|思路)|(?:份|套)(?:草稿|方案|文案)|方案)|two (?:versions|drafts|openings)/iu.test(request),
     check: check?.trim(),
-    delegate: Boolean(check && !independent &&
-      /项目|代码|上线|发布|功能|消息|群聊|仓库|实现|这句|这段|codex|claude|release|ship|repo/i.test(request)),
+    delegate: Boolean(check && !independent && (pinned ||
+      /项目|代码|上线|发布|功能|消息|群聊|仓库|实现|这句|这段|codex|claude|release|ship|repo/i.test(request))),
   };
 }
 
@@ -111,8 +113,15 @@ export class ProjectReviews {
     const version = reply?.draft_activity && reply.task_card?.revision_history?.find(
       v => v.revision === reply.draft_activity?.revision,
     );
+    const target = request.review_target;
+    const job = target && this.db.prepare("SELECT job_id FROM im_review_jobs WHERE message_id=?").get(request.message_id);
+    const reviews = target ? this.store.getWorkspaceTaskOrNull(target.task_id)?.reviews.filter(r => r.job_id === job?.["job_id"])
+      : reply?.task_card?.reviews.filter(r => !reply.draft_activity || r.revision === reply.draft_activity.revision);
     return {
+      ...(target ? {review_target: target} : {}),
       ...(version && reply ? {draft_message_id: reply.message_id,
+        ...(version.artifacts.length === 1 && reply.task_card ? {draft_source: {task_id: reply.task_card.task_id,
+          artifact_id: version.artifacts[0]?.artifact_id, revision: version.revision, expected_revision: reply.task_card.revision}} : {}),
         ...(version.source_revision ? {source_revision: version.source_revision} : {})} : {}),
       ...(consent ? {consent} : {}),
       ...(this.recovery.result(owner, request.message_id) ?? {}),
@@ -120,7 +129,7 @@ export class ProjectReviews {
       ...(reply?.marked_revision ? {marked_revision: reply.marked_revision} : {}),
       ...(reply?.draft_activity ? {draft_activity: reply.draft_activity} : {}),
       body: reply && reply.streaming_state !== "streaming" ? reply.body : null,
-      reviews: reply?.task_card?.reviews.filter(r => !reply.draft_activity || r.revision === reply.draft_activity.revision).map(r => ({status: r.status, verdict: r.verdict})) ?? [],
+      reviews: reviews?.map(r => ({status: r.status, verdict: r.verdict})) ?? [],
     };
   }
 
@@ -164,18 +173,18 @@ export class ProjectReviews {
       job.input_files_json === "[]" && Date.parse(row.deadline) > Date.now() && this.allowed(row) && this.recovery.validJob(job) &&
       this.consents.valid(row.task_id, job.job_id, row.grant_id, row.message_id) &&
       current(row.message_id, row.owner_id) && (!row.excerpt_id || current(row.excerpt_id, row.main_id)));
-    return { valid, deadline: row.deadline };
+    return { valid, deadline: row.deadline, messageId: row.message_id };
   }
 
   private enqueue(task: WorkspaceTaskView, scope: ReviewScope, bot: PublicActorView, threadId: string,
-    messageId: string, excerptId: string | null, prompt: string, purpose: string, deadline: number) {
+    messageId: string, excerptId: string | null, prompt: string, purpose: string, deadline: number, revision = task.revision) {
     return this.store.runAtomicTransaction(() => {
       if (!bot.oar_runtime_family || !this.allowed(scope) ||
           !this.db.prepare(`UPDATE im_review_scopes SET task_id = ?
             WHERE grant_id = ? AND (task_id IS NULL OR task_id = ?)`)
             .run(task.task_id, scope.grant_id, task.task_id).changes) throw denied();
       const { review } = this.store.createWorkspaceTaskReview({
-        taskId: task.task_id, reviewerBotActorId: bot.actor_id, triggeredBy: "auto_handoff",
+        taskId: task.task_id, revision, reviewerBotActorId: bot.actor_id, triggeredBy: "auto_handoff",
         instructions: "只读核对项目证据", status: "queued",
       });
       const queued = this.store.enqueueRunnerBotJob({
@@ -197,6 +206,16 @@ export class ProjectReviews {
       c.family, c.directory, c.purpose, c.limit_reads, c.expires_at]));
   }
 
+  private excerpt(task: WorkspaceTaskView, message: PlatformMessageView) {
+    const target = message.review_target;
+    if (!target) return;
+    const delivery = this.store.getMessageByIdForViewer(target.delivery_id, message.sender.actor_id);
+    if (!delivery || delivery.thread_id !== message.thread_id || delivery.task_card?.task_id !== task.task_id ||
+        delivery.sender.actor_id !== task.assigned_bot.actor_id || delivery.draft_activity?.revision !== target.revision ||
+        delivery.streaming_state !== "final" || delivery.is_retracted || delivery.edited_at) return;
+    return reviewText(task, target);
+  }
+
   resume(row: DeferredReview, ready: (bot: PublicActorView, device: string) => boolean) {
     const c = this.consents.authorized(row.task_id);
     if (!c || c.grant_id !== row.grant_id || c.bot_id !== row.bot_id || c.owner_id !== row.owner_id ||
@@ -207,7 +226,10 @@ export class ProjectReviews {
     if (!ready(bot, c.device_id)) return "waiting";
     const task = this.store.getWorkspaceTask(row.task_id);
     if (task.status !== "delivered" || task.revision !== row.revision) return "denied";
-    return this.enqueue(task, c, bot, row.thread_id, row.message_id, row.excerpt_id, row.prompt, c.purpose, Date.now()+120_000);
+    const message = this.store.getMessageByIdForViewer(row.message_id, row.owner_id);
+    if (!message || (message.review_target && !this.excerpt(task, message))) return "denied";
+    return this.enqueue(task, c, bot, row.thread_id, row.message_id, row.excerpt_id, row.prompt, c.purpose,
+      Date.now()+120_000, message.review_target?.revision);
   }
 
   async verify(task: WorkspaceTaskView, message: PlatformMessageView, question: string,
@@ -230,6 +252,12 @@ export class ProjectReviews {
       .some(name => name && message.body.toLowerCase().includes(name.toLowerCase())));
     const named = explicit.length ? explicit : candidates.filter(({scope}) => [scope.family]
       .some(name => name && message.body.toLowerCase().includes(name.toLowerCase())));
+    if (message.review_target) {
+      const names = [...message.body.matchAll(/@([\w-]+)|(?:请|让|找)\s*([a-z][\w-]*)\s*(?:帮|查|核|检查|复核)/giu)];
+      if (names.some(([,handle, name]) => !named.some(({bot,scope}) =>
+        [bot.handle, bot.display_name, ...(handle ? [] : [scope.family])]
+          .some(label => label.toLowerCase() === (handle ?? name)?.toLowerCase())))) return unavailable;
+    }
     const preferred = named.length ? named : candidates;
     if (!named.length && /\b(?:codex|claude|gemini)\b/iu.test(message.body)) return unavailable;
     const matching = preferred.filter(({scope}) => {
@@ -246,7 +274,11 @@ export class ProjectReviews {
     const {bot, scope} = selected;
     let excerpt = "";
     let excerptId: string | null = null;
-    if (/这句|这段|上句|上一句/u.test(question) && !/[「“"：:]/u.test(question)) {
+    if (message.review_target) {
+      excerpt = this.excerpt(task, message) ?? "";
+      if (!excerpt) return incomplete("无法定位原文，请重新选择稿件或句子。");
+      excerptId = message.review_target.delivery_id;
+    } else if (/这句|这段|上句|上一句/u.test(question) && !/[「“"：:]/u.test(question)) {
       // Only a selected reply or an unambiguous preceding sentence, never a transcript.
       const previous = message.reply_to
         ? this.store.getMessageByIdForViewer(message.reply_to.message_id, owner)
@@ -287,7 +319,7 @@ export class ProjectReviews {
     };
     if (!ready(bot, scope.device_id)) return namedTask ? defer(null) : unavailable;
     const deadline = Date.now() + 120_000;
-    const job = this.enqueue(task, scope, bot, message.thread_id, message.message_id, excerptId, prompt, purpose, deadline);
+    const job = this.enqueue(task, scope, bot, message.thread_id, message.message_id, excerptId, prompt, purpose, deadline, message.review_target?.revision);
     progress("等待 " + bot.display_name + " 领取核对任务");
     let previous = job.status;
     for (;;) {
