@@ -10,10 +10,18 @@ export interface CollaborationSuggestion extends CollaborationFields {
   id: string;
   status: "pending" | "dismissed" | "matching" | "paused" | "ended";
   intentId?: string;
+  revision?: number;
+  expiresAt?: number;
+  longTerm?: boolean;
+  endReason?: "expired" | "stopped" | "found";
   summary?: string;
 }
 
 export function collaborationSummary(fields: CollaborationFields) {
+  if(!fields.requirements.trim()){
+    if(fields.who.trim()==="摄影师" && /拍|摄/u.test(fields.goal))return "找一位"+fields.goal.trim()+"的摄影师";
+    if(fields.who.trim()==="技术合伙人" && fields.goal.trim()==="长期技术合作")return "长期寻找技术合伙人";
+  }
   return "找" + fields.who.trim() + "，一起" + fields.goal.trim() +
     (fields.requirements.trim() ? "，" + fields.requirements.trim() : "");
 }
@@ -36,6 +44,14 @@ export function collaborationTurn(input: string): {reply: string; fields?: Colla
       return {reply:"好，等你确定要找人时再聊。"};
     return;
   }
+  if (/上次.*再.*(?:找|寻)|再.*(?:找|寻).*上次/u.test(text))
+    return {reply:"请从我的意图的已结束列表中核对旧条件，确认后再开始寻找。"};
+  const photo=/^(?:我想|请)?(?:帮我)?(?:找|寻找)(?:一位|一个|位)?([^，,。；;！!\n]{1,55})的摄影师[。！]?$/u.exec(text)?.[1];
+  const partner=/^(?:我想|请)?(?:帮我)?(?:长期)?(?:找|寻找)(?:一位|一个|位)?(?:长期)?技术合伙人[。！]?$/u.test(text)&&text.includes("长期");
+  if (photo && /拍|摄/u.test(photo) || partner) return {
+    reply:"请核对找人条件与期限，确认后开始匹配。",
+    fields:{who:photo?"摄影师":"技术合伙人",goal:photo||"长期技术合作",requirements:"",alias:"合作伙伴"},
+  };
   // A request to meet someone can start a draft without a joint project.
   // Keep qualifications in the subject so distinct audiences do not collide.
   const meet = /^(?:我)?(?:最近|现在|目前|这周)?(?:我)?(?:想要?|希望|打算)认识(?:一下)?(?:一?[个位名]|几[个位名])?([^，,。；;！!\n]{1,32})(?=[，,。；;！!\n]|$)/u.exec(text);

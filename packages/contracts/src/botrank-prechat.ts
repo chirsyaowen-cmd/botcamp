@@ -17,7 +17,7 @@ export interface PrechatMessage {
 export interface PrechatStatus {
   matchId: string;
   version: number;
-  state: "open" | "stalled" | "review" | "limit" | "expired" | "expired_unanswered" | "revoked" | "paused" | "unavailable";
+  state: "open" | "closed" | "stalled" | "review" | "limit" | "expired" | "expired_unanswered" | "revoked" | "paused" | "unavailable";
   mineHuman: boolean;
   peerHuman: boolean;
   rounds: number;

@@ -71,7 +71,7 @@ export class PostgresTasks {
         const table='"'+this.schema+'".'+name;
         return `expired${i} AS (
           DELETE FROM ${table} WHERE ctid IN
-          (SELECT ctid FROM ${table} WHERE expires<=$1 ${name==="br_intents"?"AND status='draft'":""}
+          (SELECT ctid FROM ${table} WHERE expires<=$1 ${name==="br_intents"?"AND status='draft' AND fingerprint=''":""}
             ORDER BY expires LIMIT 250 FOR UPDATE SKIP LOCKED) RETURNING 1)`;
       });
       const sum=names.map((_,i)=>`(SELECT count(*) FROM expired${i})`).join("+");

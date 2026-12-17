@@ -59,7 +59,21 @@ export interface RankCard extends RankReference {
   prechatId?: string;
   questions?: string[];
 }
+export type SearchEnd = "expired" | "stopped" | "found";
+export interface SearchStatus {
+  intentId: string;
+  revision: number;
+  longTerm: boolean;
+  expiresAt?: number;
+  status: "matching" | "paused" | "ended";
+  endReason?: SearchEnd;
+}
 export interface RankListing {
+  revision?: number;
+  longTerm?: boolean;
+  endReason?: SearchEnd;
+  closedCount?: number;
+  candidates?: {matchId:string;alias:string;summary:string}[];
   prechat?: PrechatGrant;
   grantVersion?: number;
   managed?: true;
@@ -102,6 +116,8 @@ export interface RecommendationEvidence {
   };
 }
 export interface RankView {
+  searchStatus?: SearchStatus;
+  ended?: RankListing[];
   preChats?: PrechatView[];
   preChat?: PrechatView;
   prechatStatus?: PrechatStatus;
@@ -137,17 +153,20 @@ export interface RankView {
 export type RankAction = {circleId?:string} & (
   | RecommendationFeedbackAction
   | PrechatAction
+  | {kind:"searchHistory"}
+  | {kind:"search";op:"status"|"time"|"continue"|"keep"|"stop"|"found"|"restart"|"cancel";intentId:string;
+      revision?:number;confirmed?:true;expiresAt?:number;longTerm?:boolean;matchId?:string;requestId?:string}
   | {kind:"prechatGrant";intentId:string;version:number;previousRevision?:number;privacy?:RankPrivacy;autonomy:BotRankIntent["autonomy"];prechat?:PrechatGrant;confirmed:true}
   | IntroductionAction
   | {kind:"list";intentId?:string;readOnly?:boolean;weights?:BotRankWeights}
   | {kind:"preview";text:string;personalRef?:PersonalRef;agentId?:string;organization?:true;domain?:BotRankDomain;role?:BotRankRole;previousId?:string;fields?:Record<string,string>;
       constraints?:BotRankConstraint[];preferences?:BotRankPreference[];model?:"local"|"cloud";confirmed?:true;capability?:CapabilityProfile}
-  | {kind:"publish";introduction?:IntroductionGrant;prechat?:PrechatGrant;previousGrantVersion?:number;draftId:string;summary:string;alias?:string;privacy?:RankPrivacy;
+  | {kind:"publish";longTerm?:boolean;previousSearchRevision?:number;previousIntroductionRevision?:number;introduction?:IntroductionGrant;prechat?:PrechatGrant;previousGrantVersion?:number;draftId:string;summary:string;alias?:string;privacy?:RankPrivacy;
       /** Required when replacing a profile-based listing. Use the revision shown to the approving owner. */
       previousRevision?:number;disclosed:string[];expiresAt?:number;autonomy?:BotRankIntent["autonomy"];confirmed:true}
-  | {kind:"suggestion";introduction?:IntroductionGrant;prechat?:PrechatGrant;autonomy?:BotRankIntent["autonomy"];id:string;confirmed:true;decision:"dismiss"|"confirm";fields?:Omit<CollaborationFields,"alias"> & {alias?:string};privacy?:RankPrivacy}
-  | {kind:"pause"|"resume";intentId:string;confirmed:true}
-  | {kind:"withdraw";intentId:string;confirmed:true}
+  | {kind:"suggestion";longTerm?:boolean;expiresAt?:number;introduction?:IntroductionGrant;prechat?:PrechatGrant;autonomy?:BotRankIntent["autonomy"];id:string;confirmed:true;decision:"dismiss"|"confirm";fields?:Omit<CollaborationFields,"alias"> & {alias?:string};privacy?:RankPrivacy}
+  | {kind:"pause"|"resume";revision?:number;intentId:string;confirmed:true}
+  | {kind:"withdraw";revision?:number;intentId:string;confirmed:true}
   | {kind:"consent";enabled:boolean;confirmed:true}
   | {kind:"evidence";matchId:string;recommendationId?:string;sourceId?:string}
   | {kind:"watchPrechat";matchId:string;confirmed:true}

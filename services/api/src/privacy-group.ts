@@ -2,6 +2,7 @@ import { suppressionFilter } from "./botrank/recommendation-rules.js";
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { resolveMatch } from "./botrank/recommend.js";
+import { grantDeadline } from "./botrank/search-deadline.js";
 import { access, denied, digest, stale, table, unavailable } from "./botrank/store.js";
 import { invalid } from "./circle-rules.js";
 import { botRankFor } from "./botrank/service.js";
@@ -105,7 +106,8 @@ export function privacyGroup(store: PlatformStore, owner: string, matchId: strin
       }
       return {status:"joined",version:"",room};
     }
-    if (!store.inbox.enabled || pauseState(db,owner).paused || pauseState(db,peer.owner).paused) {
+    if (!store.inbox.enabled || pauseState(db,owner).paused || pauseState(db,peer.owner).paused ||
+        Math.min(grantDeadline(db,mine.id),grantDeadline(db,peer.id))<=Date.now()) {
       if (input) denied();
       return {status:"unavailable",version:""};
     }

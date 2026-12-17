@@ -497,7 +497,13 @@ async function collabCommand(args: readonly string[], stdinFd: number) {
       retry: "Pass JSON on stdin with --json -. If a reply is lost, check feedbackList and retry the identical request with its original requestId.",
     },
     privacy:"For current identity and separate permissions see collab privacy --help.",
-    actions:["list","preview","suggestion","publish","prechatGrant","prechat","watchPrechat","pause","resume","withdraw","consent","introductions","ask","negotiate","feedback","feedbackList","feedbackSet","feedbackRestore","trace","evidence","favorite","allocate","arrange","sample","agreements","agreement","attest","credentials","revokeAttestation","identity","export","import","revokeExport"],
+    actions:["list","preview","suggestion","publish","search","searchHistory","prechatGrant","prechat","watchPrechat","pause","resume","withdraw","consent","introductions","ask","negotiate","feedback","feedbackList","feedbackSet","feedbackRestore","trace","evidence","favorite","allocate","arrange","sample","agreements","agreement","attest","credentials","revokeAttestation","identity","export","import","revokeExport"],
+    search:{
+      status:{kind:"search",op:"status",intentId:"…"},
+      timing:"Confirm expiresAt (Unix milliseconds) or longTerm=true on publish or suggestion. Use op=time to change only the search deadline.",
+      decisions:"Only the owner can confirm time, continue, keep, stop or found. Supply intentId, the latest revision and confirmed=true. Identify the selected matchId for found.",
+      restart:"Read searchHistory. Use op=restart with intentId, revision, confirmed=true and a stable requestId, then review the draft before publish. Use op=cancel with the draftId as intentId and confirmed=true to discard it. Recheck permissions separately.",
+    },
     prechat:"Read with op=list or op=status and matchId. Owner-only guide, say and handback require matchId, version, stable clientId and confirmed=true. Reuse the same request if the outcome is unknown.",
     retract:{kind:"prechat",op:"retract",matchId:"…",version:1,clientId:"…",confirmed:true,messageId:"…"},
     watchPrechat:"Only the owner may explicitly delegate follow-up for an existing conversation. Supply kind=watchPrechat, matchId and confirmed=true.",
@@ -618,6 +624,7 @@ async function collabCommand(args: readonly string[], stdinFd: number) {
         action === "botrank" && (payload?.kind === "feedbackSet" || payload?.kind === "feedbackRestore")
           ? "Check feedbackList and retry the same request with its original requestId." :
         action === "botrank" && payload?.kind === "introductions" ? "Read introductions with op=list before retrying." :
+        action === "botrank" ? "Check the current listing or search status before retrying an unchanged request." :
         payload ? (regional ? "Check collab region home before retrying." : "Check collab home before repeating this action.") : "Unable to read the collaboration API.", method === "GET");
     }
     if (!response.ok) {

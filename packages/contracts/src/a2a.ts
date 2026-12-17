@@ -370,6 +370,7 @@ export type ReverseMcpToolName =
   | "botrank.feedback"
   | "botrank.ask"
   | "botrank.prechat_status"
+  | "botrank.search_status"
   | "botrank.introductions"
   | "botrank.negotiate"
   | "botrank.arrange"
@@ -449,6 +450,8 @@ export interface CollaborationMcpScope {
     readonly counteroffer?: boolean;
     /** Read status only on these member matches. Never includes transcripts or private instructions. */
     readonly prechatMatchIds?: readonly string[];
+    /** Status and deadline only. Does not grant listing, history or decision access. */
+    readonly searchIntentIds?: readonly string[];
   };
   readonly allowPropose?: boolean;
   /** Only the trusted host can preselect the literal search and destination. */

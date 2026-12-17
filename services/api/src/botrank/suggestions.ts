@@ -5,6 +5,8 @@ import {
 } from "@botcamp/contracts";
 import type { PlatformStore } from "../platform-store.js";
 import { clean, invalid } from "../circle-rules.js";
+import { searchState } from "./search.js";
+import type { IntentRow } from "./store.js";
 import { currentIdentity } from "./privacy-policy.js";
 import { denied, digest, stale, table } from "./store.js";
 
@@ -52,11 +54,14 @@ export function suggestionFor(store: PlatformStore, owner: string, id: string): 
   if (!fields) return;
   if (!row.intent) return {...fields, id, status:row.dismissed ? "dismissed" : "pending"};
   const intentId = String(row.intent);
-  const listing = db.prepare(`SELECT status,expires,summary,alias,json_extract(structured,'$.profileIdentity') AS managed FROM br_intents
+  const listing = db.prepare(`SELECT *,json_extract(structured,'$.profileIdentity') AS managed FROM br_intents
     WHERE id=? AND owner=? AND scope='members' AND fingerprint<>''`).get(intentId, owner);
-  if (!listing || listing.status === "withdrawn" || Number(listing.expires) <= Date.now())
-    return {...fields, id, status:"ended"};
-  return {...fields, id, intentId, summary:String(listing.summary), alias:listing.managed?currentIdentity(db,owner).name:String(listing.alias),
+  if (!listing || listing.status === "withdrawn")return {...fields, id, status:"ended"};
+  const {revision,longTerm,deadline,endReason}=searchState(db,listing as unknown as IntentRow);
+  const times={revision,longTerm,...(longTerm?{}:{expiresAt:deadline})};
+  if (endReason || Number(listing.expires) <= Date.now())
+    return {...fields,id,intentId,...times,status:"ended",endReason:endReason??"expired"};
+  return {...fields, id, intentId,...times, summary:String(listing.summary), alias:listing.managed?currentIdentity(db,owner).name:String(listing.alias),
     status:listing.status === "active" ? "matching" : "paused"};
 }
 

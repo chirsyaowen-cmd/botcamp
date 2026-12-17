@@ -9,11 +9,13 @@ import { automaticConditions } from "./condition-sources.js";
 import { observeMatch, watchState } from "./watch.js";
 import { invalid, keys, label } from "./market-validation.js";
 import { defaultCommunicationBudget, defaultRounds } from "./negotiation.js";
-import { planPrechat, prechatReport, type PrechatDecision, type PrechatInput } from "./prechat-agent.js";
+import { contactStopped, planPrechat, prechatReport, type PrechatDecision, type PrechatInput } from "./prechat-agent.js";
 import { authorizedGrant, getGrant, initGrants } from "./prechat-grant.js";
 import { prechatExpiry } from "./prechat-time.js";
+import { hiddenOpportunity, recommendations, resolveMatch } from "./recommend.js";
+import { selectedCandidate } from "./search-context.js";
+import { grantDeadline } from "./search-deadline.js";
 import { suppressionFilter } from "./recommendation-rules.js";
-import { recommendations, resolveMatch } from "./recommend.js";
 import type { BotRankIndex } from "./retrieval.js";
 import { contactAllowed, isPaused } from "./contact-policy.js";
 import { access, blocked, decode, denied, digest, pairKey, stale, table, unavailable } from "./store.js";
@@ -47,6 +49,12 @@ const other = (side: Side) => side === 0 ? 1 : 0;
 const messageId=(session:string,seq:number)=>"brp_"+digest(session,String(seq));
 type Origin = PrechatMessage & {messageId:string; fields:string[]};
 const nextTurn = 15_000;
+export const farewellText = "感谢你的时间，这次需求已经解决了。希望以后有机会合作。";
+export function claimFarewell(db:DatabaseSync,owner:string,id:string,agent:string,version:number) {
+  return db.prepare(`INSERT INTO br_prechat_receipts(owner,client,fingerprint)
+    VALUES(?,?,?) ON CONFLICT(owner,client) DO NOTHING`)
+    .run(owner,"close:"+id,digest(agent,id,String(version),farewellText)).changes===1;
+}
 // Retrieval intentionally includes recent listings of the right role. Before
 // contacting one, require evidence of the actual subject, even if timing,
 // location or price happens to match. Other details may still be UNKNOWN.
@@ -152,7 +160,8 @@ class Prechats {
     if (this.grouped(c.id) || !hasSharedSubject(this.db,match)) denied();
     const {mine,peer}=match;
     if (mine.id!==first.intent || peer.id!==second.intent || second.owner!==peer.owner) denied();
-    if (automaticAt!==undefined && this.withheld(match,automaticAt,c.queuedAt??(c.due??automaticAt)-nextTurn)) {
+    if (automaticAt!==undefined && (this.withheld(match,automaticAt,c.queuedAt??(c.due??automaticAt)-nextTurn) ||
+      hiddenOpportunity(this.db,mine,peer,c.id))) {
       // Cancel internal work without moving either inbox or invalidating
       // the version held by someone writing a manual reply.
       c.due=null;
@@ -165,6 +174,10 @@ class Prechats {
       if (!g) denied();
       return g;
     });
+    const [a,b]=grants;
+    if (!a || !b || this.store.isBlockedEitherDirection(a.agentId,second.owner) ||
+        this.store.isBlockedEitherDirection(b.agentId,first.owner) ||
+        this.store.isBlockedEitherDirection(a.agentId,b.agentId)) denied();
     return grants;
   }
 
@@ -228,7 +241,8 @@ class Prechats {
       const remote = authorizedGrant(this.store,peer.id,peer.owner);
       if (!remote || mine.id!==result.intentId) continue;
       if (this.withheld(match,now)) continue;
-      const expires=Math.min(prechatExpiry(now,mine.summary+" "+(local.prechat.facts.schedule??""),mine.expires),
+      const expires=Math.min(grantDeadline(this.db,mine.id),grantDeadline(this.db,peer.id),
+        prechatExpiry(now,mine.summary+" "+(local.prechat.facts.schedule??""),mine.expires),
         prechatExpiry(now,peer.summary+" "+(remote.prechat.facts.schedule??""),peer.expires));
       if (expires<=now) continue;
       if (existing) {
@@ -440,6 +454,56 @@ class Prechats {
     c.queuedAt=now;
   }
 
+  // The owner has confirmed a specific match. Run inside the same transaction
+  // as the version check and retirement of the listing, while both grants can
+  // still be verified. No asynchronous work can send a belated farewell.
+  resolveSearch(owner: string, intentId: string, selectedMatchId: string) {
+    const selected=selectedCandidate(this.store,owner,intentId,label(selectedMatchId,128));
+    const rows=this.db.prepare(`SELECT id FROM br_prechats WHERE state='open' AND
+      ((first_intent=? AND first_owner=?) OR (second_intent=? AND second_owner=?)) ORDER BY id`)
+      .all(intentId,owner,intentId,owner);
+    let sent=0;
+    for (const row of rows) {
+      const c=this.read(String(row.id));
+      if (c.state!=="open") continue;
+      if (c.expires<=Date.now()) {
+        this.expire(c);
+        continue;
+      }
+      const side=c.parties[0].owner===owner ? 0 : 1;
+      if (c.parties[side].intent!==intentId || c.parties[side].owner!==owner) denied();
+      if (c.parties[other(side)].owner!==selected.owner && this.farewell(c,side)) sent++;
+      c.state="closed";
+      c.due=null;
+      this.save(c); // Fences a leased turn, even if no message was permitted.
+    }
+    return sent;
+  }
+
+  private farewell(c: Session, side: Side) {
+    const text=farewellText;
+    const bytes=Buffer.byteLength(text);
+    if (c.parties.some(p=>p.human) || c.rounds>=defaultRounds || c.bytes+bytes>defaultCommunicationBudget) return false;
+    const history=this.messages(c,side);
+    // An unsent opener is not a conversation. Do not initiate contact just
+    // to say goodbye, or override a participant's request to stop.
+    if (!history.some(m=>!m.retracted) || contactStopped(history,this.notes(c,side)) ||
+        contactStopped(history,this.notes(c,other(side)))) return false;
+    let grant;
+    try { grant=this.credentials(c,Date.now())?.[side]; }
+    catch (error) {
+      if (error instanceof BotCampApiError) return false;
+      throw error;
+    }
+    const now=Date.now();
+    if (!grant || c.expires<=now) return false;
+    if (!claimFarewell(this.db,c.parties[side].owner,c.id,grant.agentId,c.version)) return false;
+    this.append(c,side,"agent",text,now);
+    c.bytes+=bytes;
+    c.rounds++;
+    return true;
+  }
+
   private expire(c: Session) {
     delete c.held;
     const last=this.db.prepare("SELECT 1 FROM br_prechat_messages WHERE session=? LIMIT 1").get(c.id);
@@ -481,6 +545,7 @@ class Prechats {
     keys(a,["kind","op","confirmed","matchId","clientId","version",
       ...(a.op==="handback"?[]:[a.op==="retract"?"messageId":"text"])]);
     const client=label(a.clientId,128);
+    if (client.startsWith("close:")) invalid("请使用新的发送编号。");
     const text=a.op==="handback" ? "" : a.op==="retract" ? label(a.messageId,128) : label(a.text,1000);
     const hash=digest(c.id,a.op,text,String(a.version));
     const receipt=this.db.prepare("SELECT fingerprint FROM br_prechat_receipts WHERE owner=? AND client=?").get(owner,client);

@@ -289,6 +289,16 @@ it("rejects a queued profile question across pause and recovery until freshly au
   expect(read().messages.length).toBeGreaterThan(before.messages.length);
 });
 
+it("requires fresh consent when editing an alias after a group grant was revoked elsewhere", async()=>{
+  const {a}=setup();
+  const previousId=await a.publish(auto);
+  const {draftId}=await a.send({kind:"preview",text:"New text",domain:"custom",role:"buddy",previousId});
+  await a.edit(previousId,{...auto,autoGroup:false});
+  await expect(a.send({kind:"publish",draftId,summary:"New text",alias:"another",disclosed:[],
+    introduction:auto,confirmed:true,previousIntroductionRevision:1})).rejects.toMatchObject({httpStatus:409});
+  expect((await a.act()).grants[previousId]?.autoGroup).toBe(false);
+});
+
 it("does not turn a withdrawn recommendation into a prompt or a group, keeping the owner's history",async()=>{
   const {a,b}=setup();
   const first=await a.publish(grant);

@@ -4,6 +4,7 @@ import type { PlatformStore } from "../platform-store.js";
 import { isPaused } from "./contact-policy.js";
 import { specialistEngine } from "../specialist-execution.js";
 import { invalid, keys, label } from "./market-validation.js";
+import { grantDeadline } from "./search-deadline.js";
 import { denied, publicFacts, stale, type IntentRow } from "./store.js";
 
 interface Grant {
@@ -40,7 +41,7 @@ export function getGrant(db: DatabaseSync, intentId: string): Grant | undefined 
 export function authorizedGrant(store: PlatformStore, intentId: string, owner: string): Grant | undefined {
   const db = store.getDatabaseHandle();
   const grant = getGrant(db,intentId);
-  if (!grant || store.projectReviews.main(owner)?.actor_id !== grant.agentId) return;
+  if (!grant || grantDeadline(db,intentId)<=Date.now() || store.projectReviews.main(owner)?.actor_id !== grant.agentId) return;
   if (isPaused(db,owner) || store.isBlockedEitherDirection(owner,grant.agentId)) return;
   const consent=db.prepare(`SELECT json_extract(i.structured,'$.profileIdentity') AS managed,p.chat
     FROM br_intents i LEFT JOIN br_privacy p ON p.intent=i.id WHERE i.id=? AND i.owner=?`).get(intentId,owner);
@@ -60,8 +61,8 @@ export function projectGrants(db: DatabaseSync, owner: string, items: RankListin
     const row = grants.get(item.intentId);
     item.grantVersion = row?.version ?? 0;
     if (row) {
-      item.autonomy = row.autonomy;
-      if (row.autonomy !== "none") item.prechat = JSON.parse(row.grant_json) as PrechatGrant;
+      item.autonomy = grantDeadline(db,item.intentId)<=Date.now() ? "none" : row.autonomy;
+      if (item.autonomy !== "none") item.prechat = JSON.parse(row.grant_json) as PrechatGrant;
     }
   }
 }

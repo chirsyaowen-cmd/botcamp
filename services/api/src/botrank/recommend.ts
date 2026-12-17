@@ -47,9 +47,12 @@ function conflicts(activity:string|undefined,peer:IntentRow) {
 
 // Starting a new approach requires a fresh check. Reading an existing
 // negotiation only requires resolveMatch's original, bilateral access checks.
-export function assertAllowed(db:DatabaseSync,mine:IntentRow,peer:IntentRow,since?:number,now=Date.now()) {
+function excludedByRule(db:DatabaseSync,mine:IntentRow,peer:IntentRow,since?:number,now=Date.now()) {
   const direction=directionFor(mine,db);
-  if(suppressionFilter(db,mine.owner,now,since)(peer.owner,direction?.key) || conflicts(explicitActivity(direction),peer))unavailable();
+  return suppressionFilter(db,mine.owner,now,since)(peer.owner,direction?.key) || conflicts(explicitActivity(direction),peer);
+}
+export function assertAllowed(db:DatabaseSync,mine:IntentRow,peer:IntentRow,since?:number,now=Date.now()) {
+  if(excludedByRule(db,mine,peer,since,now))unavailable();
 }
 export function resolveMatch(db:DatabaseSync,owner:string,g:Access,id:string) {
   const rows=db.prepare(`SELECT i.* FROM br_matches m JOIN br_intents i ON i.id IN (m.a,m.b)
@@ -90,6 +93,44 @@ export function subjectFor(candidate:BotRankIntent,person:string,listing:string,
 export function taskFor(supplier:BotRankIntent) {
   return supplier.domain==="agent"?String(supplier.facts.capability??"").slice(0,96):"";
 }
+// A text edit replaces the listing id, but it does not create a new
+// opportunity or clear feedback. A fresh search has no prior lineage.
+export function opportunityKey(db:DatabaseSync,matchId:string) {
+  const pair=db.prepare(`SELECT COALESCE(l.root,m.a) AS a,COALESCE(r.root,m.b) AS b
+    FROM br_matches m LEFT JOIN br_prechat_revisions l ON l.intent=m.a
+    LEFT JOIN br_prechat_revisions r ON r.intent=m.b WHERE m.id=? AND m.scope='members'`).get(matchId);
+  return pair?pairKey("members",String(pair.a),String(pair.b)):matchId;
+}
+
+function hiddenEarlier(db:DatabaseSync,mine:IntentRow,peer:IntentRow) {
+  if(mine.scope!=="members" || (!mine.previous && !peer.previous))return false;
+  const root=db.prepare("SELECT root FROM br_prechat_revisions WHERE intent=?");
+  const a=String(root.get(mine.id)?.root??mine.id),b=String(root.get(peer.id)?.root??peer.id);
+  const last=db.prepare(`SELECT e.kind,e.at FROM botrank_events e
+    JOIN botrank_recommendations r ON r.id=e.recommendation
+    LEFT JOIN br_prechat_revisions u ON u.intent=r.intent
+    LEFT JOIN br_prechat_revisions v ON v.intent=r.candidate
+    WHERE e.viewer=? AND e.scope='members' AND e.source='human' AND e.kind<>'viewed'
+    AND COALESCE(u.root,r.intent)=? AND COALESCE(v.root,r.candidate)=?
+    ORDER BY e.at DESC,e.rowid DESC LIMIT 1`);
+  return [last.get(mine.owner,a,b),last.get(peer.owner,b,a)].some(event=>
+    event?.kind==="mismatch" || (event?.kind==="later" && Date.now()-Number(event.at)<7*86_400_000));
+}
+
+// Feedback can change after the sweep, even after delivery. Consult both
+// parties again without producing a new exposure.
+export function hiddenOpportunity(db:DatabaseSync,mine:IntentRow,peer:IntentRow,matchId:string) {
+  return excludedByRule(db,mine,peer) || hiddenFeedback(db,mine,peer,matchId);
+}
+export function hiddenFeedback(db:DatabaseSync,mine:IntentRow,peer:IntentRow,matchId:string) {
+  const a=decode(mine), b=decode(peer), scope=mine.scope;
+  const context={scope,matchId,domain:a.domain,task:taskFor(a.role==="supply"?a:b)};
+  return hiddenEarlier(db,mine,peer) || learning(db).signals([
+    {...context,viewerId:mine.owner,...subjectFor(b,peer.owner,peer.id,scope)},
+    {...context,viewerId:peer.owner,...subjectFor(a,mine.owner,mine.id,scope)},
+  ]).some(s=>s.hidden);
+}
+
 function planFor(card:RankCard,mine:BotRankIntent,reliability?:number):BotRankPlan {
   const p=card.facts.unit_price??card.facts.call_cost;
   const amount=card.facts.price_basis==="total" ? 1 : mine.facts.quantity??1;
@@ -147,14 +188,21 @@ function visibleCandidates(db:DatabaseSync, owner:string, grant:Access, ids:stri
   return new Map(rows.map(row=>[row.id,row]));
 }
 
+// Private digest links and visible cards use the same stable pair. Recording a
+// pair alone neither exposes a card nor starts a conversation.
+export function savePairs(db:DatabaseSync,id:string,scope:string,local:{row:IntentRow;card:RankCard}[]) {
+  if(!local.length)return;
+  db.prepare("INSERT OR IGNORE INTO br_matches(id,scope,a,b) VALUES "+
+    local.map(()=>"(?,?,?,?)").join(",")).run(...local.flatMap(({row,card})=>[card.matchId,scope,...[id,row.id].sort()]));
+}
+
 // One insert per relation and one inbox read for the final page. Preserve
 // existing negotiations and deduplicate questions using their primary keys.
 function saveMatches(db: DatabaseSync, owner:string, id:string, scope:string,
   slate: {row:IntentRow;card:RankCard}[]) {
   const local=slate.filter(item=>!item.card.external);
   if(!local.length)return;
-  db.prepare("INSERT OR IGNORE INTO br_matches(id,scope,a,b) VALUES "+
-    local.map(()=>"(?,?,?,?)").join(",")).run(...local.flatMap(({row,card})=>[card.matchId,scope,...[id,row.id].sort()]));
+  savePairs(db,id,scope,local);
   for(const {row,card} of local){
     if(card.status!=="UNKNOWN")continue;
     const token=contactToken(db,card.matchId,owner,row.owner);
@@ -184,20 +232,14 @@ export function clarifyPublished(db:DatabaseSync, owner:string, grant:Access, ca
   }
 }
 
-export function recommendations(db:DatabaseSync,index:BotRankIndex,owner:string,g:Access,
-  selected?:string,weights?:BotRankWeights,filter?:(row:IntentRow)=>boolean):RankView {
-  const now=Date.now(),ledger=learning(db),scope=g.scope,requestId=randomUUID();
-  const intents=(db.prepare(`SELECT * FROM br_intents WHERE owner=? AND scope=? AND version=? AND status='active'
-    AND expires>? ORDER BY created DESC,rowid DESC LIMIT 100`).all(owner,scope,g.version,now) as unknown as IntentRow[]).map(project);
-  const id=selected??intents[0]?.intentId;
-  const out:RankView={intents,cards:[],learning:ledger.consent(owner,scope)};
-  if(!id || g.policy?.autoMatch===false)return out;
-  const me=active(db,owner,g,id);
-  const mine=decode(me);
+// Compute a slate without writing questions, recommendation exposures or
+// messages. Background matching and visible results use identical policies.
+export function candidateSlate(db:DatabaseSync,index:BotRankIndex,me:IntentRow,g:Access,now:number,
+  filter?:(row:IntentRow)=>boolean,out?:RankView) {
+  const {id,owner}=me,scope=g.scope,ledger=learning(db),mine=decode(me);
   const direction=directionFor(me,db);
   const activity=explicitActivity(direction);
   const suppressed=suppressionFilter(db,owner,now);
-  out.intentId=id;
   const candidates=new Map(index.search(indexDocument(me),160,now).map(h=>[h.id,h.score]));
   const pinned=db.prepare(`SELECT m.id,m.a,m.b,m.negotiation FROM br_matches m WHERE
     (a=? OR b=?) AND (negotiation IS NOT NULL OR EXISTS (SELECT 1 FROM br_questions q WHERE q.match_id=m.id))
@@ -248,7 +290,7 @@ export function recommendations(db:DatabaseSync,index:BotRankIndex,owner:string,
   const rescore=ledger.makeRescorer(owner,scope);
   const scored=compatible.flatMap(({row,similarity,external,other,ctx,matchId},position)=>{
     const left=signals[2*position],right=signals[2*position+1];
-    if(!left || !right || ((left.hidden || right.hidden) && !opened.has(row.id)))return [];
+    if(!left || !right || ((left.hidden || right.hidden || (!external && hiddenEarlier(db,me,row))) && !opened.has(row.id)))return [];
     const pair=rankPair(mine,other,{now,left,right,similarity,...(g.policy?.botRank?.strategy?{strategy:g.policy.botRank.strategy}:{})});
     if(pair.status==="VIOLATED")return [];
     const features={base:pair.score,similarity,affinity:left.affinity,preference:left.preference,reputation:left.reputation,
@@ -293,14 +335,36 @@ export function recommendations(db:DatabaseSync,index:BotRankIndex,owner:string,
   const excluded=suppressionFilter(db,owner,Date.now());
   const eligible=scored.filter(({row,card})=>{
     if(card.external || (!excluded(row.owner,direction?.key) && !conflicts(activity,row)))return true;
-    if(card.negotiationId)(out.history??=[]).push(card);
+    if(out && card.negotiationId)(out.history??=[]).push(card);
     return false;
   });
   const seen=new Set<string>();
-  const slate=eligible.filter(c=>{
+  return eligible.filter(c=>{
     if(seen.has(c.row.owner)&&!c.card.negotiationId)return false;
     seen.add(c.row.owner);return true;
   }).slice(0,24);
+}
+
+export function recommendations(db:DatabaseSync,index:BotRankIndex,owner:string,g:Access,
+  selected?:string,weights?:BotRankWeights,filter?:(row:IntentRow)=>boolean):RankView {
+  // A filtered slate is an internal grant recheck at introduction/resumption,
+  // never a user impression. Contact still requires the caller's own recheck.
+  if(filter && selected){
+    const me=active(db,owner,g,selected);
+    const slate=candidateSlate(db,index,me,g,Date.now(),filter);
+    savePairs(db,selected,g.scope,slate);
+    return {intentId:selected,intents:[],cards:slate.map(c=>c.card)};
+  }
+  const now=Date.now(),ledger=learning(db),scope=g.scope,requestId=randomUUID();
+  const intents=(db.prepare(`SELECT * FROM br_intents WHERE owner=? AND scope=? AND version=? AND status='active'
+    AND expires>? ORDER BY created DESC,rowid DESC LIMIT 100`).all(owner,scope,g.version,now) as unknown as IntentRow[]).map(project);
+  const id=selected??intents[0]?.intentId;
+  const out:RankView={intents,cards:[],learning:ledger.consent(owner,scope)};
+  if(!id || g.policy?.autoMatch===false)return out;
+  const me=active(db,owner,g,id);
+  const mine=decode(me);
+  out.intentId=id;
+  const slate=candidateSlate(db,index,me,g,now,undefined,out);
   const ordered=ledger.explore(owner,scope,requestId,slate,r=>r.score,r=>r.status);
   saveMatches(db,owner,id,scope,ordered.map(item=>item.row));
   const references=ledger.recordRecommendations(ordered.map(({row:item,propensity},position)=>{

@@ -251,6 +251,8 @@ const rankTools: readonly ReverseMcpToolDescriptor[] = [
     inputSchema:{type:"object",required:["op"],additionalProperties:false,properties:{op:{enum:["list","advance"]},intentId:{type:"string",minLength:1}}}},
   {name:"botrank.prechat_status",description:"Read progress and handoff status for an explicitly delegated member match. No messages or private instructions.",
     inputSchema:{type:"object",required:["matchId"],additionalProperties:false,properties:{matchId:{type:"string",minLength:1}}}},
+  {name:"botrank.search_status",description:"Read the status and deadline of one delegated search. Only the owner may change the deadline, end a search or start another.",
+    inputSchema:{type:"object",required:["intentId"],additionalProperties:false,properties:{intentId:{type:"string",minLength:1,maxLength:128}}}},
   {name:"botrank.negotiate",description:"View negotiation or send one pre-approved tentative alternative.",
     inputSchema:{type:"object",required:["matchId","op"],additionalProperties:false,properties:{circleId:{type:"string"},matchId:{type:"string"},op:{enum:["view","delegate"]},version:{type:"integer"}}}},
   {name:"botrank.arrange",description:"Propose participants from current matches without reserving resources.",
@@ -861,6 +863,7 @@ class CollaborationTools {
         ...(scope.botrank.evidence ? {evidence:{...scope.botrank.evidence}} : {}),
         members:scope.botrank.members===true,circleIds:[...(scope.botrank.circleIds??[])],
         prechatMatchIds:[...(scope.botrank.prechatMatchIds??[])],
+        searchIntentIds:Array.isArray(scope.botrank.searchIntentIds)?[...scope.botrank.searchIntentIds]:[],
         introductions:scope.botrank.introductions===true,
         feedback:scope.botrank.feedback===true,clarify:scope.botrank.clarify===true,counteroffer:scope.botrank.counteroffer===true,
       }}:{}),
@@ -928,6 +931,7 @@ class CollaborationTools {
       t.name === "personal.sync" ? !!personal?.syncWriteKey : personal?.drafts));
     const rank=this.#scope.botrank;
     if (rank) tools.push(...rankTools.filter(t => {
+      if (t.name === "botrank.search_status") return !!rank.searchIntentIds?.length;
       if (t.name === "botrank.evidence") return !!rank.evidence;
       if (t.name === "botrank.prechat_status") return rank.members && rank.prechatMatchIds?.length;
       if (t.name === "botrank.introductions") return rank.members && rank.introductions;
@@ -1003,6 +1007,16 @@ class CollaborationTools {
     checkCollaborationArguments(input);
     const {tool_name,arguments:args}=input;
     const scope=this.#scope.botrank;
+    if(tool_name==="botrank.search_status"){
+      const id=args.intentId;
+      if(typeof id!=="string" || !id || id!==id.trim() || !scope?.searchIntentIds?.includes(id))
+        throw new ReverseMcpError("Search outside the delegation.",403,"FORBIDDEN_RESOURCE_DOMAIN");
+      const result=await this.#request("/v1/platform/botrank/assistant",{kind:"search",op:"status",intentId:id}) as RankView;
+      if(result.circleId!==undefined || result.searchStatus?.intentId!==id)throw humanOnly();
+      const {intentId,revision,status,longTerm,expiresAt,endReason}=result.searchStatus;
+      return {ok:true,tool_name,trace_id:"trc_"+randomUUID(),
+        data:{searchStatus:{intentId,revision,status,longTerm,expiresAt,endReason}}};
+    }
     if (tool_name === "botrank.evidence") {
       const selection = scope?.evidence;
       const {sourceId} = args;

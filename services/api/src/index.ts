@@ -6,6 +6,7 @@ import { tickMobileNotifications, stopMobileNotifications } from "./mobile-notif
 import {PostgresTasks} from "./storage/pg-async.js";
 import {sweepPrechats} from "./botrank/prechat.js";
 import {botRankFor} from "./botrank/service.js";
+import {table} from "./botrank/store.js";
 import {sweepMemorySync} from "./botrank/memory-sync.js";
 import {isPostgres} from "./storage/postgres.js";
 import {postgresSize} from "./storage/pg-runtime.js";
@@ -2628,6 +2629,8 @@ export class BotCampApiGateway {
     collaborationFor(this.platformStore).advanceDue();
     tickMobileNotifications(this.platformStore);
     sweepMemorySync(this.platformStore.getDatabaseHandle(),nowMs);
+    // Upgrade existing SQLite conversations before reading their grant deadlines.
+    if (table(this.platformStore.getDatabaseHandle(), "br_intents")) botRankFor(this.platformStore);
     // The host enables its inbox immediately after constructing the gateway.
     // Resolve the selected main agent only after that synchronous setup. A
     // lone, unselected runner would otherwise invalidate the built-in grant.
@@ -2653,6 +2656,11 @@ export class BotCampApiGateway {
       const legacy = await this.botOrchestrator.runDueSchedulesWithMemoryPulses(nowMs);
       const failures: unknown[] = [];
       const now = nowMs ?? Date.now();
+      try {
+        if (table(this.platformStore.getDatabaseHandle(), "br_intents")) {
+          botRankFor(this.platformStore).sweep(now);
+        }
+      } catch (error) { failures.push(error); }
       // Deliver due reminders before waiting for a model or a paired device.
       const notices = this.deliverDueNotices(now, failures);
       if (this.platformStore.inbox.enabled) {

@@ -123,6 +123,15 @@ interface Choice {
   text: string;
 }
 
+export function contactStopped(history: PrechatMessage[], guidance: string[]) {
+  const stop = /(?:停止|暂停|暂缓|结束|别|不(?:要|用|必|需要|能|许|希望)?)(?:再|你|帮我|替我|继续|自动|给对方|给我|主动|被){0,4}(?:预聊|代聊|聊|回复|回话|答复|发言|发消息|发信息|联系|追问|打扰|回了|回对方)|先停一下/u;
+  const decline = /拒绝|不同意|不接受|不考虑|不(?:再|想|愿意|打算|需要)?(?:继续)?合作|不用了|谢绝|终止合作/u;
+  // Inspect all human replies, including a refusal followed by another
+  // message before the worker could observe the first one.
+  return history.some(m=>m.source==="human" && (stop.test(normal(m.text)) || decline.test(normal(m.text)))) ||
+    guidance.some(s=>stop.test(s.normalize("NFKC").replace(/[\s\p{Cf}]/gu,"")));
+}
+
 function choicesFor(input: PrechatInput): Choice[] {
   const {history, grant, guidance} = input;
   const {mine, peer, pending, prices} = progress(history);
@@ -132,12 +141,7 @@ function choicesFor(input: PrechatInput): Choice[] {
   const safe = (value:string) => safePrechatText(value,topics.includes("budget"));
   const last = history.at(-1);
   if (last?.source === "human" && /联系方式|电话|微信|隐私|底价|接受合作|付款|转账|签约|下单|发帖|建群|拉群|别再联系|不要联系|不考虑|拒绝合作|停止预聊/u.test(last.text)) return options;
-  const stop = /(?:停止|暂停|暂缓|结束|别|不(?:要|用|必|需要|能|许|希望)?)(?:再|你|帮我|替我|继续|自动|给对方|给我|主动|被){0,4}(?:预聊|代聊|聊|回复|回话|答复|发言|发消息|发信息|联系|追问|打扰|回了|回对方)|先停一下/u;
-  const decline = /拒绝|不同意|不接受|不考虑|不(?:再|想|愿意|打算|需要)?(?:继续)?合作|不用了|谢绝|终止合作/u;
-  // Inspect all human replies, including a refusal followed by another
-  // message before the worker could observe the first one.
-  if (history.some(m=>m.source==="human" && (stop.test(normal(m.text)) || decline.test(normal(m.text))))) return options;
-  if (guidance.some(s=>stop.test(s.normalize("NFKC").replace(/[\s\p{Cf}]/gu,"")))) return options;
+  if (contactStopped(history,guidance)) return options;
 
   // An already-sent topic can have a new owner-approved value. Never let
   // a trial alternative masquerade as a change to the primary scope.

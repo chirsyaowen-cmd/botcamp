@@ -178,14 +178,14 @@ async function commits(repo:string,since:number,now:number) {
 function opportunities(store:PlatformStore,owner:string,since:number,now:number) {
   const db=store.getDatabaseHandle();
   const main=store.projectReviews.main(owner)?.actor_id ?? denied("主 Agent 不可用。");
-  const items=db.prepare(`SELECT i.source,i.version,i.created FROM im_notice_items i
-    JOIN br_matches m ON i.source='match:'||m.id
+  const items=db.prepare(`SELECT i.source,i.room,i.version,i.created FROM im_notice_items i
+    JOIN br_matches m ON m.id=COALESCE(NULLIF(i.room,''),substr(i.source,7))
     WHERE i.owner=? AND i.main=? AND i.kind='match' AND i.state IN ('open','sent') AND i.created>? AND i.created<=?
       AND m.negotiation IS NULL ORDER BY i.created DESC, i.source`).all(owner,main,since,now);
   const list:{key:string,text:string,done:boolean}[]=[];
   for(const row of items){
     const match=store.notices.matchForNotice(owner,{
-      source:String(row["source"]),version:String(row["version"]),created:Number(row["created"]),
+      source:String(row["source"]),room:String(row["room"]??""),version:String(row["version"]),created:Number(row["created"]),
     });
     if(!match)continue;
     list.push({key:match.id,text:match.alias+" · "+match.summary,done:false});

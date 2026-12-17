@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import type { IntroductionGrant } from "@botcamp/contracts";
 import { digest, stale, type IntentRow } from "./store.js";
+import { grantDeadline } from "./search-deadline.js";
 import { canonicalJson } from "../a2a/a2a-schema.js";
 
 export function initContactPolicy(db:DatabaseSync) {
@@ -28,12 +29,14 @@ function permitted(grant:IntroductionGrant) {
 }
 
 export function grantedPrechat(db:DatabaseSync, intent:IntentRow):boolean|undefined {
+  if (grantDeadline(db,intent.id)<=Date.now()) return false;
   const grant=grantFor(db,intent);
   return grant && permitted(grant);
 }
 
 export function contactAllowed(db:DatabaseSync, mine:IntentRow, peer:IntentRow):boolean {
   if(isPaused(db,mine.owner) || isPaused(db,peer.owner))return false;
+  if(Math.min(grantDeadline(db,mine.id),grantDeadline(db,peer.id))<=Date.now())return false;
   const a=grantFor(db,mine),b=grantFor(db,peer);
   if(!a && !b)return true;
   return !!(a && b && a.topic===b.topic && permitted(a) && permitted(b));

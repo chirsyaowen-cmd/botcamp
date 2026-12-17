@@ -102,6 +102,17 @@ export function migrate(db:DatabaseSync) {
       expires INTEGER NOT NULL,structured TEXT NOT NULL,alias TEXT NOT NULL DEFAULT '',summary TEXT NOT NULL DEFAULT '',
       disclosed TEXT NOT NULL DEFAULT '[]',capability TEXT NOT NULL DEFAULT '',previous TEXT NOT NULL DEFAULT '',
       form TEXT NOT NULL DEFAULT '{}',fingerprint TEXT NOT NULL DEFAULT '',created INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS br_searches(
+      intent TEXT PRIMARY KEY REFERENCES br_intents(id) ON DELETE CASCADE,
+      revision INTEGER NOT NULL DEFAULT 1, long_term INTEGER NOT NULL DEFAULT 0,
+      deadline INTEGER NOT NULL, grant_until INTEGER NOT NULL, last_decision INTEGER NOT NULL,
+      keep_deadline INTEGER NOT NULL DEFAULT 0, end_reason TEXT NOT NULL DEFAULT '',
+      selected_match TEXT NOT NULL DEFAULT '', closed_count INTEGER NOT NULL DEFAULT 0,
+      versioned INTEGER NOT NULL DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS br_search_restarts(
+      owner TEXT NOT NULL, request_id TEXT NOT NULL, original TEXT NOT NULL REFERENCES br_intents(id) ON DELETE CASCADE,
+      draft TEXT NOT NULL UNIQUE, PRIMARY KEY(owner,request_id));
+    CREATE INDEX IF NOT EXISTS br_restart_origin ON br_search_restarts(original);
     CREATE TABLE IF NOT EXISTS br_personal(
       id TEXT PRIMARY KEY,owner TEXT NOT NULL REFERENCES platform_actors(actor_id) ON DELETE CASCADE,
       version INTEGER NOT NULL,updated INTEGER NOT NULL,expires INTEGER NOT NULL,
@@ -178,6 +189,9 @@ export function onWithdrawal(db: DatabaseSync, handler: (intentId: string) => vo
   withdrawalHandlers.set(db, handler);
 }
 export function withdraw(db:DatabaseSync,index:BotRankIndex,row:IntentRow) {
+  // Unconfirmed copies remain subject to withdrawal of their source.
+  db.prepare(`DELETE FROM br_intents WHERE status='draft' AND fingerprint='' AND id IN
+    (SELECT draft FROM br_search_restarts WHERE original=?)`).run(row.id);
   stopUnsigned(db,row.id);
   if (row.scope === "members") withdrawalHandlers.get(db)?.(row.id);
   index.remove("rank:"+row.scope,row.id);

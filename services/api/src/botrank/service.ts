@@ -1,3 +1,6 @@
+import { beginSearch, changePause, checkRevision, clearExpiredGrants, decideSearch, expireSearches,
+  projectSearches, searchHistory, searchStatus, searchWindow } from "./search.js";
+import { sweepSearches } from "./search-sweep.js";
 import { Introductions } from "./introductions.js";
 import { contactAllowed, contactToken, grantedPrechat, initContactPolicy, isPaused, takenOver } from "./contact-policy.js";
 import { recommendationEvidence } from "./evidence.js";
@@ -97,6 +100,7 @@ export class BotRankService {
     // Create the schema outside any request that might roll back.
     prechats(store);
     onWithdrawal(this.db, id => {
+      this.introductions.stopIntent(id);
       if (clearGrant(this.db, id)) prechats(this.store).changed(id, "revoked");
     });
     initRankPolicies(this.db);
@@ -105,6 +109,10 @@ export class BotRankService {
     this.talks=new BotRankNegotiations(this.db);
     initContactPolicy(this.db);
     this.introductions=new Introductions(store,this.index,this.talks);
+  }
+
+  sweep(now:number) {
+    return sweepSearches(this.store,this.index,now);
   }
 
   preference(owner:string,main:string,input:string,clientId:string) {
@@ -145,6 +153,12 @@ export class BotRankService {
   async request(owner:string,input:unknown,sessionCheck:()=>boolean=()=>true,delegated=false):Promise<RankView> {
     if(!input || typeof input!=="object" || Array.isArray(input) || JSON.stringify(input).length>256_000)invalid("无效的匹配请求。");
     const a=input as RankAction;
+    if(a.kind==="search" && a.op==="status"){
+      if(!sessionCheck() || a.circleId!==undefined)denied();
+      keys(a,["kind","op","intentId"]);
+      const id=clean(a.intentId,128,"意图"),g=access(this.db,owner);
+      return atomic(this.db,()=>rankContext(this.db,owner,g.scope,()=>searchStatus(this.store,owner,id)));
+    }
     const write=!["evidence","list","feedback","trace","identity","withdraw","consent","revokeExport","allocate","arrange"].includes(a.kind);
     if(delegated && !["introductions","evidence","list","preview","ask","feedback","negotiate","allocate","arrange"].includes(a.kind)
       && !(a.kind==="prechat" && a.op==="status"))denied();
@@ -212,7 +226,7 @@ export class BotRankService {
           atomic(this.db,()=>rankContext(this.db,owner,g.scope,()=>{
             if(source!==undefined)matchingSource(this.db,owner,source,g.circle,true);
             if(a.previousId)active(this.db,owner,g,a.previousId);
-            this.db.prepare("DELETE FROM br_intents WHERE status='draft' AND (expires<=? OR id IN (SELECT id FROM br_intents WHERE owner=? AND status='draft' AND fingerprint='' ORDER BY created DESC LIMIT -1 OFFSET 19))").run(now,owner);
+            this.db.prepare("DELETE FROM br_intents WHERE status='draft' AND fingerprint='' AND (expires<=? OR id IN (SELECT id FROM br_intents WHERE owner=? AND status='draft' AND fingerprint='' ORDER BY created DESC LIMIT -1 OFFSET 19))").run(now,owner);
             this.db.prepare(`INSERT INTO br_intents(id,owner,scope,version,status,expires,structured,capability,previous,form,created)
               VALUES(?,?,?,?,'draft',?,?,?,?,?,?)`).run(draftId,owner,g.scope,g.version,now+30*60_000,JSON.stringify(draft),
               cap?JSON.stringify(cap):"",a.previousId??"",JSON.stringify(a.fields??{}),now);
@@ -226,6 +240,10 @@ export class BotRankService {
         const work=()=>{
           if(!sessionCheck() || access(this.db,owner,g.circle,write).version!==g.version)denied();
           return rankContext(this.db,owner,g.scope,()=>{
+            if(!delegated && g.scope==="members" && (a.kind==="searchHistory"||a.kind==="introductions"||a.kind==="prechatGrant"||a.kind==="list")){
+              clearExpiredGrants(this.store,Date.now(),owner);
+              if(a.kind==="searchHistory")expireSearches(this.store,this.index,Date.now(),owner);
+            }
             const view=this.execute(owner,g,a,delegated);
             if(!delegated && a.kind==="list"){
               const paused=this.db.prepare(`SELECT * FROM br_intents WHERE owner=? AND scope=? AND version=?
@@ -234,7 +252,9 @@ export class BotRankService {
               if(paused.length)view.paused=paused.map(project);
             }
             if(!delegated && g.scope==="members"){
-              projectGrants(this.db,owner,[...view.intents,...view.paused??[]]);
+              const listings=[...view.intents,...view.paused??[]];
+              projectSearches(this.db,listings);
+              projectGrants(this.db,owner,listings);
               if(view.cards.length && ["list","publish","suggestion","prechatGrant","resume"].includes(a.kind))
                 prechats(this.store).discover(owner,view,undefined,Date.now(),a.kind==="list" && a.readOnly===true);
             }
@@ -244,7 +264,7 @@ export class BotRankService {
         const introducing=a.kind==="introductions" ||
           ((a.kind==="publish" || a.kind==="suggestion") && a.introduction!==undefined);
         if(introducing && g.circle)denied();
-        result=introducing || a.kind==="prechat" || a.kind==="prechatGrant"
+        result=a.kind==="search" || introducing || a.kind==="prechat" || a.kind==="prechatGrant"
           ? this.store.runAtomicTransaction(work) : atomic(this.db,work);
       }
       if(delegated){
@@ -286,8 +306,17 @@ export class BotRankService {
     const sourceExpiry=source?matchingSource(db,owner,source,g.circle,true).expiresAt:undefined;
     if(row.status==="draft" && row.fingerprint)stale("请通过恢复操作继续匹配。");
     if(row.status==="active")return recommendations(db,this.index,owner,g,row.id);
+    const restart=db.prepare("SELECT original FROM br_search_restarts WHERE draft=? AND owner=?").get(row.id,owner);
     let i=decode(row);
     const summary=clean(a.summary,180,"公开简介");
+    if(restart){
+      const prior=db.prepare(`SELECT 1 FROM br_searches s JOIN br_intents i ON i.id=s.intent
+        WHERE s.intent=? AND i.owner=? AND i.status='draft' AND i.fingerprint<>'' AND s.end_reason<>''`)
+        .get(String(restart.original),owner);
+      if(!prior)stale("上次的条件已不可用。");
+      // Parse the newly approved copy. No previous facts, disclosure or agent authority.
+      i=parseIntent(summary,{actorId:owner,role:i.role});
+    }
     if(a.privacy!==undefined){
       if(g.circle || source || row.capability || i.agentId || i.organizationName ||
         (a.prechat!==undefined ? a.privacy?.chat!==true : a.autonomy!==undefined && a.autonomy!=="none") ||
@@ -304,8 +333,9 @@ export class BotRankService {
     if(row.capability)checkedCapability(db,owner,JSON.parse(row.capability));
     if(!Array.isArray(a.disclosed) || a.disclosed.length>48 ||
       !a.disclosed.every(k=>validField(k)&&Object.hasOwn(i.facts,k)))invalid("只能选择已核实的披露字段。");
-    let expires=a.expiresAt??now+30*day;
-    if(!Number.isSafeInteger(expires) || expires<now+1000 || expires>now+90*day)invalid("有效期必须在未来 90 天以内。");
+    const deadline=searchWindow(a,now);
+    if(g.circle && deadline>now+90*day)invalid("圈内有效期必须在未来 90 天以内。");
+    let expires=deadline;
     if(sourceExpiry!==undefined){
       expires=Math.min(expires,sourceExpiry);
       if(expires<now+1000)stale("资料临近到期，请重新核对。");
@@ -325,11 +355,13 @@ export class BotRankService {
     }
     enforcePolicy(row,g);
     const fingerprint=digest(g.scope,String(g.version),row.summary,i.profileIdentity?owner:row.alias,row.disclosed,row.capability,
-      JSON.stringify({...i,expiresAt:a.expiresAt}));
-    for(const old of db.prepare("SELECT * FROM br_intents WHERE owner=? AND status='active' AND expires<=?").all(owner,now))
+      JSON.stringify({...i,expiresAt:a.longTerm ? deadline : a.expiresAt}));
+    if(!g.circle)expireSearches(this.store,this.index,now,owner);
+    for(const old of db.prepare("SELECT * FROM br_intents WHERE owner=? AND scope<>'members' AND status='active' AND expires<=?").all(owner,now))
       withdraw(db,this.index,old as unknown as IntentRow);
     const duplicate=db.prepare("SELECT id FROM br_intents WHERE status='active' AND owner=? AND scope=? AND fingerprint=?")
       .get(owner,g.scope,fingerprint);
+    if(duplicate && restart)stale("已有相同的活动需求，请核对后再开始新一轮。");
     if(duplicate && source) {
       const existing=sourceFor(db,owner,String(duplicate.id));
       if(existing?.id!==source.id || existing.version!==source.version)
@@ -343,6 +375,14 @@ export class BotRankService {
     if(duplicate && row.previous!==duplicate.id)stale("已有相同的需求。");
     if(row.previous){
       const previous=active(db,owner,g,row.previous);
+      if(!g.circle)checkRevision(db,previous,a.previousSearchRevision);
+      if(!g.circle && (a.introduction?.autoGroup || a.introduction?.prechat)){
+        const grant=isPostgres(db)
+          ? pgNative(db,"SELECT revision FROM br_intro_grants WHERE intent=$1 FOR UPDATE",[previous.id]).rows[0]
+          : db.prepare("SELECT revision FROM br_intro_grants WHERE intent=?").get(previous.id);
+        if((a.previousIntroductionRevision??0)!==Number(grant?.revision??0))
+          stale("介绍权限已改变，请重新核对。");
+      }
       if(decode(previous).profileIdentity){
         if(!i.profileIdentity)denied("请重新核对隐私设置。");
         // Editing public text must not restore permissions revoked from a
@@ -359,6 +399,7 @@ export class BotRankService {
     const updated=db.prepare(`UPDATE br_intents SET status='active',expires=?,structured=?,alias=?,summary=?,disclosed=?,fingerprint=?,created=?,form=?
       WHERE id=? AND status='draft'`).run(expires,row.structured,row.alias,row.summary,row.disclosed,fingerprint,now,row.form,row.id);
     if(updated.changes!==1)stale();
+    if(!g.circle)beginSearch(db,row,a.longTerm!==undefined||a.expiresAt!==undefined,a.longTerm===true,deadline,now);
     if(a.privacy!==undefined)savePrivacy(db,row.id,a.privacy);
     if(a.prechat!==undefined)saveGrant(this.store,row,0,a.autonomy??"none",a.prechat);
     if(row.previous)db.prepare("UPDATE im_match_suggestions SET intent=? WHERE owner=? AND intent=?")
@@ -398,6 +439,15 @@ export class BotRankService {
 
   private execute(owner:string,g:Access,a:Exclude<RankAction,{kind:"preview"}>,delegated:boolean):RankView {
     const db=this.db,scope=g.scope,ledger=learning(db);
+    if(a.kind==="searchHistory"){
+      if(delegated||g.circle)denied();
+      keys(a,["kind"]);
+      return searchHistory(this.store,owner);
+    }
+    if(a.kind==="search"){
+      if(delegated||g.circle||a.confirmed!==true)denied("请由本人确认寻找决定。");
+      return decideSearch(this.store,this.index,owner,a);
+    }
     if(a.kind==="feedbackList" || a.kind==="feedbackSet" || a.kind==="feedbackRestore"){
       if(delegated)denied();
       return applyFeedback(db,owner,a);
@@ -482,6 +532,10 @@ export class BotRankService {
         row.alias=currentIdentity(db,owner).name;
       }else if(a.privacy!==undefined || a.previousRevision!==undefined)denied("请先核对匹配身份。");
       saveGrant(this.store,row,a.version,a.autonomy,a.prechat);
+      if(a.autonomy!=="none" || a.privacy?.chat || a.privacy?.group){
+        db.prepare("UPDATE br_searches SET grant_until=? WHERE intent=? AND grant_until<=?")
+          .run(Math.min(row.expires,Date.now()+90*day),id,Date.now());
+      }
       stopUnsigned(db,id);
       prechats(this.store).changed(id,a.autonomy==="none"?"revoked":"grant");
       this.introductions.prechatChanged(owner,id,a.autonomy!=="none");
@@ -498,6 +552,7 @@ export class BotRankService {
         db.prepare(`INSERT INTO br_intents(id,owner,scope,version,status,expires,structured,created)
           VALUES(?,?,?,?,'draft',?,?,?)`).run(draftId,owner,g.scope,g.version,now+30*60_000,JSON.stringify(draft),now);
         return this.publish(owner,g,{kind:"publish",draftId,summary,alias,confirmed:true,disclosed:[],
+          ...(a.expiresAt===undefined?{}:{expiresAt:a.expiresAt}),...(a.longTerm===undefined?{}:{longTerm:a.longTerm}),
           autonomy:a.autonomy??"none",...(a.prechat!==undefined?{prechat:a.prechat}:{}),
           ...(a.introduction!==undefined?{introduction:a.introduction}:{}),
           ...(a.privacy===undefined?{}:{privacy:a.privacy})});
@@ -517,6 +572,7 @@ export class BotRankService {
       const id=clean(a.intentId,128,"意图");
       if(a.kind==="pause"){
         const listing=active(db,owner,g,id);
+        changePause(db,listing,a.revision);
         this.introductions.stopIntent(id);
         stopUnsigned(db,id);
         if(decode(listing).profileIdentity)clearGrant(db,id);
@@ -528,6 +584,7 @@ export class BotRankService {
         const row=db.prepare(`SELECT * FROM br_intents WHERE id=? AND owner=? AND scope=? AND version=?
           AND status='draft' AND fingerprint<>'' AND expires>?`).get(id,owner,scope,g.version,Date.now()) as unknown as IntentRow|undefined;
         if(!row)unavailable();
+        changePause(db,row,a.revision);
         const source=sourceFor(db,owner,id);
         if(source)matchingSource(db,owner,source,g.circle,true);
         if(row.capability)checkedCapability(db,owner,JSON.parse(row.capability));
@@ -539,8 +596,10 @@ export class BotRankService {
       return recommendations(db,this.index,owner,g,a.kind==="resume"?id:undefined);
     }
     if(a.kind==="withdraw"){
+      if(!g.circle)expireSearches(this.store,this.index,Date.now(),owner);
       const row=db.prepare("SELECT * FROM br_intents WHERE id=? AND owner=? AND scope=?").get(clean(a.intentId,128,"意图"),owner,scope);
       if(!row)unavailable();
+      if(!g.circle && row.fingerprint)checkRevision(db,row as unknown as IntentRow,a.revision);
       withdraw(db,this.index,row as unknown as IntentRow);
       return recommendations(db,this.index,owner,g);
     }

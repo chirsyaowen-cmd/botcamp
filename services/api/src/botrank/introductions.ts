@@ -14,6 +14,7 @@ import { isPostgres, pgNative } from "../storage/postgres.js";
 import { invalidateContactQueue, isPaused, takenOver } from "./contact-policy.js";
 import { suppressionFilter } from "./recommendation-rules.js";
 import { prechats } from "./prechat.js";
+import { grantDeadline } from "./search-deadline.js";
 import { clearGrant } from "./prechat-grant.js";
 import { evaluatePair } from "./constraints.js";
 import type { BotRankNegotiations } from "./negotiation.js";
@@ -131,6 +132,11 @@ export class Introductions {
       WHERE br_intro_grants.owner=excluded.owner AND br_intro_grants.revision=?`)
       .run(intent,owner,row.version,row.fingerprint,revision+1,policy,revision);
     if (!saved.changes) stale();
+    if (!fromPrivacy && (g.prechat || g.autoGroup) && grantDeadline(this.db,intent)<=Date.now()){
+      if(old?.prechat || old?.autoGroup)stale("授权已到期，请重新核对。");
+      this.db.prepare("UPDATE br_searches SET grant_until=? WHERE intent=? AND end_reason=''")
+        .run(Math.min(row.expires,Date.now()+90*86400000),intent);
+    }
     if (decode(row).profileIdentity && !fromPrivacy && old) {
       // An explicit update supersedes stale permission editors on other devices.
       this.db.prepare(`UPDATE br_privacy SET chat=?,auto_group=?,revision=revision+1
@@ -171,6 +177,7 @@ export class Introductions {
   }
 
   private side(row:IntentRow):Side|undefined {
+    if(grantDeadline(this.db,row.id)<=Date.now())return;
     const saved=this.db.prepare(`SELECT policy,revision FROM br_intro_grants
       WHERE intent=? AND owner=? AND fingerprint=? AND version=?`).get(row.id,row.owner,row.fingerprint,row.version);
     if (!saved) return;
@@ -207,7 +214,7 @@ export class Introductions {
       if (!a || !b || !this.compatibleSides(a,b,now)) return;
       if (!!decode(mine).profileIdentity!==!!decode(peer).profileIdentity) return;
       for (const [row,other] of [[mine,peer],[peer,mine]] as const) {
-        if (isPaused(this.db,row.owner) || row.expires<=now || !decode(row).confirmed) return;
+        if (isPaused(this.db,row.owner) || grantDeadline(this.db,row.id)<=now || row.expires<=now || !decode(row).confirmed) return;
         if (rankContext(this.db,row.owner,row.scope,()=>suppressionFilter(this.db,row.owner,now)(other.owner,row))) return;
         const source=sourceFor(this.db,row.owner,row.id);
         if (source) matchingSource(this.db,row.owner,source,undefined,true);
@@ -350,11 +357,12 @@ export class Introductions {
     if (!["agree","decline","withdraw"].includes(choice) || !Number.isSafeInteger(revision)) invalid("请核对选择。");
     const item=this.records(owner).find(r=>r.id===id);
     if (!item) unavailable();
+    const grant=this.grants(owner)[item.intent];
+    if(!grant && choice==="agree" && !item.room)denied();
     if (item.choice===choice && item.revision===revision+1) return;
     if (item.room || item.revision!==revision || item.choice==="decline" ||
         (item.deadline!==null && item.deadline<=Date.now())) stale();
-    const grant=this.grants(owner)[item.intent];
-    if (choice==="agree" && (this.withheld(item) || !grant || !allowed(grant,Date.now()) || isPaused(this.db,owner))) denied();
+    if (choice==="agree" && (this.withheld(item) || grantDeadline(this.db,item.intent)<=Date.now() || !grant || !allowed(grant,Date.now()) || isPaused(this.db,owner))) denied();
     if (choice==="withdraw" && !(item.choice==="agree" || (item.choice==="pending" && grant?.autoGroup))) stale();
     if (!this.db.prepare(`UPDATE br_intro_choices SET choice=?,revision=revision+1
       WHERE pair=? AND owner=? AND revision=?`).run(choice,id,owner,revision).changes) stale();
@@ -482,7 +490,9 @@ export class Introductions {
       if (!peerRow) continue;
       const peer=r.room || decode(peerRow).profileIdentity ? {id:r.peer,name:actor.display_name} :
         {id:"",name:peerRow.alias};
-      const state=r.room?"grouped":(r.deadline!==null && r.deadline<=now) || !g?"expired":
+      const retired=peerRow.status!=="active" || peerRow.expires<=now || !g ||
+        Math.min(grantDeadline(this.db,r.intent),grantDeadline(this.db,peerRow.id))<=now;
+      const state=r.room?"grouped":(r.deadline!==null && r.deadline<=now) || retired?"expired":
         r.choice==="decline"?"declined":r.choice==="withdraw"?"withdrawn":
         r.choice==="agree" || g.autoGroup?"agreed":"ask";
       const messages:IntroductionRecord["messages"]=[];
@@ -513,7 +523,7 @@ export class Introductions {
       }
       messages.sort((a,b)=>a.at.localeCompare(b.at));
       records.push({id:r.id,matchId:r.match_id,intentId:r.intent,revision:r.revision,state,
-        peer,reason:r.reason,messages,...(this.withheld(r,now)?{recommendationStopped:true}:{}),
+        peer,reason:retired?"原匹配已失效。":r.reason,messages,...(this.withheld(r,now)?{recommendationStopped:true}:{}),
         ...(r.deadline!==null?{expiresAt:r.deadline}:{}),...(r.room?{room:r.room}:{})});
     }
     const unread=this.store.inbox.unreadIntroductions(owner);
