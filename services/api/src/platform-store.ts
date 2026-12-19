@@ -6,6 +6,7 @@ import { isConfirmedPost, type ReviewConsent } from "@botcamp/contracts";
 import { draftByline, draftSelection, draftReviewIntent, type DraftActivity } from "@botcamp/contracts";
 import { draftView, endDraft, startDraft, isWritingRequest, isEditingRequest, asksAboutDraft, explainDraft, type DraftRecord } from "./draft-activity.js";
 import { SocialInbox } from "./social-inbox.js";
+import { CollaborationEvents } from "./collaboration-events.js";
 import { missingDraft, requestedVersion, selectedText, type ReviewTarget } from "./draft-review.js";
 import { digest as draftDigest } from "./review-recovery.js";
 import { ProjectReviews } from "./project-review.js";
@@ -5488,6 +5489,7 @@ export class PlatformStore {
     return this.runInTransaction(()=>this.inbox.apply(me,input));
   }
   readonly notices: PrivateNotices;
+  readonly collaborationEvents: CollaborationEvents;
   readonly managedSchedules: ManagedSchedules;
   readonly projectReviews: ProjectReviews;
   readonly v55Execution: V55Execution;
@@ -5585,6 +5587,7 @@ export class PlatformStore {
     this.inbox = new SocialInbox(this,this.db);
     this.projectReviews = new ProjectReviews(this);
     this.notices = new PrivateNotices(this);
+    this.collaborationEvents = new CollaborationEvents(this);
     this.managedSchedules = new ManagedSchedules(this);
     if (options?.postgres) initSharedState(this.db);
     this.ledger = new BcTaskLedger({
@@ -5611,7 +5614,10 @@ export class PlatformStore {
     this.governance = new GovernanceAndSharingService(this.db, {
       runInTransaction: (fn) => this.runInTransaction(fn),
       host: {
-        onBlock: (owner, peer) => stopBlockedPrechats(this, owner, peer),
+        onBlock: (owner, peer) => {
+          stopBlockedPrechats(this, owner, peer);
+          this.collaborationEvents.blocked(owner, peer);
+        },
         isSpaceMember: (spaceId, actorId) =>
           this.getMemberRow(spaceId, actorId) !== null,
         onModerationAction: ({ target_kind, target_id, action }) => {
@@ -14442,7 +14448,9 @@ export class PlatformStore {
   openDraftAgent(ownerId: string, botId: string) {
     if (!this.inbox.enabled) return this.selectDraftAgent(ownerId,botId);
     return this.runInTransaction(() => {
+      const changed = this.projectReviews.main(ownerId)?.actor_id !== botId;
       const thread = this.selectDraftAgent(ownerId,botId);
+      if (changed) this.collaborationEvents.revoke(ownerId);
       const groups = this.db.prepare(`SELECT room FROM im_room_policy
         JOIN im_members ON thread_id=room WHERE actor_id=?`).all(ownerId);
       for (const row of groups) this.syncGroupAssistants(String(row["room"]),ownerId);
@@ -14784,6 +14792,9 @@ export class PlatformStore {
       if (this.inbox.enabled && !inserted.deduplicated && thread.thread_kind === "group" &&
           inserted.message.sender.kind === "human" && (messageKind === "text" || messageKind === "forward")) {
         this.inbox.recordIntroductionReply(thread.thread_id, params.senderActorId, inserted.message.message_id);
+        if (messageKind === "text" && !params.forwardedMessageId && !params.forwardedPostId) {
+          this.collaborationEvents.observe(inserted.message);
+        }
       }
       if (!inserted.deduplicated && uploadsToBind.length > 0) {
         const bindStmt = this.db.prepare(
@@ -15864,6 +15875,7 @@ export class PlatformStore {
     const threadRow = this.requireThreadRow(row.thread_id);
     const message=this.hydrateMessageRow(updated, params.actorId);
     this.notices.edited(message);
+    if (threadRow.thread_kind === "group") this.collaborationEvents.edited(message);
 
     return Object.freeze({
       message,
@@ -16005,6 +16017,8 @@ export class PlatformStore {
         .run(nowIso, nowIso, row.message_id);
 
       this.deleteMessageFtsIndex(row.message_id);
+
+      if (thread.thread_kind === "group") this.collaborationEvents.retracted(row.message_id);
 
       // Scrub any historical idempotency response snapshot referencing this message
       this.db

@@ -299,8 +299,7 @@ export function candidateSlate(db:DatabaseSync,index:BotRankIndex,me:IntentRow,g
     const status=pair.status,score=model.score;
     const reasons=[mine.role==="buddy"?"双方都在找搭档":"双方供需互补"];
     const profile=capabilityOf(row);
-    if(profile)reasons.push(profile.source==="delivery"?"分工由共同验收的合作方确认":profile.verified?"有共同验收的团队项目":"工作经历由对方提供，尚未核验");
-    if(left.samples>0)reasons.push("有可核对的历史合作记录");
+    if(profile)reasons.push(profile.verified?"已核对对方提供的能力证明":"工作经历由对方提供，尚未核验");
     const facts=publicFacts(row);
     const effective=effectiveFacts(other,mine);
     if(Object.hasOwn(facts,"unit_price") && effective.unit_price!==undefined)facts.unit_price=effective.unit_price;
@@ -318,7 +317,15 @@ export function candidateSlate(db:DatabaseSync,index:BotRankIndex,me:IntentRow,g
       }
     }
     if(other.organizationName)card.organizationName=other.organizationName;
-    if(profile){const safe={...profile};delete safe.projectId;card.capability=safe;}
+    if(profile){
+      // A specifically submitted proof can support matching without making
+      // the underlying project, dates, duties or evaluation public.
+      const {projectId:_id,...safe}=profile;
+      card.capability=profile.source==="local" ? safe : {
+        source:profile.source, verified:profile.verified, name:profile.name, confidence:profile.confidence,
+        contribution:"participant", context:"", responsibility:"", completedAt:"", tools:[], result:"",
+      };
+    }
     if(negotiationId)card.negotiationId=negotiationId;
     if(!external && ctx.subjectKind==="human"){
       card.canGiveFeedback=true;

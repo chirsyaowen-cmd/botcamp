@@ -523,6 +523,12 @@ async function collabCommand(args: readonly string[], stdinFd: number) {
     decisions: "Use confirmed:true only after personal review. Suggestions are drafts and never publish.",
     model: "For an optional local model draft, personally confirm useModel:true and confirmed:true on suggest. Check suggestion.method and warnings for fallback.",
   };
+  if (args[0] === "records" && ["--help","-h"].includes(args[1] ?? "")) return {
+    usage: "collab records --api-url URL [--json -] (BOTCAMP_SESSION_TOKEN)",
+    list: "Omit the input to read your own collaboration records.",
+    search: {query: "…"},
+    detail: {id: "…"},
+  };
   if (args[0] === "timeline" && ["--help","-h"].includes(args[1] ?? "")) return {
     usage: "collab timeline --api-url URL --json - (BOTCAMP_SESSION_TOKEN)",
     read: {action:"read", main_id:"…"},
@@ -548,7 +554,8 @@ async function collabCommand(args: readonly string[], stdinFd: number) {
     privacy: "collab privacy --help",
     compare: 'collab compare-drafts --api-url URL --json \'{"task_id":"…","from_artifact_id":"…","to_artifact_id":"…"}\'',
     publish: "collab publish-confirmed --api-url URL --json - (human-approved author_actor_id, client_post_id, body, confirmed:true and draft_source:null or {task_id,artifact_id,revision,content}; retry unchanged)",
-    actions: ["home", "review-consent", "main", "timeline", "specialists","schedules","privacy", "compare-drafts", "publish-confirmed", ...collabActions, "shelf","botrank","personal","mobile-notify"],
+    actions: ["home", "review-consent", "main", "timeline", "records", "specialists","schedules","privacy", "compare-drafts", "publish-confirmed", ...collabActions, "shelf","botrank","personal","mobile-notify"],
+    records: "collab records --help",
     timeline: "collab timeline --help",
     privateTask: "Main Agent requests are routed automatically. If asked to clarify, resubmit the same text with the owner’s choice as confirm_thread_id. To quote a version, supply task_thread_id and pass its draft_message_id as reply_to_message_id. For a selected passage add draft_source {task_id,revision,expected_revision,artifact_id,selection:{start,text}} (UTF-16 offset).",
     regional: "collab region --help",
@@ -573,7 +580,7 @@ async function collabCommand(args: readonly string[], stdinFd: number) {
   const apiUrl = values["api-url"]?.trim().replace(/\/+$/, "");
   const file = values["shelf-file"]?.trim();
   const token = (values.token ?? process.env["BOTCAMP_SESSION_TOKEN"])?.trim();
-  if (!action || !(regional ? [...regionalReads,...regionActions] : ["home","main","timeline","specialists","schedules","privacy","compare-drafts","publish-confirmed","review-consent","shelf","circle","botrank","personal","mobile-notify",...collabActions]).includes(action)) invalidCli("Unknown action. See collab --help.");
+  if (!action || !(regional ? [...regionalReads,...regionActions] : ["home","main","timeline","records","specialists","schedules","privacy","compare-drafts","publish-confirmed","review-consent","shelf","circle","botrank","personal","mobile-notify",...collabActions]).includes(action)) invalidCli("Unknown action. See collab --help.");
   if ([apiUrl, dbPath, values.postgres].filter(Boolean).length !== 1)
     invalidCli("Choose exactly one of --api-url, --db-path and --postgres.");
   const pg=values.postgres ? postgresFromEnv(process.env) : undefined;
@@ -581,7 +588,7 @@ async function collabCommand(args: readonly string[], stdinFd: number) {
   if (regional && !apiUrl) invalidCli("Regional commands require the home gateway --api-url.");
   if (apiUrl) {
     const url = new URL(apiUrl);
-    if ((regional || ["main","timeline","specialists","schedules","privacy","compare-drafts","publish-confirmed","review-consent","botrank","personal","mobile-notify","submit-step"].includes(action)) && url.protocol !== "https:" && !["localhost","127.0.0.1","[::1]"].includes(url.hostname)) {
+    if ((regional || ["main","timeline","records","specialists","schedules","privacy","compare-drafts","publish-confirmed","review-consent","botrank","personal","mobile-notify","submit-step"].includes(action)) && url.protocol !== "https:" && !["localhost","127.0.0.1","[::1]"].includes(url.hostname)) {
       invalidCli("Regional commands require HTTPS outside loopback.");
     }
     if (!["https:", "http:"].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
@@ -615,6 +622,9 @@ async function collabCommand(args: readonly string[], stdinFd: number) {
       });
       result = await response.json();
     } catch {
+      if (action === "records")
+        throw new BotCampApiError(API_ERROR_CODES.OUTCOME_UNKNOWN_RECONCILE_REQUIRED, 502,
+          "Unable to read collaboration records. Retry the read.", true);
       if (action === "botrank" && payload?.kind === "evidence")
         throw new BotCampApiError(API_ERROR_CODES.OUTCOME_UNKNOWN_RECONCILE_REQUIRED, 502,
           "Unable to read this recommendation. Retry the read.", true);
@@ -688,6 +698,10 @@ async function collabCommand(args: readonly string[], stdinFd: number) {
   if (action === "specialists") {
     if (!apiUrl) invalidCli("Specialist operations require --api-url.");
     return request("/v1/platform/specialists", input);
+  }
+  if (action === "records") {
+    if (!apiUrl) invalidCli("Collaboration records require --api-url.");
+    return request("/v1/platform/collaboration-records", input);
   }
   if (action === "timeline") {
     if (!apiUrl) invalidCli("Timeline requests require --api-url.");

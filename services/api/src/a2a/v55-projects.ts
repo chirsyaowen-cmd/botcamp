@@ -1,10 +1,11 @@
 import { redactSensitiveDiagnostics } from "@botcamp/agent-adapter";
 import { managedBudget, managedConcurrency, managedReply, managedTimeoutMs, sameBudget } from "./v55-managed.js";
-import { learning } from "../botrank/store.js";
+import { digest, learning } from "../botrank/store.js";
+import type { CollaborationRecord } from "../collaboration-records.js";
 import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import {
-  API_ERROR_CODES, BotCampApiError, projectCautions,
+  API_ERROR_CODES, BotCampApiError, maskMemoryText, projectCautions,
   type V55ManualStep, type V55ManagedBudget, type V55Artifact, type V55RoomLink, type V55Home, type V55Message,
   type V55Opportunity, type V55Phase, type V55Project, type V55Side,
 } from "@botcamp/contracts";
@@ -55,6 +56,7 @@ interface Room {
   mobile?: Partial<Record<Step, MobileWork>>;
   approved: V55Side[];
   version: number;
+  revisionGoal?: string;
 }
 type Revision = Omit<V55Artifact, "mineAccepted" | "peerAccepted">;
 const opposite = (side: V55Side): V55Side => side === "host" ? "guest" : "host";
@@ -65,6 +67,14 @@ const maxOutput = 32_000;
 const maxPrompt = 64_000;
 const active = ["planning", "writing", "merging", "reviewing"];
 const names = {host:"青禾", guest:"海星"} as const;
+// A history entry does not need an entire draft, review, prompt, or contact
+// details. Mask before truncation to avoid leaking partial identifiers.
+function historySummary(text: string) {
+  const lead = text.trim().split(/[\r\n。！？；]/u, 1)[0];
+  if (!lead || lead.length > 800) return "";
+  const safe = maskMemoryText(lead)?.text ?? "";
+  return safe.length > 96 ? safe.slice(0, 96).toWellFormed() + "…" : safe;
+}
 const raw = (row: Record<string, unknown>): Room => JSON.parse(String(row["state"])) as Room;
 const profile = (op: V55Opportunity) => ({
   name: op.peer.displayName || op.peer.alias, key: op.peerKey, title: op.title,
@@ -235,6 +245,40 @@ export class V55Collaboration {
       .filter(r => circleId === undefined || r.circleId === circleId)
       .filter(r => !this.store.isBlockedEitherDirection(r.owners.host, r.owners.guest)
         && (r.phase !== "invited" || this.authorizedInvitation(r)));
+  }
+
+  /** Only a room's two participants can inspect its drafts. Keep the scoped
+   * persona, never the account behind it. A new proposal can change the goal
+   * before replacing the previous revision, so don't relabel old work. */
+  privateHistory(owner: string): CollaborationRecord[] {
+    const read = this.db.prepare("SELECT body,digest FROM v55_revisions WHERE room_id=? AND version=?");
+    const history: CollaborationRecord[] = [];
+    for (const r of this.rooms(owner)) {
+      if (!r.version || r.phase === "invited") continue;
+      const row = read.get(r.id, r.version);
+      if (!row) continue;
+      const version = JSON.parse(String(row.body)) as Revision;
+      if (version.hash !== row.digest || version.version !== r.version) continue;
+      const side = r.owners.host === owner ? "host" : "guest";
+      const peer = r.profiles[side];
+      const submitted = (by: V55Side) => {
+        const draft = version.contributions?.find(c => c.from === names[by]);
+        if (!draft?.receipt || !draft.text || draft.hash !== hash(draft.text)) return "";
+        const label = draft.method === "manual" ? "提交草稿" : "助手提交草稿";
+        return [label, historySummary(draft.text)].filter(Boolean).join(" · ");
+      };
+      const mine = submitted(side), theirs = submitted(opposite(side));
+      const delivered = r.phase === "delivered" && r.approved.includes("host") && r.approved.includes("guest");
+      if ((!mine || !theirs) && !delivered) continue;
+      const goal = r.revisionGoal ?? (r.phase === "review" || delivered ? historySummary(r.goal) : "");
+      history.push({
+        id: digest("project", owner, r.id), partnerKey: digest("project-peer", owner, peer.key || r.id),
+        partner: peer.name, date: r.deliveredAt ?? version.createdAt,
+        title: [historySummary(peer.title), goal.replace(/[@＠](青禾|海星)/gu, "").trim()].filter(Boolean).join(" · ") || "共同项目",
+        contribution: mine || "确认了共同交付的成果", partnerWork: theirs || "确认了共同交付的成果",
+      });
+    }
+    return history;
   }
 
   links(owner: string, circleId?: string): V55RoomLink[] {
@@ -592,6 +636,7 @@ export class V55Collaboration {
       };
       this.db.prepare("INSERT INTO v55_revisions VALUES (?,?,?,?)")
         .run(r.id, r.version, artifact.hash, JSON.stringify(artifact));
+      r.revisionGoal = historySummary(r.goal);
       this.post(r,"海星",check.text);
       delete r.mobile;
       r.phase = "review";

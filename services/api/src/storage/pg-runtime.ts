@@ -33,6 +33,10 @@ const readers:Record<string,string>={
   im_notice_override:`owner=${actor}`,
   im_notice_inference:`owner=${actor}`,
   im_notice_delivery:`owner=${actor}`,
+  // Source references require fresh authorization via the service, even for their owner.
+  im_collaborations:"false",
+  im_collaboration_updates:"false",
+  im_collaboration_windows:"false",
   platform_uploads:`uploader_actor_id=${actor} OR ${membership}`,
   workspace_tasks:`requested_by_actor_id=${actor} OR ${membership}`,
   workspace_artifacts:workspace,

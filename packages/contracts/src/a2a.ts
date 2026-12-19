@@ -353,6 +353,7 @@ export type ReverseMcpToolName =
   | "personal.specialist_turn"
   | "personal.main_turn"
   | "personal.timeline"
+  | "personal.collaboration_records"
   | "personal.schedule_run"
   | "personal.prechat"
   | "personal.file_preview"
@@ -391,6 +392,33 @@ export type DelegatedTimelineAction =
   | {readonly main_id: string; readonly action: "read"; readonly thread_id: string}
   | {readonly main_id: string; readonly action: "move"; readonly message_id: string; readonly thread_id: string | null};
 
+/** A private, owner-relative projection. The partner key can be scoped to one anonymous project. */
+export interface CollaborationRecord {
+  id: string;
+  partnerKey: string;
+  partner: string;
+  title: string;
+  contribution: string;
+  partnerWork: string;
+  date: string;
+  chat?: string;
+  workId?: string;
+  review?: string;
+  actorId?: string;
+}
+
+export type DelegatedCollaborationRecord = Omit<CollaborationRecord, "partnerKey" | "actorId" | "chat" | "workId">;
+export type DelegatedRecordSelection =
+  | {readonly main_id: string; readonly id: string}
+  | {readonly main_id: string; readonly query: string};
+
+/** Search only fields visible to the caller. Search grants do not include private reviews. */
+export function matchesCollaborationRecord(record: DelegatedCollaborationRecord, query: string) {
+  const normalize = (text: string) => text.normalize("NFKC").toLowerCase();
+  const fields = [record.partner, record.title, record.contribution, record.partnerWork, record.review ?? ""].map(normalize);
+  return normalize(query).trim().split(/\s+/u).every(term => fields.some(field => field.includes(term)));
+}
+
 /** Explicit local delegation. A V54 task grant never implies access to a project. */
 export interface CollaborationMcpScope {
   /** Independent delegations. syncWriteKey is held by the trusted host only.
@@ -417,6 +445,8 @@ export interface CollaborationMcpScope {
       }[];
     };
     readonly timeline?: DelegatedTimelineAction;
+    /** A pinned detail or search for the current main assistant. No general listing. */
+    readonly collaborationRecords?: DelegatedRecordSelection;
     /** A read-only grant for one run, never a schedule listing or a confirmation. */
     readonly scheduleRun?: ScheduleRunSelection;
     readonly prechat?: {readonly matchId: string};

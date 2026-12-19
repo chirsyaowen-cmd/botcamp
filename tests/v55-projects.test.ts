@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { V55Action, V55Home, V55IntentInput } from "../packages/contracts/src/index.js";
 import { LocalBotJobWorker } from "../apps/runner/src/bot-job-worker.js";
 import { BotCampApiGateway, type RunnerBotJobView } from "../services/api/src/index.js";
+import { ownerRecords } from "../services/api/src/collaboration-records.js";
 
 let gw: BotCampApiGateway;
 const endpoint = "/v1/platform/collaboration";
@@ -116,6 +117,56 @@ function setup() {
 }
 
 describe("V55 two-party collaboration through the gateway", () => {
+  it("keeps identical project aliases separate, with only authorized drafts on each side", async () => {
+    const {a,b,person,room,tick,intent} = setup();
+    const second = person("v55_other");
+    const projectId = await room();
+    const history = (who:typeof a) => ownerRecords(gw.platformStore,who.ownerActorId);
+    const finish = async (peer:typeof a,id:string,text:string) => {
+      for (const user of [a,peer]) await user.request({kind:"grant",projectId:id,round:1,...user.selection});
+      await a.execute("双方各写一页");
+      tick();
+      await a.execute("体验指南。后续说明不写入协作记录。");
+      await peer.execute(text+"，联系人 help@example.com");
+      tick();
+      await a.execute("手册");
+      tick();
+      await peer.execute("复核意见");
+      tick();
+      const hash = (await peer.request()).projects[0]?.artifact?.hash;
+      if (!hash) throw Error("Missing joint revision");
+      const draft = history(peer)[0];
+      expect(draft).toMatchObject({partner:"产品方",contribution:expect.stringContaining(text),
+        partnerWork:expect.stringContaining("体验指南")});
+      for (const user of [a,peer]) await user.request({kind:"approve",projectId:id,round:1,hash});
+      expect(history(peer)).toMatchObject([{id:draft?.id}]);
+    };
+    expect(history(a)).toEqual([]);
+    await finish(b,projectId,"第一份报名表");
+    expect(history(second)).toEqual([]);
+    expect(ownerRecords(gw.platformStore,a.ownerActorId,true)).toEqual([]);
+    const [first] = history(a);
+    expect(first).toMatchObject({partner:"活动方",title:expect.stringContaining("活动手册")});
+    expect(first?.id).not.toEqual(history(b)[0]?.id);
+    const match=(await second.request({kind:"save",intent:intent(false)})).discovery.opportunities[0];
+    if(!match)throw Error("Missing second opportunity");
+    const invited = await a.request({kind:"invite",opportunityId:match.opportunityId,text:"另一期"});
+    const other = invited.projects.find(p=>p.phase==="invited")?.id;
+    if(!other)throw Error("Missing second project");
+    await second.request({kind:"accept",projectId:other});
+    await a.request({kind:"message",projectId:other,text:"@青禾 @海星 制作手册"});
+    await finish(second,other,"第二份报名表");
+    const both = history(a);
+    expect(both.map(r=>r.partner)).toEqual(["活动方","活动方"]);
+    expect(new Set(both.map(r=>r.partnerKey)).size).toBe(2);
+    for (const secret of [b.ownerActorId,second.ownerActorId,b.handle,second.handle,"复核意见","后续说明","help@example.com"]) {
+      expect(JSON.stringify(both)).not.toContain(secret);
+    }
+    gw.platformStore.governance.blockActor({blocker_actor_id:b.ownerActorId,blocked_actor_id:a.ownerActorId});
+    expect(history(b)).toEqual([]);
+    expect(history(a)).toMatchObject([{partnerWork:expect.stringContaining("第二份报名表")}]);
+  });
+
   it("shares only the proposal, then binds both devices, drafts, review and acceptance to one revision", async () => {
     const {a,b,person,room,tick} = setup();
     const projectId = await room();
@@ -212,10 +263,15 @@ describe("V55 two-party collaboration through the gateway", () => {
       phase:"proposal",round:3,plan:"",myGrant:null,peerGranted:false,artifact:null,deliveredAt:null,
     });
     expect(next?.previous.map(v => v.hash)).toEqual([v2.hash,v1.hash]);
+    const history = () => ownerRecords(gw.platformStore,a.ownerActorId);
+    const before = history();
+    expect(before).toMatchObject([{title:expect.stringContaining("补充时间安排")}]);
+    expect(before[0]?.title).not.toContain("第二期");
     await a.request(vote,409);
     await b.request({kind:"grant",projectId,round:2,...b.selection},409);
     expect(await a.claim()).toBeNull();
     const v3 = await build(3);
+    expect(history()).toMatchObject([{id:before[0]?.id,title:expect.stringContaining("第二期")}]);
     expect(v3).toMatchObject({version:3,mineAccepted:false,peerAccepted:false});
     expect((await b.request()).projects[0]?.previous.map(v => v.hash)).toEqual([v2.hash,v1.hash]);
   });

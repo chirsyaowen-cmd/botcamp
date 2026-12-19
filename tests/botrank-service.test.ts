@@ -10,6 +10,7 @@ import { CloudLlmDriver } from "../services/api/src/cloud-llm-driver.js";
 import { BotCampApiGateway } from "../services/api/src/index.js";
 import { botRankFor } from "../services/api/src/botrank/service.js";
 import { memberProfile } from "../services/api/src/member-profile.js";
+import { ownerRecords } from "../services/api/src/collaboration-records.js";
 import { privacyRequest } from "../services/api/src/privacy.js";
 import type { RankView, BotRankNegotiationAction, CollaborationMcpScope } from "../packages/contracts/src/index.js";
 import { previewCapabilities } from "../packages/contracts/src/index.js";
@@ -505,7 +506,7 @@ it("scopes credentials to their owner and rechecks membership after removal",asy
 });
 
 it("preserves a signed agreement after withdrawal and binds a revocable personal credential to the actual subject",async()=>{
-  const {user,db}=await network();
+  const {user,db,store,apiUrl}=await network();
   const buyer=user("work_client"),seller=user("work_author"),other=user("work_recruiter");
   const offer=await seller.post("提供工程技术服务","系统性能调优",{domain:"custom",role:"supply",fields:{skill:"KV Cache"}});
   const match=(await buyer.post("采购工程技术服务","性能调优",{domain:"custom",role:"demand",constraints:[{op:"eq",field:"skill",value:"KV Cache"}]})).cards[0];
@@ -544,17 +545,67 @@ it("preserves a signed agreement after withdrawal and binds a revocable personal
   const capability=records?.[0];
   if(!capability)throw new Error("No delivery credential");
   expect(capability).toMatchObject({source:"delivery",verified:true,contribution:"individual"});
+  const mine=()=>ownerRecords(store,seller.id);
+  expect(mine()).toMatchObject([{title:"KV Cache",partner:"",contribution:"履约证明 · 由我负责"}]);
+  expect(ownerRecords(store,other.id)).toEqual([]);
+  expect(ownerRecords(store,seller.id,true)).toEqual([]);
+  const id=mine()[0]?.id;
+  if(!id || !capability.projectId)throw Error("Missing history");
+  expect(id).not.toBe(capability.projectId);
+  store.inbox.enable();
+  const work={id:"work_2026",title:"Poster",summary:"Print",shared:true};
+  const portfolio=async(who:typeof buyer,owner=seller.id,body?:object,status=200)=>{
+    const res=await fetch(apiUrl+"/v1/platform/portfolio/"+owner,{method:body?"POST":"GET",
+      headers:{"content-type":"application/json",authorization:"Bearer "+who.token},...(body?{body:JSON.stringify(body)}:{})});
+    expect(res.status).toBe(status);
+    if(status===200)expect(res.headers.get("cache-control")).toContain("no-store");
+    return await res.json() as Record<string,unknown>;
+  };
+  const legacy={...await portfolio(seller),records:[capability.projectId,id],works:[work],
+    collaborations:[{id,shared:true,contribution:"private-only"}]};
+  const profile=await portfolio(seller,seller.id,legacy);
+  const assertVisitors=async(visible:boolean)=>{
+    for(const who of [buyer,other]){
+      const view=await portfolio(who);
+      expect(view).toMatchObject({works:visible?[work]:[],collaborations:[]});
+      for(const field of [capability.projectId,id,"private-only","collaborationId","privateLinks","records","由我负责"]) {
+        expect(JSON.stringify(view)).not.toContain(field);
+      }
+    }
+  };
+  await assertVisitors(true);
+  // Simulate a pre-upgrade profile, including unknown work metadata.
+  db.prepare("UPDATE actor_portfolios SET data=? WHERE actor=?")
+    .run(JSON.stringify({...legacy,works:[{...work,collaborationId:id,review:"private-only"}]}),seller.id);
+  await assertVisitors(true);
+  const linked={...profile,works:[{...work,collaborationId:id}]};
+  await portfolio(other,other.id,{...linked,revision:0},403);
+  const saved=await portfolio(seller,seller.id,linked);
+  expect(JSON.stringify(saved)).not.toContain(id);
+  expect(mine()).toMatchObject([{id,workId:work.id}]);
+  await assertVisitors(true);
+  const hidden=await portfolio(seller,seller.id,{...saved,records:[id],works:[{...work,shared:false}]});
+  expect(mine()).toMatchObject([{id,workId:work.id}]);
+  await assertVisitors(false);
+  const unlinked=await portfolio(seller,seller.id,{...hidden,works:[{...work,collaborationId:""}]});
+  expect(mine()[0]?.workId).toBeUndefined();
+  const last=await portfolio(seller,seller.id,{...linked,revision:unlinked.revision});
   const text="求职工程师，我负责过 KV Cache 优化";
   await other.send({kind:"preview",text,capability},403);
   await seller.send({kind:"preview",text,capability:{...capability,name:"数据分析"}},403);
   const credentialPost=await seller.post(text,"性能优化工程师",{capability});
   const hiring=await other.post("招聘有真实 KV Cache 优化经验的工程师，需本人负责","招聘工程师");
   expect(hiring.cards[0]).toMatchObject({status:"SATISFIED",capability:{source:"delivery",verified:true}});
+  expect(hiring.cards[0]?.capability).toMatchObject({contribution:"participant",completedAt:""});
   expect(JSON.stringify(hiring)).not.toContain(capability.projectId);
   const unbound=await seller.send({kind:"preview",previousId:credentialPost.intentId,text:"杭州可面试"});
   expect(unbound.draft?.facts.verified).toBeUndefined();
   const draft=await seller.send({kind:"preview",text,capability});
   await buyer.send({kind:"revokeAttestation",confirmed:true,matchId});
+  expect(mine()).toEqual([]);
+  expect(JSON.stringify(await portfolio(seller))).not.toContain(id);
+  await portfolio(seller,seller.id,{...last,career:"Engineer"});
+  await assertVisitors(true);
   expect((await seller.send({kind:"credentials"})).credentials).toEqual([]);
   expect((await other.send({kind:"list"})).cards).toEqual([]);
   await seller.send({kind:"publish",draftId:draft.draftId,summary:"求职",alias:"工程师",disclosed:[],confirmed:true},409);

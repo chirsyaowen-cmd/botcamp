@@ -44,13 +44,20 @@ export class SocialInbox {
     `);
     // Existing stars keep their order and ownership. Never expose source IDs
     // for unavailable rows, even when two people starred the same message.
-    if (!this.db.prepare("PRAGMA table_info(im_stars)").all().some(c=>c["name"]==="star_id")) {
-      this.db.exec("ALTER TABLE im_stars ADD COLUMN star_id TEXT");
-    }
-    this.db.exec(`
-      UPDATE im_stars SET star_id=lower(hex(randomblob(16))) WHERE star_id IS NULL;
-      CREATE UNIQUE INDEX IF NOT EXISTS im_stars_id ON im_stars(star_id);
-    `);
+    this.store.runAtomicTransaction(() => {
+      if (!this.db.prepare("PRAGMA table_info(im_stars)").all().some(c=>c["name"]==="star_id")) {
+        this.db.exec("ALTER TABLE im_stars ADD COLUMN star_id TEXT");
+      }
+      this.db.exec("CREATE UNIQUE INDEX IF NOT EXISTS im_stars_id ON im_stars(star_id)");
+      // Backfill once with the same opaque handles as new stars on either storage driver.
+      const missing = this.db.prepare("SELECT actor,message FROM im_stars WHERE star_id IS NULL LIMIT 500");
+      const assign = this.db.prepare("UPDATE im_stars SET star_id=? WHERE actor=? AND message=? AND star_id IS NULL");
+      for (;;) {
+        const rows = missing.all();
+        for (const row of rows) assign.run(randomUUID(), String(row.actor), String(row.message));
+        if (rows.length < 500) break;
+      }
+    });
     this.restoreIntroductions();
     this.active = true;
   }

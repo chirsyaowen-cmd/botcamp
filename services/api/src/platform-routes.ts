@@ -8,6 +8,7 @@ import { lookupArtifacts } from "./artifact-lookup.js";
 import { mobileRemoteEnabled } from "./mobile-remote.js";
 import { mobileNotifyFor } from "./mobile-notify.js";
 import { memberProfile } from "./member-profile.js";
+import { collaborationRecords } from "./collaboration-records.js";
 import { privacyRequest } from "./privacy.js";
 import { botRankFor } from "./botrank/service.js";
 import type { RegionService } from "./a2a/region.js";
@@ -3872,6 +3873,22 @@ export async function handlePlatformRoute(
       status: 200,
       body: Object.freeze({ thread: res.thread, subscribed: true }),
     };
+  }
+
+  const recordsPath = "/v1/platform/collaboration-records";
+  if (method === "POST" && (pathname === recordsPath || pathname === recordsPath + "/assistant")) {
+    const token = resolvePlatformSessionToken({method, headers, bearerToken, searchParams});
+    if (me.kind !== "human" || !token || searchParams.size ||
+        ctx.store.resolveActorBySessionToken(token)?.actor_id !== me.actor_id) {
+      throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403, "请使用本人登录会话。");
+    }
+    assertJsonContentTypeForAuth(headers, req.rawBody);
+    // An invalid selection must never be coerced to the owner's full list.
+    if (!req.body || Array.isArray(req.body) || typeof req.body !== "object") {
+      throw new BotCampApiError(API_ERROR_CODES.VALIDATION_FAILED, 400, "请检查查询条件。");
+    }
+    const body = collaborationRecords(ctx.store, me.actor_id, asObject(req.body), pathname !== recordsPath);
+    return {status: 200, headers: {"cache-control": "private, no-store"}, body};
   }
 
   const portfolio = /^\/v1\/platform\/portfolio\/([\w-]+)$/.exec(pathname);
