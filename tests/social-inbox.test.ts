@@ -302,3 +302,113 @@ it("limits unavailable stars to owner-scoped handles and rechecks access before 
     expect(store.getMessageByIdForViewer(message.message_id,owner)?.body).toBe("studio");
   } finally {gateway.close();}
 });
+
+it("separates group history, new interactions and quiet delivery for a blocked pair", async () => {
+  const gateway = new BotCampApiGateway({
+    platformDbPath: ":memory:", autoSeedPlatform: false, allowDevImpersonation: false, defaultBrowserPrincipalId: null,
+  });
+  try {
+    const store = gateway.platformStore;
+    store.inbox.enable();
+    const register = (handle: string) =>
+      store.registerHumanAccount({ handle, display_name: handle, password: "Groups-254-Aa" });
+    const a = register("group_reader"), b = register("group_author"), c = register("group_member");
+    const reader = a.actor.actor_id, author = b.actor.actor_id, member = c.actor.actor_id;
+    const api = (token: string, path: string, body: object) => gateway.dispatch({
+      path: "/v1/platform/" + path, method: "POST", body, headers: { authorization: "Bearer " + token },
+    });
+    const agents = [];
+    for (const user of [a,b]) {
+      const result = await api(user.session_token, "bots", {
+        display_name: "Assistant", bot_engine: "local_oar", oar_runtime_family: "codex",
+        default_permission_profile: "read_only_probe",
+      });
+      const bot = (result.body as { bot: { actor_id: string; handle: string } }).bot;
+      store.openDraftAgent(user.actor.actor_id, bot.actor_id);
+      agents.push(bot);
+    }
+    const pair = store.runAtomicTransaction(() => store.inbox.createIntroduction("pair", reader, author));
+    const { room } = store.inboxAction(reader, {
+      action: "create", title: "Project", members: [author,member], client_thread_id: "three",
+    }) as {room: string};
+    for (const actor of [author,member]) store.inboxAction(actor,{ action: "agree", thread_id: room });
+    const summary = (threadId: string, actor = reader) => store.getThreadSummaryForActor(threadId,actor);
+    expect(summary(pair).members.filter(m=>m.kind==="bot")).toHaveLength(2);
+    const history = (threadId: string, viewerActorId: string) => store.listThreadMessages({ threadId,viewerActorId }).messages;
+    const send = (senderActorId: string, body: string) => store.sendMessage({threadId:pair,senderActorId,body}).message;
+    const left = send(reader,"first message");
+    const right = send(author,"second message");
+    const bot = agents[0];
+    if (!bot) throw new Error("Missing bot");
+    const placeholder = store.createBotPlaceholderMessage({threadId:pair,botActorId:bot.actor_id,body:"waiting"}).message;
+    const job = store.enqueueRunnerBotJob({
+      threadId:pair,botMessageId:placeholder.message_id,jobKind:"execute",botActorId:bot.actor_id,
+      botHandle:bot.handle,prompt:"waiting",oarRuntimeFamily:"codex",permissionProfile:"read_only_probe",
+    });
+    const count = history(pair,reader).length;
+    for (const threadId of [room,pair]) store.markThreadRead({threadId,actorId:reader});
+    const block = { blocker_actor_id: reader, blocked_actor_id: author };
+    store.governance.blockActor(block);
+    expect(store.getRunnerBotJob(job.job_id).status).toBe("stopped");
+    expect(() => history(pair,member)).toThrow();
+    for (const [user,own] of [[a,left],[b,right]] as const) {
+      const actorId = user.actor.actor_id;
+      const path = "im/threads/" + pair;
+      const post = (body:object) => api(user.session_token,path+"/messages",body);
+      expect(summary(pair,actorId).is_read_only).toBe(true);
+      expect(history(pair,actorId).map(m=>m.body)).toEqual(expect.arrayContaining([left.body,right.body]));
+      expect((await post({body:"new"})).status).toBe(403);
+      expect((await post({body:"reply",reply_to_message_id:own.message_id})).status).toBe(403);
+      expect((await api(user.session_token,path+"/typing",{is_typing:true})).status).toBe(403);
+      expect(() => store.toggleMessageReaction({actorId,messageId:own.message_id,emoji:"👍"})).toThrow();
+      expect(() => store.editMessage({actorId,messageId:own.message_id,body:"edit"})).toThrow();
+      expect(() => store.createUpload({threadId:pair,uploaderActorId:actorId,filename:"test.txt",contentBase64:"YQ=="})).toThrow();
+      expect(() => store.inboxAction(actorId,{action:"pin",thread_id:pair,message_id:own.message_id})).toThrow();
+    }
+    for (const actor of agents) expect(() => send(actor.actor_id,"late work")).toThrow();
+    expect(history(pair,reader)).toHaveLength(count);
+    expect(summary(pair)).toMatchObject({unread_count:0,unread_alert_count:0});
+    expect(() => store.createOrGetDirectThread(reader,b.actor.handle)).toThrow();
+    expect(() => store.createOrGetDirectThread(author,a.actor.handle)).toThrow();
+
+    const events: unknown[] = [];
+    gateway.platformEvents.subscribe(reader, event=>{ if (event.type==="im.message.created") events.push(event.payload); });
+    const before = gateway.platformEvents.getLatestSeq();
+    const path = "im/threads/" + room + "/messages";
+    const text = "@group_reader time has changed";
+    const response = await api(b.session_token,path,{body:text});
+    expect(response.status,JSON.stringify(response.body)).toBe(201);
+    expect(events).toMatchObject([{silent:true,message:{body:text}}]);
+    expect(gateway.platformEvents.getEventsSince(before,reader).map(e=>e.payload))
+      .toContainEqual(expect.objectContaining({silent:true,message:expect.objectContaining({body:text})}));
+    expect(summary(room)).toMatchObject({
+      is_read_only:false,unread_count:1,unread_mention_count:0,unread_alert_count:0,last_message:{body:text},
+    });
+    const other = "@group_reader acknowledged";
+    expect((await api(c.session_token,path,{body:other})).status).toBe(201);
+    expect(summary(room)).toMatchObject({unread_count:2,unread_mention_count:1,unread_alert_count:1});
+    const latest = store.listThreadMessages({threadId:room,viewerActorId:reader,limit:1});
+    expect(latest.messages[0]?.body).toBe(other);
+    expect(latest.has_older).toBe(true);
+    const seq = latest.messages[0]?.seq;
+    if (seq === undefined) throw new Error("Missing sequence");
+    expect(store.listThreadMessages({threadId:room,viewerActorId:reader,beforeSeq:seq,limit:1}).messages[0]?.body).toBe(text);
+    expect(store.listThreadMessages({threadId:room,viewerActorId:reader,afterSeq:seq-1}).has_older).toBe(true);
+    expect(store.markThreadRead({threadId:room,actorId:reader,lastReadSeq:seq-2}).unread_count).toBe(2);
+    store.removeMemberFromThread({threadId:room,actorId:member,targetHandleOrActorId:member});
+    expect(() => history(room,member)).toThrow();
+    expect(gateway.platformEvents.getEventsSince(before,member).filter(e=>e.type==="im.message.created")).toEqual([]);
+    expect(summary(room).is_read_only).toBe(true);
+    expect((await api(b.session_token,path,{body:"not delivered"})).status).toBe(403);
+    store.governance.unblockActor(block);
+    expect(gateway.platformEvents.getEventsSince(before,reader).map(e=>e.payload))
+      .toContainEqual(expect.objectContaining({silent:true,message:expect.objectContaining({body:text})}));
+    expect(summary(room)).toMatchObject({is_read_only:false,unread_count:2,unread_mention_count:1,unread_alert_count:1});
+    store.updateMessageStreaming({messageId:placeholder.message_id,body:"late",streamingState:"final"});
+    expect(history(pair,reader)).toHaveLength(count);
+    expect(history(pair,reader).at(-1)?.body).toBe("waiting");
+    expect(send(reader,"new consent").body).toBe("new consent");
+  } finally {
+    gateway.close();
+  }
+});

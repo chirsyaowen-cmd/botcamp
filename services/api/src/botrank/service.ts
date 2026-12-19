@@ -573,6 +573,7 @@ export class BotRankService {
       if(a.kind==="pause"){
         const listing=active(db,owner,g,id);
         changePause(db,listing,a.revision);
+        this.store.notices.pauseSearch(id);
         this.introductions.stopIntent(id);
         stopUnsigned(db,id);
         if(decode(listing).profileIdentity)clearGrant(db,id);

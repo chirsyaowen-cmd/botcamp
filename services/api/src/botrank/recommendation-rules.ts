@@ -2,14 +2,18 @@ import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { BotCampApiError, type RankView, type RecommendationFeedbackAction, type RecommendationRule } from "@botcamp/contracts";
 import { clean, invalid } from "../circle-rules.js";
-import { resolveMatch } from "./recommend.js";
+import { opportunityKey, resolveMatch } from "./recommend.js";
 import { access, atomic, decode, digest, learning, lockPersonalOwner, stale, table, unavailable, type IntentRow } from "./store.js";
 
+// The deployed rules table accepts only person, pause and keyed scopes.
+// Reserve a distinct key namespace for a pair of searches. It can never be
+// an activity key and old installations cannot mistake it for a person rule.
+const opportunityPrefix = "opportunity:";
 const week = 7 * 86_400_000;
 type Direction = {key:string; label:string};
 type RuleRow = {
   id:string; name:string; scope:RecommendationRule["scope"]; source:RecommendationRule["source"];
-  started_at:number; until_ms:number|null; restored_at:number|null; direction_label:string;
+  direction_key:string; started_at:number; until_ms:number|null; restored_at:number|null; direction_label:string;
 };
 
 // These are activities, not industries. Do not equate editing, generating,
@@ -98,6 +102,7 @@ export function migrateFeedback(db:DatabaseSync) {
 // cannot be revived by a restore. Fresh recommendations check only "now".
 export function suppressionFilter(db:DatabaseSync,owner:string,now:number,since?:number) {
   const peers=new Map<string,Set<string>>();
+  const skipped=new Set<string>();
   if(table(db,"br_recommendation_rules")){
     const start=since??now;
     const rows=db.prepare(`SELECT peer,direction_key FROM br_recommendation_rules
@@ -105,14 +110,17 @@ export function suppressionFilter(db:DatabaseSync,owner:string,now:number,since?
       AND (restored_at IS NULL OR restored_at${since===undefined?">":">="}?)`).all(owner,now,start,start);
     for(const row of rows){
       const id=String(row.peer), keys=peers.get(id)??new Set<string>();
-      keys.add(String(row.direction_key));
+      const key=String(row.direction_key);
+      if(key.startsWith(opportunityPrefix))skipped.add(id);
+      keys.add(key);
       peers.set(id,keys);
     }
   }
-  function suppressed(peer:string,mine?:IntentRow|string) {
+  function suppressed(peer:string,mine?:IntentRow|string,match?:string|readonly [IntentRow,IntentRow]) {
     const keys=peers.get(peer);
     if(!keys)return false;
     if(keys.has(""))return true;
+    if(match && skipped.has(peer) && keys.has(opportunityPrefix+opportunityKey(db,match)))return true;
     const key=typeof mine==="string"?mine:mine && directionFor(mine,db)?.key;
     return !!key && keys.has(key);
   }
@@ -120,7 +128,8 @@ export function suppressionFilter(db:DatabaseSync,owner:string,now:number,since?
 }
 
 function project(row:RuleRow,now:number):RecommendationRule {
-  return {id:row.id,name:row.name,scope:row.scope,source:row.source,startedAt:row.started_at,
+  const scope=row.direction_key.startsWith(opportunityPrefix)?"opportunity":row.scope;
+  return {id:row.id,name:row.name,scope,source:row.source,startedAt:row.started_at,
     active:row.restored_at===null && (row.until_ms===null||row.until_ms>now),
     ...(row.until_ms===null?{}:{until:row.until_ms}),
     ...(row.direction_label?{direction:row.direction_label}:{})};
@@ -133,7 +142,7 @@ export function feedbackRuleOwners(db:DatabaseSync,owner:string) {
 
 // Legacy listings keep their alias. Only profile-backed matches follow a
 // display-name change. Never expose the underlying actor ID with the rule.
-const readRules=`SELECT r.id,r.scope,r.source,r.started_at,r.until_ms,r.restored_at,r.direction_label,
+const readRules=`SELECT r.id,r.scope,r.source,r.started_at,r.until_ms,r.restored_at,r.direction_key,r.direction_label,
   CASE WHEN r.profile_identity=1 THEN a.display_name ELSE r.name END AS name
   FROM br_recommendation_rules r JOIN platform_actors a ON a.actor_id=r.peer WHERE r.owner=?`;
 export function feedbackRules(db:DatabaseSync,owner:string) {
@@ -141,7 +150,20 @@ export function feedbackRules(db:DatabaseSync,owner:string) {
   const rows=db.prepare(`${readRules}
     AND restored_at IS NULL AND (until_ms IS NULL OR until_ms>?) ORDER BY started_at DESC,id`)
     .all(owner,now) as unknown as RuleRow[];
-  return rows.map(r=>project(r,now));
+  // Resolve titles only from impressions the owner can still inspect. A
+  // withdrawal or block must not leave a copy of another person's text here.
+  const summaries=new Map<string,string>();
+  if(rows.some(r=>r.direction_key.startsWith(opportunityPrefix))){
+    for(const card of feedbackCandidates(db,owner,true)){
+      if(card.opportunity)summaries.set(opportunityPrefix+card.opportunity,card.summary);
+    }
+  }
+  return rows.map(row=>{
+    const rule=project(row,now);
+    const summary=summaries.get(row.direction_key);
+    if(summary && summary!==rule.direction)rule.opportunitySummary=summary;
+    return rule;
+  });
 }
 
 function response(db:DatabaseSync,owner:string,id?:string):RankView {
@@ -149,7 +171,7 @@ function response(db:DatabaseSync,owner:string,id?:string):RankView {
   if(id){
     const row=db.prepare(readRules+" AND r.id=?").get(owner,id);
     if(!row)unavailable();
-    view.feedbackReceipt=project(row as unknown as RuleRow,Date.now());
+    view.feedbackReceipt=view.feedbackRules?.find(r=>r.id===id)??project(row as unknown as RuleRow,Date.now());
   }
   return view;
 }
@@ -167,19 +189,22 @@ export function feedbackReplay(db:DatabaseSync,owner:string,requestId:string,bod
 
 // Only resolve people from this viewer's own still-authorized impressions.
 // Collapse successive reloads, never distinct participants with the same name.
-export function feedbackCandidates(db:DatabaseSync,owner:string) {
-  const result:{peer:string;name:string;recommendationId:string;direction?:string}[]=[];
+export function feedbackCandidates(db:DatabaseSync,owner:string,skippedOnly=false) {
+  const result:{peer:string;name:string;summary:string;recommendationId:string;direction?:string;opportunity?:string}[]=[];
   const grant=access(db,owner);
+  const relevant=skippedOnly?`AND EXISTS (SELECT 1 FROM br_recommendation_rules r
+    WHERE r.owner=e.viewer AND r.peer=e.peer AND r.restored_at IS NULL AND r.direction_key LIKE 'opportunity:%')`:"";
   const rows=db.prepare(`SELECT id,match_id,candidate,intent,peer FROM (
     SELECT id,match_id,candidate,intent,peer,row_number() OVER (PARTITION BY match_id ORDER BY exposed DESC,id) AS n
-    FROM botrank_recommendations WHERE viewer=? AND subject='human' AND scope='members' AND expires>?
+    FROM botrank_recommendations e WHERE viewer=? AND subject='human' AND scope='members' AND expires>? ${relevant}
   ) AS visible WHERE n=1`).all(owner,Date.now());
   for(const row of rows){
     try{
       const {mine,peer}=resolveMatch(db,owner,grant,String(row.match_id));
       if(mine.id!==row.intent || peer.id!==row.candidate || peer.owner!==row.peer)continue;
       const direction=directionFor(mine,db)?.label;
-      result.push({peer:peer.owner,name:peer.alias,recommendationId:String(row.id),...(direction?{direction}:{})});
+      result.push({peer:peer.owner,name:peer.alias,summary:peer.summary,recommendationId:String(row.id),
+        ...(skippedOnly?{opportunity:opportunityKey(db,[mine,peer])}:{}),...(direction?{direction}:{})});
     }catch(error){
       if(!(error instanceof BotCampApiError) || (error.httpStatus!==403 && error.httpStatus!==404))throw error;
     }
@@ -187,28 +212,35 @@ export function feedbackCandidates(db:DatabaseSync,owner:string) {
   return result;
 }
 
-function setRule(db:DatabaseSync,owner:string,action:Extract<RecommendationFeedbackAction,{kind:"feedbackSet"}>,
-  source:RecommendationRule["source"],now:number) {
-  const {scope}=action;
-  if(!["pause","person","direction"].includes(scope))invalid("请核对反馈范围。");
-  const trace=learning(db).trace(owner,clean(action.recommendationId,128,"推荐"));
+export function feedbackTarget(db:DatabaseSync,owner:string,recommendationId:string) {
+  const trace=learning(db).trace(owner,clean(recommendationId,128,"推荐"));
   if(!trace || (trace.scope!=="members" && !trace.scope.startsWith("circle:")))unavailable();
   const grant=access(db,owner,trace.scope==="members"?undefined:trace.scope.slice(7));
   const {mine,peer}=resolveMatch(db,owner,grant,trace.matchId);
   const other=decode(peer);
   if(mine.id!==trace.intentId || peer.id!==trace.candidateId || other.organizationName ||
      (other.domain==="agent" && other.role==="supply"))unavailable();
-  const direction=scope==="direction"?directionFor(mine,db):undefined;
+  return {mine,peer,other};
+}
+
+function setRule(db:DatabaseSync,owner:string,action:Extract<RecommendationFeedbackAction,{kind:"feedbackSet"}>,
+  source:RecommendationRule["source"],now:number) {
+  const {scope}=action;
+  if(!["pause","person","direction","opportunity"].includes(scope))invalid("请核对反馈范围。");
+  const {mine,peer,other}=feedbackTarget(db,owner,action.recommendationId);
+  const skip=scope==="opportunity";
+  const storedScope=skip?"direction":scope;
+  const direction=skip||scope==="direction"?directionFor(mine,db):undefined;
   if(scope==="direction" && !direction)invalid("请先明确这条意图的合作方向。");
-  const key=direction?.key??"";
+  const key=skip?opportunityPrefix+opportunityKey(db,[mine,peer]):direction?.key??"";
   const existing=db.prepare(`SELECT id FROM br_recommendation_rules WHERE owner=? AND peer=?
     AND scope=? AND direction_key=? AND restored_at IS NULL AND (until_ms IS NULL OR until_ms>?)`)
-    .get(owner,peer.owner,scope,key,now);
+    .get(owner,peer.owner,storedScope,key,now);
   if(existing)return String(existing.id);
   const id=randomUUID();
   db.prepare(`INSERT INTO br_recommendation_rules
     (id,owner,peer,name,profile_identity,scope,direction_key,direction_label,started_at,until_ms,source)
-    VALUES(?,?,?,?,?,?,?,?,?,?,?)`).run(id,owner,peer.owner,peer.alias,Number(!!other.profileIdentity),scope,key,direction?.label??"",now,scope==="pause"?now+week:null,source);
+    VALUES(?,?,?,?,?,?,?,?,?,?,?)`).run(id,owner,peer.owner,peer.alias,Number(!!other.profileIdentity),storedScope,key,direction?.label??(skip?mine.summary.slice(0,60):""),now,scope==="pause"?now+week:null,source);
   return id;
 }
 

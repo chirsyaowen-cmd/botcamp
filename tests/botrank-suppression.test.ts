@@ -167,3 +167,65 @@ it("supports confirmed custom activity labels across revisions without exposing 
     recommendationId:ambiguous.cards[0]?.recommendationId})).rejects.toThrow();
   expect((await rank.request(viewer,{kind:"feedbackList"})).feedbackRules).toHaveLength(1);
 });
+
+it("skips only the owner's pair of search roots across new impressions and edits by either party",async()=>{
+  const rank=botRankFor(store);
+  const source=await publish(producer,"本周六一起拍视频",{},{autonomy:"clarify"});
+  const first=await publish(viewer,shoot);
+  const list=(intentId?:string)=>rank.request(viewer,{kind:"list",intentId});
+  const [card]=first.cards;
+  const [refreshed]=(await list()).cards;
+  if(!card||!refreshed)throw Error("Missing collaboration");
+  expect(refreshed.recommendationId).not.toBe(card.recommendationId);
+  const skip={kind:"feedbackSet",scope:"opportunity",recommendationId:card.recommendationId,requestId:randomUUID()};
+  await expect(rank.request(producer,skip)).rejects.toMatchObject({httpStatus:404});
+  const {feedbackReceipt:receipt}=await rank.request(viewer,skip);
+  expect(receipt).toMatchObject({name:"producer",scope:"opportunity",active:true,direction:shoot,opportunitySummary:"本周六一起拍视频"});
+  expect(receipt).not.toHaveProperty("until");
+  expect((await rank.request(viewer,{...skip,requestId:randomUUID(),recommendationId:refreshed.recommendationId})).feedbackReceipt).toEqual(receipt);
+  expect((await list()).cards).toEqual([]);
+  expect((await rank.request(producer,{kind:"list"})).cards).toHaveLength(1);
+  expect((await rank.request(producer,{kind:"feedbackList"})).feedbackRules).toEqual([]);
+  await expect(rank.request(viewer,{kind:"ask",matchId:card.matchId,confirmed:true})).rejects.toThrow();
+  await rank.request(producer,{kind:"ask",matchId:card.matchId},()=>true,true);
+  expect(store.getDatabaseHandle().prepare("SELECT * FROM br_questions WHERE recipient=?").all(viewer)).toHaveLength(0);
+  expect(store.getDatabaseHandle().prepare("SELECT * FROM botrank_events WHERE viewer=?").all(viewer)).toHaveLength(0);
+
+  await publish(producer,"本周六一起拍视频，下午见面",{previousId:source.intentId});
+  const revised=await publish(viewer,"希望一起拍视频",{previousId:first.intentId});
+  expect(revised.cards).toEqual([]);
+  expect((await list()).cards).toEqual([]);
+  expect((await rank.request(viewer,{kind:"feedbackList"})).feedbackRules?.[0]).not.toHaveProperty("opportunitySummary");
+  await publish(producer,"下周六一起拍视频");
+  expect((await list()).cards).toMatchObject([{summary:"下周六一起拍视频"}]);
+  await publish(producer,discuss);
+  expect((await publish(viewer,discuss)).cards).toMatchObject([{summary:discuss}]);
+  const restore={kind:"feedbackRestore",id:receipt?.id,requestId:randomUUID()};
+  await rank.request(viewer,restore);
+  expect((await rank.request(viewer,skip)).feedbackReceipt?.active).toBe(false);
+  expect((await rank.request(viewer,{kind:"feedbackList"})).feedbackRules).toEqual([]);
+  expect((await list(revised.intentId)).cards).toHaveLength(1);
+});
+
+
+it("distinguishes two skipped events from the same person without replaying revoked summaries", async()=>{
+  const rank=botRankFor(store);
+  const skip=async()=>{
+    const [card]=(await rank.request(viewer,{kind:"list"})).cards;
+    if(!card)throw Error("Missing event");
+    return (await rank.request(viewer,{kind:"feedbackSet",scope:"opportunity",
+      recommendationId:card.recommendationId,requestId:randomUUID()})).feedbackReceipt;
+  };
+  await publish(producer,"周六一起拍视频");
+  await publish(viewer,shoot);
+  const first=await skip();
+  await publish(producer,"周日一起拍视频");
+  const second=await skip();
+  const rules=async()=>(await rank.request(viewer,{kind:"feedbackList"})).feedbackRules;
+  expect((await rules())?.map(r=>r.opportunitySummary).sort()).toEqual(["周六一起拍视频","周日一起拍视频"].sort());
+  store.governance.blockActor({blocker_actor_id:producer,blocked_actor_id:viewer});
+  expect((await rules())?.every(r=>!r.opportunitySummary)).toBe(true);
+  await rank.request(viewer,{kind:"feedbackRestore",id:first?.id,requestId:randomUUID()});
+  expect(await rules()).toMatchObject([{id:second?.id}]);
+  expect((await rank.request(viewer,{kind:"list"})).cards).toEqual([]);
+});

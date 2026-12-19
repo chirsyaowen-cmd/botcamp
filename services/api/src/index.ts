@@ -2072,6 +2072,28 @@ export class BotCampApiGateway {
         })
       : undefined;
     this.platformEvents.configureAccessChecks({
+      quietGroupMessage: (room, viewer, sender, event, blocked) => {
+        const data = event.payload as {reason?:string; message?:{message_id?:string}; update_kind?:string};
+        const id = data?.message?.message_id;
+        if (!blocked) {
+          // Replay after an unblock must preserve the original quiet delivery.
+          if (!id || !this.platformStore.getDatabaseHandle().prepare(
+            "SELECT 1 FROM im_group_quiet WHERE message=? AND viewer=?",
+          ).get(id, viewer)) return undefined;
+        }
+        // Rehydrate for this reader, including on replay and cross-node delivery.
+        // Never forward the sender's snapshot of private links or grants.
+        if ((blocked && !this.platformStore.isGroupHistory(room, sender)) ||
+            !this.platformStore.canActorAccessThreadForSse(room, viewer)) return null;
+        if (event.type==="im.thread.updated" && ["new_message","message_edited","message_retracted"].includes(data.reason??"")) {
+          return {thread_id:room,reason:data.reason,silent:true};
+        }
+        if (event.type!=="im.message.created" && event.type!=="im.message.updated") return null;
+        if (!id) return null;
+        const message=this.platformStore.getMessageByIdForViewer(id,viewer,true);
+        if (!message || message.thread_id!==room || message.sender.actor_id!==sender) return null;
+        return {thread_id:room,message_id:id,message,update_kind:data.update_kind,silent:true};
+      },
       isBlockedBetween: (actorA, actorB) =>
         this.platformStore.isBlockedEitherDirection(actorA, actorB),
       resolveActorIdByHandle: (handle) =>

@@ -3,6 +3,8 @@ import {mkdtempSync,rmSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {afterEach,expect,it,vi} from "vitest";
+import {newTiming} from "../packages/contracts/src/index.js";
+import {upcomingBrief} from "../services/api/src/botrank/opportunity-notice.js";
 import type {RankView} from "../packages/contracts/src/index.js";
 import {BotCampApiGateway,type PlatformMessageView} from "../services/api/src/index.js";
 import {classify,deadline,wallTime} from "../services/api/src/notice-time.js";
@@ -247,4 +249,16 @@ it("accepts the same private turn through the shared agent route and never creat
   expect((await turn("已经发了")).status).toBe(200);
   expect(notices()[0]?.body).toBe("已完成");
   expect(gateway.platformStore.getDatabaseHandle().prepare("SELECT * FROM workspace_tasks").all()).toHaveLength(0);
+});
+
+it("plans the next available local digest across one-day exceptions, DST gaps and delivered dates",()=>{
+  const policy=newTiming("America/New_York");
+  policy.brief=9*60;
+  policy.once={day:"2026-03-08",minute:150};
+  const now=Date.parse("2026-03-07T20:00:00Z");
+  expect(upcomingBrief(policy,now,()=>false)).toBe(Date.parse("2026-03-08T07:00:00Z"));
+  expect(upcomingBrief(policy,now,day=>day==="2026-03-08")).toBe(Date.parse("2026-03-09T13:00:00Z"));
+  policy.once={day:"2026-03-07",minute:16*60};
+  expect(upcomingBrief(policy,now,()=>false)).toBe(Date.parse("2026-03-07T21:00:00Z"));
+  expect(upcomingBrief(policy,now,day=>day==="2026-03-07")).toBe(Date.parse("2026-03-08T13:00:00Z"));
 });

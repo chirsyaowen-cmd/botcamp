@@ -6,7 +6,7 @@ import {
   introductionCommand, isRecommendationFeedbackTurn, preferencePlan, importMemory, reviewMemory, personalPrompt, parsePersonalSummary, collaborationEndpoint, draftComparisonEndpoint, scheduleRunEndpoint, isConfirmedPost, type ConfirmedPostInput,
   isSyncWriteKey, previewMemorySupplement, previewMemorySync, syncInboxReceipt, syncInboxRequest, syncTemplate,
   personalKinds, memorySyncStatementLimit, memorySyncPacketLimit, memorySyncItemLimit,
-  matchesCollaborationRecord,
+  matchesCollaborationRecord, isMessageSelection, readSelectedMessage,
   collaborationMcpStatus, regionProjectStatus, type RegionHome, type RegionAction,
 } from "@botcamp/contracts";
 import type {
@@ -210,6 +210,8 @@ const personalTools: readonly ReverseMcpToolDescriptor[] = Object.freeze([
   {name:"personal.compare_drafts",description:"Read and compare only the two draft versions selected by the owner.",
     inputSchema:{type:"object",additionalProperties:false,properties:{}}},
   {name:"personal.specialist_turn",description:"Submit the exact writing request authorized by the owner. Returns only a receipt.",
+    inputSchema:{type:"object",additionalProperties:false,properties:{}}},
+  {name:"personal.read_message",description:"Read one owner-selected group text or private opportunity notice at its current permissions. No sending or history listing.",
     inputSchema:{type:"object",additionalProperties:false,properties:{}}},
   {name:"personal.schedule_run",description:"Read the one scheduled result selected by the owner. Cannot schedule or send anything.",
     inputSchema:{type:"object",additionalProperties:false,properties:{}}},
@@ -868,6 +870,8 @@ class CollaborationTools {
         ...(isConfirmedPost(scope.personal?.confirmedPost) ? {confirmedPost: structuredClone(scope.personal.confirmedPost)} : {}),
         ...(scope.personal?.compareDrafts ? {compareDrafts: {...scope.personal.compareDrafts}} : {}),
         ...(scope.personal?.specialistTurn ? {specialistTurn: {...scope.personal.specialistTurn}} : {}),
+        ...(isMessageSelection(scope.personal?.selectedMessage)
+          ? {selectedMessage: {...scope.personal.selectedMessage}} : {}),
         ...(scope.personal?.scheduleRun && scheduleRunEndpoint(scope.personal.scheduleRun)
           ? {scheduleRun: {...scope.personal.scheduleRun}} : {}),
         ...(scope.personal?.prechat ? {prechat: {...scope.personal.prechat}} : {}),
@@ -944,6 +948,7 @@ class CollaborationTools {
       t.name === "personal.recommendation_feedback" ? !!personal?.recommendationFeedback :
       t.name === "personal.specialist_turn" ? !!personal?.specialistTurn :
       t.name === "personal.publish_confirmed" ? !!personal?.confirmedPost :
+      t.name === "personal.read_message" ? !!personal?.selectedMessage :
       t.name === "personal.schedule_run" ? !!personal?.scheduleRun :
       t.name === "personal.prechat" ? !!personal?.prechat :
       t.name === "personal.file_preview" ? !!personal?.filePreview :
@@ -1168,6 +1173,13 @@ class CollaborationTools {
         if (!turn || Object.keys(args).length) throw humanOnly();
         const {id,client_id,text}=turn;
         return done(await this.#request("/v1/platform/specialists",{action:"delegated",id,client_id,text}) as Record<string,unknown>);
+      }
+      if (tool_name === "personal.read_message") {
+        const selection = this.#scope.personal?.selectedMessage;
+        if (!selection) throw humanOnly();
+        const message = await readSelectedMessage(selection, path => this.#request(path));
+        if (!message) throw new ReverseMcpError("Message unavailable.", 403, "FORBIDDEN_RESOURCE_DOMAIN");
+        return done(message);
       }
       if (tool_name === "personal.schedule_run") {
         const selection = this.#scope.personal?.scheduleRun;

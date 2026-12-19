@@ -4,7 +4,8 @@ import { randomUUID } from "node:crypto";
 import { API_ERROR_CODES, BotCampApiError, type RankView } from "@botcamp/contracts";
 import { assertAllowed, hiddenFeedback, opportunityKey, resolveMatch } from "./botrank/recommend.js";
 import { searchLink, searchPrompts, stillLooking, type SearchLink } from "./botrank/search-notices.js";
-import { access, digest } from "./botrank/store.js";
+import { closingTime, coreFit, explainPriority, upcomingBrief, type Priority } from "./botrank/opportunity-notice.js";
+import { access, digest, table } from "./botrank/store.js";
 import { migrateWatches, resolveChange } from "./botrank/watch.js";
 import { classify, deadline, noticeDefaults, wallTime } from "./notice-time.js";
 import { isValidIanaTimeZone, type PlatformMessageView, type PlatformStore } from "./platform-store.js";
@@ -48,6 +49,10 @@ export class PrivateNotices {
       CREATE TABLE IF NOT EXISTS im_notice_delivery(
         owner TEXT REFERENCES im_notice_settings(owner) ON DELETE CASCADE, slot TEXT, message TEXT UNIQUE,
         sources TEXT, due INTEGER, PRIMARY KEY(owner,slot));
+      CREATE TABLE IF NOT EXISTS im_notice_priority(
+        owner TEXT, source TEXT, closing INTEGER, next_brief INTEGER NOT NULL, valuable INTEGER NOT NULL,
+        PRIMARY KEY(owner,source),
+        FOREIGN KEY(owner,source) REFERENCES im_notice_items(owner,source) ON DELETE CASCADE);
     `);
     migrateWatches(this.db);
   }
@@ -207,6 +212,25 @@ export class PrivateNotices {
     this.add(owner,main,"change","change:"+digest(owner,watch,version),watch,version,Date.now());
   }
 
+  // Invalidate the pending delivery inside the original transaction, even
+  // when the block or pause is lifted before the next scheduler tick.
+  blocked(a:string,b:string){
+    for(const [owner,peer] of [[a,b],[b,a]] as const){
+      this.db.prepare(`UPDATE im_notice_items SET state='unavailable'
+        WHERE owner=? AND state='open' AND kind='progress'
+        AND source IN (SELECT message_id FROM im_messages WHERE sender_actor_id=?)`).run(owner,peer);
+      if(table(this.db,"br_matches"))this.db.prepare(`UPDATE im_notice_items SET state='unavailable'
+        WHERE owner=? AND state='open' AND kind='match' AND COALESCE(NULLIF(room,''),substr(source,7)) IN
+        (SELECT m.id FROM br_matches m JOIN br_intents i ON i.id IN (m.a,m.b) WHERE i.owner=?)`).run(owner,peer);
+    }
+  }
+
+  pauseSearch(id:string){
+    this.db.prepare(`UPDATE im_notice_items SET state='unavailable' WHERE state='open' AND kind='match'
+      AND COALESCE(NULLIF(room,''),substr(source,7)) IN
+      (SELECT id FROM br_matches WHERE a=? OR b=?)`).run(id,id);
+  }
+
   // Visible results and background discovery share a stable per-pair key.
   // Never use a per-display recommendation id as a notification key.
   matches(owner:string,view:RankView,now=Date.now()){
@@ -219,8 +243,12 @@ export class PrivateNotices {
         AND (COALESCE(NULLIF(im_notice_items.room,''),substr(im_notice_items.source,7))<>excluded.room
           OR im_notice_items.main<>excluded.main)`);
     for(const c of view.cards)if(!c.external&&!c.negotiationId){
-      const key=opportunityKey(this.db,c.matchId);
-      record.run(owner,"match:"+key,c.matchId,main.actor_id,view.intentId,now);
+      const source="match:"+opportunityKey(this.db,c.matchId);
+      const prior=this.db.prepare("SELECT created,state FROM im_notice_items WHERE owner=? AND source=?").get(owner,source);
+      if(prior?.state==="sent")continue;
+      const created=Number(prior?.created??now);
+      if(!this.opportunity(owner,{source,room:c.matchId,version:view.intentId,created}))continue;
+      record.run(owner,source,c.matchId,main.actor_id,view.intentId,now);
     }
   }
 
@@ -336,7 +364,7 @@ export class PrivateNotices {
 
   // Briefings and scheduled reports consume the same queue. Once withheld,
   // an old card must not be delivered on expiry or after an undo.
-  matchForNotice(owner:string,item:Pick<Item,"source"|"room"|"version"|"created">,history=false) {
+  private opportunity(owner:string,item:Pick<Item,"source"|"room"|"version"|"created">,history=false) {
     const id=item.room || item.source.slice(6);
     try {
       const {mine,peer,decision}=resolveMatch(this.db,owner,access(this.db,owner),id);
@@ -345,9 +373,17 @@ export class PrivateNotices {
       // intent, membership and block checks as before.
       if(!history)assertAllowed(this.db,mine,peer,Number(item.created));
       if(hiddenFeedback(this.db,mine,peer,id))return;
-      const reason=decision.satisfied[0]??("与你的「"+short(mine.summary)+"」方向相符");
-      return {id,intentId:mine.id,alias:peer.alias,summary:peer.summary,reason};
+      return {id,mine,peer,decision};
     }catch(error){if(error instanceof BotCampApiError)return;throw error;}
+  }
+
+  matchForNotice(owner:string,item:Pick<Item,"source"|"room"|"version"|"created">,history=false) {
+    const result=this.opportunity(owner,item,history);
+    if(!result)return;
+    const {id,mine,peer,decision}=result;
+    const reason=decision.satisfied.filter(k=>k!=="供需角色").join("、");
+    return {id,intentId:mine.id,alias:peer.alias,summary:peer.summary,
+      reason:reason?reason+"相符":"与你的「"+short(mine.summary)+"」方向相符"};
   }
 
   private resolve(i:Item):Link|undefined {
@@ -371,12 +407,12 @@ export class PrivateNotices {
     }
     const m=this.store.getMessageByIdForViewer(source,owner);
     if(!m || m.is_retracted || m.updated_at!==i.version || m.thread_id!==room ||
-        this.store.isBlockedEitherDirection(main,m.sender.actor_id))return;
+        this.store.isBlockedEitherDirection(main,m.sender.actor_id) || this.store.isBlockedEitherDirection(owner,m.sender.actor_id))return;
     return {thread_id:room,message_id:source,label:short(m.body)+(i.kind==="progress"?" · 可查看项目最新讨论":"")};
   }
 
   view(owner:string,id:string,created:string){
-    const d=this.db.prepare("SELECT sources,due FROM im_notice_delivery WHERE owner=? AND message=?").get(owner,id);
+    const d=this.db.prepare("SELECT slot,sources,due FROM im_notice_delivery WHERE owner=? AND message=?").get(owner,id);
     if(!d)return;
     const sources=JSON.parse(String(d["sources"])) as string[];
     const entries=sources.flatMap(key=>{
@@ -391,6 +427,16 @@ export class PrivateNotices {
     const at=wallTime(Date.parse(created),zone);
     const timed=!!d["due"];
     const {item,link}=first;
+    if(item.kind==="match" && d["slot"]===item.source){
+      const priority=this.db.prepare("SELECT closing,next_brief,valuable FROM im_notice_priority WHERE owner=? AND source=?")
+        .get(owner,item.source) as Priority|undefined;
+      const current=this.opportunity(owner,item);
+      if(!priority || !current)return {body:"来源已不可用"};
+      const why=explainPriority(priority,zone,closingTime(this.store,current),coreFit(this.store,current));
+      const notice:PrivateNotice={kind:"match",date:at.day,time:at.time,actionable:false,
+        links:[{...link,label:"查看原推荐 · "+current.peer.alias}]};
+      return {body:current.peer.alias+" · "+short(current.peer.summary)+"。"+why,notice};
+    }
     if(item.kind==="change"){
       const notice:PrivateNotice={kind:"change",date:at.day,time:at.time,actionable:false,
         links:link.match_id?[{...link,label:"查看当前推荐"}]:[]};
@@ -436,7 +482,7 @@ export class PrivateNotices {
       const id="msg_notice_"+randomUUID().replaceAll("-","");
       this.db.prepare("INSERT INTO im_notice_delivery VALUES(?,?,?,?,?)")
         .run(owner,slot,id,JSON.stringify(items.map(i=>i.source)),due);
-      send(main,id,due || items[0]?.kind==="change"?reminderLabel:briefLabel,now);
+      send(main,id,slot.startsWith("brief:")?briefLabel:reminderLabel,now);
       sent.push(id);
     };
     // Change receipts and the generic private IM message commit together.
@@ -464,6 +510,34 @@ export class PrivateNotices {
     const cutoff=at.time>=brief_time && !exists(day)?deadline("今天"+brief_time,now,timezone)??now:undefined;
     const since=Number(this.db.prepare("SELECT since FROM im_notice_settings WHERE owner=?").get(owner)?.["since"]);
     const briefing=cutoff!==undefined && since<=cutoff;
+    // A newly published deadline, changed schedule or newly authorized
+    // evidence may promote a queued opportunity. Commit the decision, slot
+    // and private IM together, before selecting ordinary digest entries.
+    const matches=this.db.prepare(`SELECT * FROM im_notice_items WHERE owner=? AND main=? AND state='open'
+      AND kind='match' ORDER BY created,source`).all(owner,main) as unknown as Item[];
+    const finish=this.db.prepare("UPDATE im_notice_items SET state=? WHERE owner=? AND source=?");
+    let next:number|undefined;
+    for(const item of matches){
+      const current=this.opportunity(owner,item);
+      if(!current){
+        finish.run("unavailable",owner,item.source);
+        continue;
+      }
+      const closing=closingTime(this.store,current);
+      const fit=coreFit(this.store,current);
+      if(!fit && closing===undefined)continue;
+      const planned=briefing && item.created<=cutoff ? now :
+        next??=upcomingBrief(policy,now,date=>!!exists("brief:"+date));
+      if(planned===undefined)continue;
+      const urgent=closing!==undefined && closing<=planned;
+      if(!urgent && !fit)continue;
+      if(!exists(item.source)){
+        this.db.prepare("INSERT INTO im_notice_priority VALUES(?,?,?,?,?)")
+          .run(owner,item.source,urgent?closing:null,planned,Number(!!fit));
+        deliver(item.source,[item],null);
+      }
+      finish.run("sent",owner,item.source);
+    }
     for(const q of searchPrompts(this.store,owner,main,now,policy,briefing?cutoff:undefined)){
       if(exists(q.source))continue;
       const item:Item={...q,owner,main,kind:"search",state:"open",due:null};

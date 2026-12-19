@@ -180,8 +180,8 @@ export function closeIntroductions(store:PlatformStore,owner:string,intentId:str
     try {
       const m=pair(store,owner,id);
       if (m.automatic || !m.enabled || m.takeover || m.peerTaken ||
-        suppressionFilter(db,owner,Date.now())(m.peer.owner,m.mine) ||
-        rankContext(db,m.peer.owner,m.peer.scope,()=>suppressionFilter(db,m.peer.owner,Date.now())(owner,m.peer)) ||
+        suppressionFilter(db,owner,Date.now())(m.peer.owner,m.mine,[m.mine,m.peer]) ||
+        rankContext(db,m.peer.owner,m.peer.scope,()=>suppressionFilter(db,m.peer.owner,Date.now())(owner,m.peer,[m.peer,m.mine])) ||
         selectedCandidate(store,owner,intentId,id).owner===selected.owner) continue;
       const current=profileAuthority(store,id,m);
       if (current.authority!==row.authority) continue;
@@ -253,7 +253,7 @@ function respond(store:PlatformStore,matchId:string,m:Pair,question:string) {
   if(m.peerTaken)return;
   const db=store.getDatabaseHandle();
   const sender=m.peer.owner;
-  if(suppressionFilter(db,sender,Date.now())(m.mine.owner,m.peer))return;
+  if(suppressionFilter(db,sender,Date.now())(m.mine.owner,m.peer,[m.peer,m.mine]))return;
   const send=(text:string)=>append(db,matchId,sender,true,text);
   const main=mainId(store,sender);
   if(!/项目(?:名|叫|冲突|名称)|什么项目|项目是/u.test(question)){
@@ -297,14 +297,14 @@ function speak(store:PlatformStore,owner:string,input:Input) {
   if(input.expectedVersion!==undefined && input.expectedVersion!==transcriptVersion(db,matchId))stale();
   db.prepare("INSERT INTO prechat_receipts VALUES(?,?,?)").run(owner,key,hash);
   if(input.op==="ask"){
-    if(m.takeover || suppressionFilter(db,owner,Date.now())(m.peer.owner,m.mine))denied();
+    if(m.takeover || suppressionFilter(db,owner,Date.now())(m.peer.owner,m.mine,[m.mine,m.peer]))denied();
     mainId(store,owner);
     const question=input.topic==="project"?"想核对是否有项目冲突，方便说项目名吗？":
       input.topic==="other"?"平时有什么个人喜好？":input.topic==="terms"?"能核对一下档期和预算要求吗？":"";
     if(!question)invalid("请核对沟通范围。");
     // A peer's private delivery rule must not appear in the caller's own
     // delegation state. A silent delivery creates no turn or prompt.
-    const silent=suppressionFilter(db,m.peer.owner,Date.now())(owner,m.peer);
+    const silent=suppressionFilter(db,m.peer.owner,Date.now())(owner,m.peer,[m.peer,m.mine]);
     if(!silent){
       append(db,matchId,owner,true,question);
       respond(store,matchId,m,question);
@@ -383,7 +383,7 @@ function view(store:PlatformStore,owner:string,matchId:string,agent:boolean,evid
     if(!agent && !evidence && row.sender===owner && !row.permission)retractable.push(item.id);
     return {...item,text};
   });
-  const stopped=!agent && !evidence && !("history" in m) && suppressionFilter(db,owner,Date.now())(m.peer.owner,m.mine);
+  const stopped=!agent && !evidence && !("history" in m) && suppressionFilter(db,owner,Date.now())(m.peer.owner,m.mine,[m.mine,m.peer]);
   return {messages,peer,...(evidence||"history" in m?{}:{contactToken:contactToken(db,matchId,owner,m.peer.owner)}),...(m.automatic?{automatic:true}:{}),summary:m.peer.summary,mine:m.mine.summary,active:m.enabled,
     ...(stopped?{recommendationStopped:true}:{}),
     version:transcriptVersion(db,matchId),

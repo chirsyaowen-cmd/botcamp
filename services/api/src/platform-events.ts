@@ -32,6 +32,7 @@ export interface PlatformRealtimeEvent<T = unknown> {
 }
 
 export interface PlatformEventAccessChecks {
+  readonly quietGroupMessage?: (room: string, viewer: string, sender: string, event: PlatformRealtimeEvent, blocked: boolean) => unknown | null;
   readonly isBlockedBetween?: (actorA: string, actorB: string) => boolean;
   readonly resolveActorIdByHandle?: (handle: string) => string | null;
   readonly canAccessThread?: (threadId: string, actorId: string) => boolean;
@@ -232,6 +233,7 @@ export class PlatformEventHub {
   private readonly externalBus: ExternalEventBusAdapter | null;
   private externalBusUnsubscribe: (() => void) | null = null;
   private sharedHeartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  private quietGroupMessage?: PlatformEventAccessChecks["quietGroupMessage"];
   private isBlockedBetween: ((actorA: string, actorB: string) => boolean) | null =
     null;
   private resolveActorIdByHandle: ((handle: string) => string | null) | null =
@@ -292,6 +294,7 @@ export class PlatformEventHub {
   }
 
   configureAccessChecks(checks: PlatformEventAccessChecks): void {
+    if (checks.quietGroupMessage !== undefined) this.quietGroupMessage=checks.quietGroupMessage;
     if (checks.isBlockedBetween !== undefined) {
       this.isBlockedBetween = checks.isBlockedBetween;
     }
@@ -445,6 +448,7 @@ export class PlatformEventHub {
       return null;
     }
 
+    let quietPayload: unknown;
     const blockChecker = checks?.isBlockedBetween ?? this.isBlockedBetween;
     if (blockChecker) {
       const senderId =
@@ -452,11 +456,13 @@ export class PlatformEventHub {
         this.resolveSenderActorId(undefined, stored.event.actor_handle, checks);
       if (senderId && senderId !== actorId) {
         try {
-          if (blockChecker(actorId, senderId)) {
-            return null;
+          const blocked = blockChecker(actorId, senderId);
+          if (stored.threadId && (blocked || stored.event.type === "im.message.created" || stored.event.type === "im.message.updated")) {
+            quietPayload = this.quietGroupMessage?.(stored.threadId, actorId, senderId, stored.event, blocked);
           }
+          if (quietPayload === null || (blocked && !quietPayload)) return null;
         } catch {
-          // Ignore access-check failure on torn-down store
+          return null;
         }
       }
     }
@@ -472,10 +478,10 @@ export class PlatformEventHub {
       }
     }
 
-    if (stored.transformForSubscriber) {
+    if (quietPayload || stored.transformForSubscriber) {
       let transformedPayload: unknown;
       try {
-        transformedPayload = stored.transformForSubscriber(actorId);
+        transformedPayload = quietPayload ?? stored.transformForSubscriber?.(actorId);
       } catch {
         return null;
       }

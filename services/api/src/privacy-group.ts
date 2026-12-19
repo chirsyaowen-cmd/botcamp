@@ -115,7 +115,7 @@ export function privacyGroup(store: PlatformStore, owner: string, matchId: strin
     // availability, expiry or a withdrawal through the older group endpoint.
     const service=botRankFor(store).introductions;
     if (service.usesGrants(mine.id,peer.id)) return service.groupView(owner,matchId,input);
-    const stopped=suppressionFilter(db,owner,Date.now())(peer.owner,mine);
+    const stopped=suppressionFilter(db,owner,Date.now())(peer.owner,mine,matchId);
     const scope = digest(matchId,...[mine.id + ":" + String(self.revision),peer.id + ":" + String(other.revision)].sort());
     const mineNow = choice(db,matchId,owner,scope);
     const version = digest(scope,owner,String(mineNow?.nonce ?? ""));
@@ -137,7 +137,7 @@ export function privacyGroup(store: PlatformStore, owner: string, matchId: strin
       ON CONFLICT(pair,owner) DO UPDATE SET scope=excluded.scope,answer=excluded.answer,nonce=excluded.nonce`)
       .run(matchId,owner,scope,answer,nonce);
     // A peer's settings must not change the caller's view of their own choice.
-    if (answer === allow && !suppressionFilter(db,peer.owner,Date.now())(owner,peer) &&
+    if (answer === allow && !suppressionFilter(db,peer.owner,Date.now())(owner,peer,matchId) &&
         choice(db,matchId,peer.owner,scope)?.answer === (other.auto_group ? "ready" : "agree")) {
       return {status:"joined",version:"",room:createMatchedRoom(store,matchId,owner,peer.owner)};
     }

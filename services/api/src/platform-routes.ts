@@ -4019,10 +4019,19 @@ export async function handlePlatformRoute(
     /^\/v1\/platform\/im\/threads\/([^/]+)\/messages$/.exec(pathname);
   const mainTurn = pathname === "/v1/platform/im/main-agent/turn" && method === "POST";
   if (threadMessagesMatch || mainTurn) {
+    // Quoted feedback is a private turn, never a fallback IM, task or forwarded message.
+    const input = asObject(req.body);
+    const recommendationId = asOptionalString(input["recommendation_id"]);
+    const plainFeedback = () => Object.keys(input).every(k =>
+      ["body","client_message_id","recommendation_id",mainTurn ? "main_id" : "main_agent"].includes(k));
+    if (method === "POST" && "recommendation_id" in input &&
+        ((!mainTurn && input["main_agent"] !== true) || me.kind !== "human" ||
+          !recommendationId?.trim() || recommendationId.length > 128 || !asOptionalString(input["body"])?.trim() || !plainFeedback())) {
+      throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,403,"请直接在主 Agent 私聊中说明推荐反馈。");
+    }
     const main = mainTurn ? ctx.store.projectReviews.main(me.actor_id) : null;
     let threadId: string;
     if (mainTurn) {
-      const input = asObject(req.body);
       const token=resolvePlatformSessionToken({method,headers,bearerToken,searchParams});
       assertJsonContentTypeForAuth(headers,req.rawBody);
       if (!token || ctx.store.resolveActorBySessionToken(token)?.actor_id!==me.actor_id ||
@@ -4034,12 +4043,12 @@ export async function handlePlatformRoute(
           ("draft_source" in input && !("reply_to_message_id" in input)) ||
           ("reply_to_message_id" in input && (!("task_thread_id" in input) ||
             !asOptionalString(input["reply_to_message_id"])?.trim())) ||
-          Object.keys(input).some(k => !["main_id", "client_message_id", "body", "task_thread_id", "task_title", "reply_to_message_id", "draft_source", "attachments", "confirm_thread_id"].includes(k))) {
+          Object.keys(input).some(k => !["main_id", "client_message_id", "body", "recommendation_id", "task_thread_id", "task_title", "reply_to_message_id", "draft_source", "attachments", "confirm_thread_id"].includes(k))) {
         throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403, "请核对主 Agent 和消息内容。");
       }
       if (!("task_thread_id" in input) && !("task_title" in input)) {
         const text = String(input["body"]);
-        const lookup = isRecommendationFeedbackTurn(text) || introductionCommand(text) || preferencePlan(text,[])
+        const lookup = recommendationId || isRecommendationFeedbackTurn(text) || introductionCommand(text) || preferencePlan(text,[])
           ? null : lookupArtifacts(ctx.store, me.actor_id, text);
         if (lookup) return { status: 200, body: lookup };
       }
@@ -4131,13 +4140,14 @@ export async function handlePlatformRoute(
         const current = ctx.store.projectReviews.main(me.actor_id);
         const thread = ctx.store.getThreadSummaryForActor(threadId, me.actor_id);
         const legacy=mainTurn && thread.thread_kind==="group" && payload["draft_source"];
-        if (!current || (!legacy && (thread.thread_kind !== "direct" || thread.peer_actor?.actor_id !== current.actor_id))) {
+        if (!current || (recommendationId && thread.is_agent_task) ||
+            (!legacy && (thread.thread_kind !== "direct" || thread.peer_actor?.actor_id !== current.actor_id))) {
           throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403, "主 Agent 已变更，请重新发起任务。");
         }
         if (!legacy && me.kind === "human" && !thread.is_agent_task && !replyToMessageId && !forwardedPostId &&
             !forwardedMessageId && !taskId && !payload["private_draft"] && !payload["draft_source"] &&
             (!payload["attachments"] || (Array.isArray(payload["attachments"]) && !payload["attachments"].length))) {
-          const feedback = isRecommendationFeedbackTurn(body);
+          const feedback = !!recommendationId || isRecommendationFeedbackTurn(body);
           const preferenceIntent=feedback ? null : preferencePlan(body,[]);
           const adjustMeeting=preferenceIntent?.status==="ignored" &&
             (/提醒|提前.+(?:分钟|小时|天)/u.test(body) || ctx.store.notices.hasMeeting(me.actor_id));
@@ -4149,10 +4159,10 @@ export async function handlePlatformRoute(
             assertJsonContentTypeForAuth(headers,req.rawBody);
             // Private answers must not enter IM history, events, jobs or the next model prompt.
             if (feedback) {
-              if (Object.keys(payload).some(key => !["body","client_message_id",mainTurn ? "main_id" : "main_agent"].includes(key)))
+              if (!plainFeedback())
                 throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,403,"请直接在主 Agent 私聊中说明推荐反馈。");
               const result = recommendationFeedbackTurn(ctx.store,me.actor_id,current.actor_id,body,bodyClientMsgId ?? "",
-                () => ctx.store.resolveActorBySessionToken(token)?.actor_id === me.actor_id);
+                () => ctx.store.resolveActorBySessionToken(token)?.actor_id === me.actor_id, recommendationId);
               return {status:200,headers:{"cache-control":"private, no-store"},
                 body:{status:"final",thread_id:threadId,...result}};
             }
@@ -4268,6 +4278,7 @@ export async function handlePlatformRoute(
           const deliveryTargets = ctx.store.filterNonBlockedTargetActorIds(
             me.actor_id,
             res.memberActorIds,
+            threadId,
           );
           const needsPerRecipientHydration = Boolean(
             forwardedPostId ||
@@ -4760,6 +4771,7 @@ export async function handlePlatformRoute(
     const editTargets = ctx.store.filterNonBlockedTargetActorIds(
       me.actor_id,
       res.memberActorIds,
+      res.message.thread_id,
     );
     const editNeedsTransform = Boolean(
       res.message.reply_to ||
@@ -4840,6 +4852,7 @@ export async function handlePlatformRoute(
     const retractTargets = ctx.store.filterNonBlockedTargetActorIds(
       me.actor_id,
       res.memberActorIds,
+      res.message.thread_id,
     );
     ctx.events.publish({
       type: "im.message.updated",
@@ -5146,6 +5159,9 @@ export async function handlePlatformRoute(
     const threadId = decodeSegment(threadTypingMatch[1]);
     // Ensure caller is a member of this thread
     const thread = ctx.store.getThreadSummaryForActor(threadId, me.actor_id);
+    if (thread.is_read_only) {
+      throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,403,"群聊已暂停互动。");
+    }
     if (
       thread.thread_kind === "direct" &&
       !thread.is_saved_messages &&
@@ -5774,6 +5790,7 @@ export async function handlePlatformRoute(
     const deliveryTargets = ctx.store.filterNonBlockedTargetActorIds(
       me.actor_id,
       res.memberActorIds,
+      res.thread_id,
     );
     ctx.events.publish({
       type: "im.message.created",

@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { BotCampApiGateway, type ApiGatewayRequest } from "../services/api/src/index.js";
+import { GovernanceAndSharingService } from "../services/api/src/bc-governance-shares.js";
 import * as sources from "../services/api/src/schedule-source.js";
 import * as delivery from "../services/api/src/schedule-delivery.js";
 
@@ -513,4 +514,78 @@ it("drops a late response after the owner issues an emergency stop", async () =>
   await tick();
   expect(reports()).toHaveLength(0);
   expect(await history(active)).toMatchObject([{ stage: "skipped", summary_zh: expect.stringContaining("紧急停止") }]);
+});
+
+it("revokes a group's queued report even if the block is lifted before a restarted retry", async () => {
+  const { draft, confirm, send, restart, reports, history, owner, other, list } = setup();
+  const active = await confirm(await draft());
+  send("项目进展：交付测试报告");
+  const deliver = vi.spyOn(delivery, "deliverSchedule").mockImplementationOnce(() => { throw unavailable(); });
+  await afterSlot(0);
+  expect(await history(active)).toMatchObject([{ stage: "retry_send" }]);
+  const block = { blocker_actor_id: other, blocked_actor_id: owner };
+  gateway.platformStore.governance.blockActor(block);
+  expect(await list()).toMatchObject([{ plan: { target: "" } }]);
+  gateway.platformStore.governance.unblockActor(block);
+  restart();
+  await afterSlot(30);
+  expect(deliver).toHaveBeenCalledTimes(1);
+  expect(reports()).toEqual([]);
+  expect(await history(active)).toMatchObject([{ stage: "private" }]);
+  expect(await list()).toMatchObject([{ plan: { target: "" } }]);
+});
+
+it("retains shared reports in a larger group until a member leaves the blocked pair alone", async () => {
+  const { register, owner, other, room, draft, confirm, list, send, reports } = setup();
+  const store = gateway.platformStore;
+  const third = register("plan_guest").actor.actor_id;
+  store.inboxAction(owner, { action: "invite", thread_id: room, members: [third] });
+  store.inboxAction(third, { action: "agree", thread_id: room });
+  await confirm(await draft());
+  const block = { blocker_actor_id: owner, blocked_actor_id: other };
+  store.governance.blockActor(block);
+  expect(await list()).toMatchObject([{ plan: { target: room } }]);
+  for (const actorId of [other, third]) store.markThreadRead({ threadId: room, actorId });
+  send("项目进展：文稿已完成");
+  await afterSlot(0);
+  expect(reports()).toHaveLength(1);
+  expect(store.getThreadSummaryForActor(room, other)).toMatchObject({ unread_count: 2, unread_alert_count: 0 });
+  expect(store.getThreadSummaryForActor(room, third)).toMatchObject({ unread_count: 2, unread_alert_count: 2 });
+  store.removeMemberFromThread({ actorId: third, threadId: room, targetHandleOrActorId: third });
+  store.governance.unblockActor(block);
+  expect(await list()).toMatchObject([{ plan: { target: "" } }]);
+});
+
+it("upgrades existing blocks before an unblock, preserving quiet history and revoking old pair grants", async () => {
+  const { register, owner, other, draft, confirm, list, send, reports, restart, room: pair } = setup();
+  const store = gateway.platformStore;
+  await confirm(await draft());
+  const third = register("legacy_guest").actor.actor_id;
+  const { room } = store.inboxAction(owner, {
+    action: "create", title: "Team", members: [other, third], client_thread_id: randomUUID(),
+  }) as { room: string };
+  for (const actorId of [other, third]) store.inboxAction(actorId, { action: "agree", thread_id: room });
+  for (const actorId of [owner, other, third]) store.markThreadRead({ threadId: room, actorId });
+  send("项目进展：交付测试报告");
+  send("@plan_member before", room);
+  vi.setSystemTime(at(12, "08:01"));
+  const block = { blocker_actor_id: other, blocked_actor_id: owner };
+  const db = store.getDatabaseHandle();
+  // Emulate the old service: same governance API, without group hooks or delivery receipts.
+  new GovernanceAndSharingService(db).blockActor(block);
+  send("@plan_member after", room);
+
+  store.sendMessage({ threadId: room, senderActorId: third, body: "@plan_member from third" });
+  expect(await list()).toMatchObject([{ plan: { target: pair } }]);
+  db.exec("DROP TABLE im_group_quiet; DELETE FROM platform_meta WHERE meta_key='im_group_quiet_v1'");
+  restart();
+  expect(await list()).toMatchObject([{ plan: { target: "" } }]);
+  gateway.platformStore.governance.unblockActor(block);
+  restart();
+  const summary = (actor: string) => gateway.platformStore.getThreadSummaryForActor(room, actor);
+  expect(summary(other)).toMatchObject({ unread_count: 3, unread_alert_count: 2, unread_mention_count: 2 });
+  expect(summary(owner)).toMatchObject({ unread_count: 1, unread_alert_count: 1, unread_mention_count: 0 });
+  await afterSlot(0);
+  expect(reports()).toEqual([]);
+  expect(await list()).toMatchObject([{ plan: { target: "" } }]);
 });

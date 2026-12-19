@@ -138,6 +138,17 @@ export class ManagedSchedules {
     this.db.prepare("UPDATE platform_bot_schedules SET status=?,next_run_at=?,updated_at=? WHERE schedule_id=?")
       .run(state==="active"?"active":"paused",due,new Date().toISOString(),row.schedule_id);
   }
+  // The audience can become eligible again before an outstanding retry.
+  // Revoke delivery at the block itself, preserving private work and history.
+  revokeGroupTarget(room:string){
+    const rows=this.db.prepare(joined+` WHERE m.scope<>'' AND m.state<>'ended' AND
+      m.owner IN (SELECT actor_id FROM im_members WHERE thread_id=?)`).all(room) as unknown as Row[];
+    for(const row of rows){
+      const plan=planFor(row);
+      if(plan.target===room)this.save(row,row.state,{...plan,target:"",grant_until:""},row.next_run_at,
+        "接收群权限已变化，已停止外发。");
+    }
+  }
   private draft(owner:string,id:string|null,input:Record<string,unknown>){
     const request=requestId(input["request_id"]);
     const p=parsePlan(input["plan"]);

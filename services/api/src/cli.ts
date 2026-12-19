@@ -7,7 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import { parseArgs } from "node:util";
 import {
   API_ERROR_CODES, BotCampApiError, changeShelf, emptyShelf, shelfScope, collaborationEndpoint, draftComparisonEndpoint, scheduleRunEndpoint,
-  parseSchedule, type ScheduleChoices,
+  parseSchedule, type ScheduleChoices, isMessageSelection, readSelectedMessage,
   type ApiErrorEnvelope, type LocalGoal, type PrivateShelf, type ShelfChange,
   type V55Action, type V55Home, type RegionAction, type RegionHome,
 } from "@botcamp/contracts";
@@ -492,7 +492,7 @@ async function collabCommand(args: readonly string[], stdinFd: number) {
     usage:"collab botrank (--db-path FILE | --api-url URL | --postgres) [--json RankAction] (BOTCAMP_SESSION_TOKEN)",
     recommendationFeedback: {
       feedbackList: "Read your active rules. Use the returned id to restore one rule.",
-      feedbackSet: "Supply recommendationId, scope (pause for 7 days, direction for this type of collaboration, person for all recommendations about this person), and a new requestId.",
+      feedbackSet: "Supply recommendationId, scope (opportunity for only this pair of searches, pause for 7 days, direction for this type of collaboration, person for all recommendations about this person), and a new requestId.",
       feedbackRestore: "Supply id and a new requestId. Other active rules still apply.",
       retry: "Pass JSON on stdin with --json -. If a reply is lost, check feedbackList and retry the identical request with its original requestId.",
     },
@@ -522,6 +522,11 @@ async function collabCommand(args: readonly string[], stdinFd: number) {
     reads: [{kind: "discover"}, {kind: "view", circleId: "…"}, {kind: "suggest", circleId: "…", text: "周六找网球搭子"}],
     decisions: "Use confirmed:true only after personal review. Suggestions are drafts and never publish.",
     model: "For an optional local model draft, personally confirm useModel:true and confirmed:true on suggest. Check suggestion.method and warnings for fallback.",
+  };
+  if (args[0] === "read-message" && ["--help","-h"].includes(args[1] ?? "")) return {
+    usage: "collab read-message --api-url URL --json - (BOTCAMP_SESSION_TOKEN)",
+    selection: "Supply thread_id, message_id, seq and updated_at from one group text or private recommendation notice.",
+    scope: "Returns only the selected text or matching opportunities. Does not mark as read or authorize contact.",
   };
   if (args[0] === "records" && ["--help","-h"].includes(args[1] ?? "")) return {
     usage: "collab records --api-url URL [--json -] (BOTCAMP_SESSION_TOKEN)",
@@ -554,7 +559,7 @@ async function collabCommand(args: readonly string[], stdinFd: number) {
     privacy: "collab privacy --help",
     compare: 'collab compare-drafts --api-url URL --json \'{"task_id":"…","from_artifact_id":"…","to_artifact_id":"…"}\'',
     publish: "collab publish-confirmed --api-url URL --json - (human-approved author_actor_id, client_post_id, body, confirmed:true and draft_source:null or {task_id,artifact_id,revision,content}; retry unchanged)",
-    actions: ["home", "review-consent", "main", "timeline", "records", "specialists","schedules","privacy", "compare-drafts", "publish-confirmed", ...collabActions, "shelf","botrank","personal","mobile-notify"],
+    actions: ["home", "review-consent", "main", "timeline", "records", "read-message", "specialists","schedules","privacy", "compare-drafts", "publish-confirmed", ...collabActions, "shelf","botrank","personal","mobile-notify"],
     records: "collab records --help",
     timeline: "collab timeline --help",
     privateTask: "Main Agent requests are routed automatically. If asked to clarify, resubmit the same text with the owner’s choice as confirm_thread_id. To quote a version, supply task_thread_id and pass its draft_message_id as reply_to_message_id. For a selected passage add draft_source {task_id,revision,expected_revision,artifact_id,selection:{start,text}} (UTF-16 offset).",
@@ -580,7 +585,7 @@ async function collabCommand(args: readonly string[], stdinFd: number) {
   const apiUrl = values["api-url"]?.trim().replace(/\/+$/, "");
   const file = values["shelf-file"]?.trim();
   const token = (values.token ?? process.env["BOTCAMP_SESSION_TOKEN"])?.trim();
-  if (!action || !(regional ? [...regionalReads,...regionActions] : ["home","main","timeline","records","specialists","schedules","privacy","compare-drafts","publish-confirmed","review-consent","shelf","circle","botrank","personal","mobile-notify",...collabActions]).includes(action)) invalidCli("Unknown action. See collab --help.");
+  if (!action || !(regional ? [...regionalReads,...regionActions] : ["home","main","timeline","records","read-message","specialists","schedules","privacy","compare-drafts","publish-confirmed","review-consent","shelf","circle","botrank","personal","mobile-notify",...collabActions]).includes(action)) invalidCli("Unknown action. See collab --help.");
   if ([apiUrl, dbPath, values.postgres].filter(Boolean).length !== 1)
     invalidCli("Choose exactly one of --api-url, --db-path and --postgres.");
   const pg=values.postgres ? postgresFromEnv(process.env) : undefined;
@@ -588,7 +593,7 @@ async function collabCommand(args: readonly string[], stdinFd: number) {
   if (regional && !apiUrl) invalidCli("Regional commands require the home gateway --api-url.");
   if (apiUrl) {
     const url = new URL(apiUrl);
-    if ((regional || ["main","timeline","records","specialists","schedules","privacy","compare-drafts","publish-confirmed","review-consent","botrank","personal","mobile-notify","submit-step"].includes(action)) && url.protocol !== "https:" && !["localhost","127.0.0.1","[::1]"].includes(url.hostname)) {
+    if ((regional || ["main","timeline","records","read-message","specialists","schedules","privacy","compare-drafts","publish-confirmed","review-consent","botrank","personal","mobile-notify","submit-step"].includes(action)) && url.protocol !== "https:" && !["localhost","127.0.0.1","[::1]"].includes(url.hostname)) {
       invalidCli("Regional commands require HTTPS outside loopback.");
     }
     if (!["https:", "http:"].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
@@ -702,6 +707,12 @@ async function collabCommand(args: readonly string[], stdinFd: number) {
   if (action === "records") {
     if (!apiUrl) invalidCli("Collaboration records require --api-url.");
     return request("/v1/platform/collaboration-records", input);
+  }
+  if (action === "read-message") {
+    if (!apiUrl || !isMessageSelection(input)) invalidCli("Specify --api-url and an exact message selection.");
+    const message = await readSelectedMessage(input, request);
+    if (!message) throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403, "Message unavailable.");
+    return message;
   }
   if (action === "timeline") {
     if (!apiUrl) invalidCli("Timeline requests require --api-url.");

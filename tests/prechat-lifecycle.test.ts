@@ -200,7 +200,7 @@ it("commits a takeover once, survives reconnect, and only resumes on the owner's
   expect((await b.view()).messages.at(-1)).toMatchObject({ source: "agent", mine: false });
 });
 
-it.each(["pause","person","direction"] as const)("drops a queued turn across a %s and restore without changing manual access", async scope => {
+it.each(["pause","person","direction","opportunity"] as const)("drops a queued turn across a %s and restore without changing manual access", async scope => {
   const {a,b,tick,restart}=await pair();
   const card=(await a.send({kind:"list"})).cards[0];
   const before=await b.view();

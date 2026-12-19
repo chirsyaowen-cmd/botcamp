@@ -215,7 +215,7 @@ export class Introductions {
       if (!!decode(mine).profileIdentity!==!!decode(peer).profileIdentity) return;
       for (const [row,other] of [[mine,peer],[peer,mine]] as const) {
         if (isPaused(this.db,row.owner) || grantDeadline(this.db,row.id)<=now || row.expires<=now || !decode(row).confirmed) return;
-        if (rankContext(this.db,row.owner,row.scope,()=>suppressionFilter(this.db,row.owner,now)(other.owner,row))) return;
+        if (rankContext(this.db,row.owner,row.scope,()=>suppressionFilter(this.db,row.owner,now)(other.owner,row,matchId))) return;
         const source=sourceFor(this.db,row.owner,row.id);
         if (source) matchingSource(this.db,row.owner,source,undefined,true);
         const target=decode(other);
@@ -348,7 +348,7 @@ export class Introductions {
     if(item.room)return false;
     const mine=this.db.prepare("SELECT * FROM br_intents WHERE id=? AND owner=?")
       .get(item.intent,item.owner) as unknown as IntentRow|undefined;
-    return !!mine && suppressionFilter(this.db,item.owner,now)(item.peer,mine);
+    return !!mine && suppressionFilter(this.db,item.owner,now)(item.peer,mine,item.match_id);
   }
 
   private decide(owner:string,action:Extract<IntroductionAction,{op:"decide"}>) {

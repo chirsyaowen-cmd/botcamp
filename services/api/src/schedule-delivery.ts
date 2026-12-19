@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { API_ERROR_CODES, BotCampApiError } from "@botcamp/contracts";
+import { silenceGroupDelivery } from "./group-interactions.js";
 import type { PlatformStore } from "./platform-store.js";
 
 function denied(message: string): never {
@@ -16,10 +17,11 @@ function mainAgent(store: PlatformStore, owner: string) {
 export function deliveryScope(store: PlatformStore, owner: string, target: string, mainId: string): string {
   if (mainAgent(store, owner).actor_id !== mainId) denied("主 Agent 已变更，请重新授权。");
   const group = store.getThreadSummaryForActor(target, owner);
-  if (group.thread_kind !== "group" || group.is_public ||
+  const multi = group.members.filter(m=>m.kind==="human").length >= 3;
+  if (group.thread_kind !== "group" || group.is_public || group.is_read_only ||
       (store.inbox.enabled && !store.inbox.managed(target)) ||
       !group.members.some(m => m.actor_id === mainId) ||
-      group.members.some(m => store.isBlockedEitherDirection(owner, m.actor_id) ||
+      group.members.some(m => ((!multi || m.kind!=="human") && store.isBlockedEitherDirection(owner, m.actor_id)) ||
         store.isBlockedEitherDirection(mainId, m.actor_id))) {
     denied("接收群或群成员权限已变更，请重新确认。");
   }
@@ -81,6 +83,10 @@ export function deliverSchedule(
     if (/\[定时任务:|#agent(?:\/|\b)|\/v1\/platform\/(?:workspace|schedules|uploads|im)\//iu.test(body)) {
       denied("正文含有私人链接，已停止自动发送。");
     }
-    return send(store, target, mainId, body, "schedule:group:" + owner + ":" + key);
+    const id = send(store, target, mainId, body, "schedule:group:" + owner + ":" + key);
+    // Some main Agents are shared. Attribute notification eligibility to
+    // the principal who authorized the schedule, even for a shared Agent.
+    silenceGroupDelivery(store.getDatabaseHandle(), id, target, owner);
+    return id;
   });
 }

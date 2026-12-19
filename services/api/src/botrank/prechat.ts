@@ -150,7 +150,7 @@ class Prechats {
   // A rule that ended after this turn was queued still invalidates that turn.
   private withheld({mine,peer}:ReturnType<typeof resolveMatch>, now:number, since?:number) {
     const suppressed=(a:typeof mine,b:typeof mine)=>rankContext(this.db,a.owner,a.scope,
-      ()=>suppressionFilter(this.db,a.owner,now,since)(b.owner,a));
+      ()=>suppressionFilter(this.db,a.owner,now,since)(b.owner,a,[a,b]));
     return suppressed(mine,peer) || suppressed(peer,mine);
   }
 

@@ -135,6 +135,7 @@ export class SocialInbox {
 
   private join(room:string,inviter:string,id:string) {
     const group=this.group(inviter,room);
+    if(group.is_read_only)denied();
     const actor=this.human(inviter,id);
     if(group.members.some(m=>m.kind==="human" && this.store.isBlockedEitherDirection(id,m.actor_id))) denied();
     const bot=this.store.projectReviews.main(id);
@@ -261,7 +262,7 @@ export class SocialInbox {
     const pending:Record<string,string>={};
     for(const t of threads) {
       const peer=t.peer_actor;
-      if(t.thread_kind!=="direct" || peer?.kind!=="human" || this.friends(me,peer.actor_id)) continue;
+      if(t.thread_kind!=="direct" || peer?.kind!=="human" || this.friends(me,peer.actor_id) || this.store.isBlockedEitherDirection(me,peer.actor_id)) continue;
       const row=this.db.prepare(`SELECT MIN(sender_actor_id) AS sender FROM im_messages
         WHERE thread_id=? AND message_kind<>'system' HAVING COUNT(DISTINCT sender_actor_id)=1`).get(t.thread_id);
       if(row) pending[t.thread_id]=String(row["sender"]);
@@ -312,6 +313,7 @@ export class SocialInbox {
         this.db.prepare("INSERT INTO im_room_policy(room) VALUES(?)").run(room);
       }
       const group=this.group(me,room);
+      if(group.is_read_only)denied();
       for(const target of new Set<string>(ids)){
         this.human(me,target);
         if(group.members.some(m=>m.actor_id===target))continue;
@@ -352,6 +354,7 @@ export class SocialInbox {
       }
     }
     const group=this.group(me,room);
+    if(group.is_read_only && action!=="hide" && action!=="alerts")denied();
     const admin=group.members.some(m=>m.actor_id===me && (m.role==="admin" || m.role==="owner"));
     if(action==="link"){
       const token=randomUUID();

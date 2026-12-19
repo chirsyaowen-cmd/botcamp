@@ -8,7 +8,7 @@ import type { PersonalRef } from "./personal-agent.js";
 import type { CapabilityProfile } from "./botrank-capability.js";
 
 /** The authenticated viewer is implicit. Only the server resolves a card to a person. */
-export type RecommendationScope = "pause" | "direction" | "person";
+export type RecommendationScope = "opportunity" | "pause" | "direction" | "person";
 export type RecommendationFeedbackAction =
   | {kind:"feedbackList"}
   | {kind:"feedbackSet";scope:RecommendationScope;recommendationId:string;requestId:string}
@@ -18,6 +18,8 @@ export interface RecommendationRule {
   name: string;
   scope: RecommendationScope;
   direction?: string;
+  /** Present only while an impression for this specific opportunity is still readable. */
+  opportunitySummary?: string;
   startedAt: number;
   until?: number;
   active: boolean;

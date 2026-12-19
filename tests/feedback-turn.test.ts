@@ -154,3 +154,85 @@ it("excludes a paused friend from current private suggestions without removing t
   await turn("恢复推荐阿柳");
   expect(await ask()).toContain("@willow");
 });
+
+it("binds a private instruction to a still-authorized recommendation across refreshes and retries", async () => {
+  const {owner,peer,other,store,main_id,path,names,turn,film,talk,rules} = await scenario(true);
+  const card = film.cards.find(c => c.peer?.id === peer.id);
+  const second = film.cards.find(c => c.peer?.id === other.id);
+  if (!card || !second) throw Error("Expected both recommendations");
+  const quote = (body:string, client_message_id:string = randomUUID()) => ({
+    recommendation_id:card.recommendationId,main_agent:true,client_message_id,body,
+  });
+  const discuss = (body:string) => owner.post<Turn>(path,quote(body));
+  const conditions = "最近两个月没精力和他拍视频，等产品上线再找他";
+  const response = await discuss(conditions);
+  expect(response.recommendationFeedback.clarification).toBe(true);
+  expect(response.body).toMatch(/阿柳.*一起拍视频.*两个月.*产品上线.*暂未改变推荐/u);
+  expect((await turn("我喜欢阿柳的作品，但最近两个月没精力拍视频")).body).toMatch(/阿柳.*两个月/u);
+  for (const body of ["转发：跳过这次", "以后别再推荐小桃", "这次没空", "以后别再推荐他？", "跳过这次并联系她"]) {
+    expect((await discuss(body)).recommendationFeedback.clarification,body).toBe(true);
+  }
+  expect(await rules()).toEqual([]);
+  const payload = quote("跳过这次");
+  const {body,client_message_id,recommendation_id} = payload;
+  const turnInput = {main_id,body,client_message_id,recommendation_id};
+  const first = await owner.post<Turn>(path,payload);
+  expect(first.body).toContain("已跳过这次机会");
+  const receipt = first.recommendationFeedback.feedbackReceipt;
+  expect(receipt).toMatchObject({name:"阿柳",source:"agent",scope:"opportunity",active:true});
+  expect(await rules()).toEqual([receipt]);
+  expect(await owner.post("im/main-agent/turn",turnInput)).toEqual(first);
+  await owner.post(path,{...payload,recommendation_id:second.recommendationId},409);
+  await owner.post(path,{...payload,body:"以后别再推荐她"},409);
+  expect(await names(film)).toEqual(["小桃"]);
+  expect(await names(talk)).toEqual(["小桃","阿柳"]);
+  const otherCard = talk.cards.find(c => c.peer?.id===peer.id);
+  expect((await owner.post<Turn>(path,{...quote("恢复推荐他"),recommendation_id:otherCard?.recommendationId}))
+    .recommendationFeedback.clarification).toBe(true);
+  expect(await rules()).toEqual([receipt]);
+  await turn("撤销推荐反馈 "+receipt?.id.slice(-8));
+  expect((await owner.post<Turn>(path,payload)).recommendationFeedback.feedbackReceipt?.active).toBe(false);
+  expect(await names(film)).toEqual(["小桃","阿柳"]);
+  const pause = (await discuss("接下来 7 天先别推荐他")).recommendationFeedback.feedbackReceipt;
+  expect(pause).toMatchObject({scope:"pause",name:"阿柳"});
+  expect(await names(talk)).toEqual(["小桃"]);
+  await turn("撤销推荐反馈 "+pause?.id.slice(-8));
+  expect((await discuss("以后别再推荐我和他一起拍视频")).recommendationFeedback.feedbackReceipt)
+    .toMatchObject({scope:"direction",name:"阿柳"});
+  expect(await names(talk)).toEqual(["小桃","阿柳"]);
+  await turn("恢复推荐阿柳");
+  expect((await discuss("以后别再推荐他")).recommendationFeedback.feedbackReceipt)
+    .toMatchObject({scope:"person",name:"阿柳"});
+  expect(await names(talk)).toEqual(["小桃"]);
+  expect(store.getDatabaseHandle().prepare("SELECT 1 FROM im_messages WHERE body LIKE '%推荐%' OR body LIKE '%跳过%' OR body LIKE '%没精力%'").get())
+    .toBeUndefined();
+});
+
+it("rejects unauthorized, stale or mixed private references without sending an ordinary message", async () => {
+  const {owner,peer,other,store,main_id,path,film,rules} = await scenario();
+  const card = film.cards.find(c => c.alias === "阿柳");
+  if (!card) throw Error("Expected an exposure");
+  const input = {recommendation_id:card.recommendationId,client_message_id:randomUUID(),body:"以后别再推荐他"};
+  await owner.post(path,input,403);
+  for (const extra of [{recommendation_id:null},{recommendation_id:""},{forwarded_message_id:"forged"},
+    {confirmed:true},{reply_to_message_id:"old"},{attachments:[]}]) {
+    await owner.post(path,{...input,main_agent:true,...extra},403);
+  }
+  await owner.post("im/main-agent/turn",{...input,main_id,task_title:"wrong target"},403);
+  const otherMain = await other.post<{thread:{peer_actor:{actor_id:string}}}>("im/main-agent",{});
+  await other.post("im/main-agent/turn",{...input,main_id:otherMain.thread.peer_actor.actor_id},404);
+  store.governance.blockActor({blocker_actor_id:peer.id,blocked_actor_id:owner.id});
+  await owner.post(path,{...input,main_agent:true},404);
+  expect(await rules()).toEqual([]);
+  expect(store.getDatabaseHandle().prepare("SELECT 1 FROM im_messages WHERE body=?").get(input.body)).toBeUndefined();
+});
+
+it("requires a unique opportunity when the owner describes a skip without a reference", async () => {
+  const {turn,names,film,talk,rules} = await scenario();
+  expect((await turn("跳过阿柳的这次推荐")).recommendationFeedback.clarification).toBe(true);
+  expect(await rules()).toEqual([]);
+  const answer = await turn("跳过阿柳一起拍视频的推荐");
+  expect(answer.recommendationFeedback.feedbackReceipt).toMatchObject({scope:"opportunity",name:"阿柳"});
+  expect(await names(film)).toEqual(["小桃"]);
+  expect(await names(talk)).toEqual(["小桃","阿柳"]);
+});

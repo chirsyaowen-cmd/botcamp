@@ -49,7 +49,7 @@ function conflicts(activity:string|undefined,peer:IntentRow) {
 // negotiation only requires resolveMatch's original, bilateral access checks.
 function excludedByRule(db:DatabaseSync,mine:IntentRow,peer:IntentRow,since?:number,now=Date.now()) {
   const direction=directionFor(mine,db);
-  return suppressionFilter(db,mine.owner,now,since)(peer.owner,direction?.key) || conflicts(explicitActivity(direction),peer);
+  return suppressionFilter(db,mine.owner,now,since)(peer.owner,direction?.key,[mine,peer]) || conflicts(explicitActivity(direction),peer);
 }
 export function assertAllowed(db:DatabaseSync,mine:IntentRow,peer:IntentRow,since?:number,now=Date.now()) {
   if(excludedByRule(db,mine,peer,since,now))unavailable();
@@ -71,11 +71,11 @@ export function resolveMatch(db:DatabaseSync,owner:string,g:Access,id:string) {
 // Only evaluate the delivery predicate in the recipient's row-security
 // context. An authorized, active peer listing supplies both actor and scope.
 // The sender's recommendation and response do not reveal that decision.
-function acceptsPrompt(db:DatabaseSync,owner:string,peer:IntentRow) {
-  return rankContext(db,peer.owner,peer.scope,()=>!suppressionFilter(db,peer.owner,Date.now())(owner,peer));
+function acceptsPrompt(db:DatabaseSync,owner:string,peer:IntentRow,matchId:string) {
+  return rankContext(db,peer.owner,peer.scope,()=>!suppressionFilter(db,peer.owner,Date.now())(owner,peer,matchId));
 }
 export function questions(db:DatabaseSync,matchId:string,recipient:string,labels:string[],automated?:{owner:string;peer:IntentRow}) {
-  if(automated && !acceptsPrompt(db,automated.owner,automated.peer))return;
+  if(automated && !acceptsPrompt(db,automated.owner,automated.peer,matchId))return;
   const insert=db.prepare("INSERT OR IGNORE INTO br_questions(match_id,recipient,label,created) VALUES(?,?,?,?)");
   for(const label of labels.slice(0,6))insert.run(matchId,recipient,label,Date.now());
 }
@@ -95,11 +95,19 @@ export function taskFor(supplier:BotRankIntent) {
 }
 // A text edit replaces the listing id, but it does not create a new
 // opportunity or clear feedback. A fresh search has no prior lineage.
-export function opportunityKey(db:DatabaseSync,matchId:string) {
+// Before a candidate has made the slate it has no br_matches row yet.
+// Use the same roots then as we do for issued cards and delivery receipts.
+export function opportunityKey(db:DatabaseSync,match:string|readonly [IntentRow,IntentRow]) {
+  if(typeof match!=="string"){
+    const [a,b]=match;
+    if(a.scope!=="members" || (!a.previous && !b.previous))return pairKey(a.scope,a.id,b.id);
+    const root=db.prepare("SELECT root FROM br_prechat_revisions WHERE intent=?");
+    return pairKey(a.scope,String(root.get(a.id)?.root??a.id),String(root.get(b.id)?.root??b.id));
+  }
   const pair=db.prepare(`SELECT COALESCE(l.root,m.a) AS a,COALESCE(r.root,m.b) AS b
     FROM br_matches m LEFT JOIN br_prechat_revisions l ON l.intent=m.a
-    LEFT JOIN br_prechat_revisions r ON r.intent=m.b WHERE m.id=? AND m.scope='members'`).get(matchId);
-  return pair?pairKey("members",String(pair.a),String(pair.b)):matchId;
+    LEFT JOIN br_prechat_revisions r ON r.intent=m.b WHERE m.id=? AND m.scope='members'`).get(match);
+  return pair?pairKey("members",String(pair.a),String(pair.b)):match;
 }
 
 function hiddenEarlier(db:DatabaseSync,mine:IntentRow,peer:IntentRow) {
@@ -226,7 +234,7 @@ export function clarifyPublished(db:DatabaseSync, owner:string, grant:Access, ca
   for(const card of cards){
     if(card.external || card.managed || card.status!=="UNKNOWN")continue;
     const {mine,peer,decision}=resolveMatch(db,owner,grant,card.matchId);
-    if(decision.status==="UNKNOWN" && decode(mine).autonomy!=="none" && !suppressed(peer.owner,mine) && contactAllowed(db,mine,peer)
+    if(decision.status==="UNKNOWN" && decode(mine).autonomy!=="none" && !suppressed(peer.owner,mine,card.matchId) && contactAllowed(db,mine,peer)
         && !db.prepare("SELECT 1 FROM br_prechat_grants WHERE intent IN (?,?)").get(mine.id,peer.id))
       questions(db,card.matchId,peer.owner,decision.missing,{owner,peer});
   }
@@ -255,7 +263,7 @@ export function candidateSlate(db:DatabaseSync,index:BotRankIndex,me:IntentRow,g
   for(const [candidateId,similarity] of candidates){
     const row=selectedRows.get(candidateId);
     if(!row || (filter && !filter(row)))continue;
-    if(!opened.has(row.id) && (suppressed(row.owner,direction?.key) || conflicts(activity,row)))continue;
+    if(!opened.has(row.id) && (suppressed(row.owner,direction?.key,[me,row]) || conflicts(activity,row)))continue;
     if(g.policy){
       const other=decode(row);
       const tolerance=mine.domain==="sport" && other.domain==="sport" ?
@@ -341,7 +349,7 @@ export function candidateSlate(db:DatabaseSync,index:BotRankIndex,me:IntentRow,g
   // an impression or enqueues another prompt.
   const excluded=suppressionFilter(db,owner,Date.now());
   const eligible=scored.filter(({row,card})=>{
-    if(card.external || (!excluded(row.owner,direction?.key) && !conflicts(activity,row)))return true;
+    if(card.external || (!excluded(row.owner,direction?.key,[me,row]) && !conflicts(activity,row)))return true;
     if(out && card.negotiationId)(out.history??=[]).push(card);
     return false;
   });

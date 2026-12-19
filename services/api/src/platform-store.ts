@@ -1,3 +1,4 @@
+import { assertGroupWritable, blockSharedGroups, freezeGroup, migrateBlockedGroups, readOnlyGroups, silenceGroupDelivery, visibleSender } from "./group-interactions.js";
 import { ManagedSchedules } from "./managed-schedules.js";
 import type { TimingInference } from "./agent-timing.js";
 import { PrivateNotices, type PrivateNotice } from "./private-notices.js";
@@ -1676,6 +1677,8 @@ export interface PlatformThreadSummary {
   readonly members: readonly PlatformThreadMemberView[];
   readonly unread_count: number;
   readonly unread_mention_count: number;
+  readonly unread_alert_count?: number;
+  readonly is_read_only?: boolean;
   readonly pinned: boolean;
   readonly muted: boolean;
   readonly pending_decision_count: number;
@@ -5617,6 +5620,8 @@ export class PlatformStore {
         onBlock: (owner, peer) => {
           stopBlockedPrechats(this, owner, peer);
           this.collaborationEvents.blocked(owner, peer);
+          this.notices.blocked(owner, peer);
+          blockSharedGroups(this, owner, peer);
         },
         isSpaceMember: (spaceId, actorId) =>
           this.getMemberRow(spaceId, actorId) !== null,
@@ -6026,6 +6031,7 @@ export class PlatformStore {
     this.distribution.backfillMissingPostEnrichments();
     this.syncMissingActorsFts();
     this.migrateFtsUnigramV14IfNeeded();
+    migrateBlockedGroups(this);
     this.sweepExpiredRunnerJobLeases();
     if(options?.postgres) pgNative(this.db,"SELECT pg_advisory_unlock(hashtextextended($1,0))",["init:"+options.postgres.schema]);
     } catch(error) {
@@ -7353,7 +7359,9 @@ export class PlatformStore {
   filterNonBlockedTargetActorIds(
     senderActorId: string,
     candidateActorIds: readonly string[] | null,
+    messageThread?: string,
   ): readonly string[] | null {
+    if (messageThread && this.isGroupHistory(messageThread,senderActorId)) return candidateActorIds;
     if (candidateActorIds === null) {
       return null;
     }
@@ -7363,6 +7371,11 @@ export class PlatformStore {
         !this.isBlockedEitherDirection(senderActorId, targetId),
     );
     return Object.freeze(filtered);
+  }
+
+  isGroupHistory(room: string, sender: string): boolean {
+    const thread=this.getThreadRow(room);
+    return thread?.thread_kind==="group" && !thread.is_screening_thread && this.getActorRowById(sender)?.kind==="human";
   }
 
   canActorAccessThreadForSse(threadId: string, actorId: string): boolean {
@@ -7659,6 +7672,12 @@ export class PlatformStore {
         UNIQUE (thread_id, sender_actor_id, client_message_id)
       );
       CREATE INDEX IF NOT EXISTS idx_im_messages_thread_seq ON im_messages(thread_id, seq);
+
+      CREATE TABLE IF NOT EXISTS im_group_quiet (
+        message TEXT NOT NULL REFERENCES im_messages(message_id) ON DELETE CASCADE,
+        viewer TEXT NOT NULL REFERENCES platform_actors(actor_id) ON DELETE CASCADE,
+        PRIMARY KEY (message, viewer)
+      );
 
       CREATE TABLE IF NOT EXISTS im_match_suggestions (
         owner TEXT NOT NULL REFERENCES platform_actors(actor_id) ON DELETE CASCADE,
@@ -11596,9 +11615,10 @@ export class PlatformStore {
 
     const CHUNK_SIZE = 400;
     const membersByThread = new Map<string, BatchMemberRow[]>();
+    const readOnly = new Set<string>();
     const unreadByThread = new Map<
       string,
-      { readonly unread_count: number; readonly unread_mention_count: number }
+      { readonly unread_count: number; readonly unread_mention_count: number; readonly unread_alert_count: number }
     >();
     const pendingDecisionByThread = new Map<string, number>();
     const latestStatusByThread = new Map<string, WorkspaceTaskStatus>();
@@ -11681,42 +11701,35 @@ export class PlatformStore {
           ? JSON.stringify(resolvedViewerHandle)
           : "";
 
-      // Q3: Batched unread & mention counts grouped by thread_id (excluding retracted and bilaterally blocked senders)
-      const unreadAggRows = this.db
-        .prepare(
-          `SELECT msg.thread_id,
-                  COUNT(*) AS unread_count,
-                  SUM(CASE WHEN ? != '' AND INSTR(msg.mentions_json, ?) > 0 THEN 1 ELSE 0 END) AS unread_mention_count
-           FROM im_messages msg
-           LEFT JOIN im_members mym ON mym.thread_id = msg.thread_id AND mym.actor_id = ?
-           WHERE msg.thread_id IN (${placeholders})
-             AND msg.seq > COALESCE(mym.last_read_seq, 0)
-             AND msg.sender_actor_id != ?
-             AND msg.retracted_at IS NULL
-             AND NOT EXISTS (
-               SELECT 1 FROM bc_actor_blocks blk
-               WHERE (blk.blocker_actor_id = ? AND blk.blocked_actor_id = msg.sender_actor_id)
-                  OR (blk.blocker_actor_id = msg.sender_actor_id AND blk.blocked_actor_id = ?)
-             )
-           GROUP BY msg.thread_id`,
-        )
-        .all(
-          resolvedViewerHandle,
-          viewerMentionNeedle,
-          viewerActorId,
-          ...chunkIds,
-          viewerActorId,
-          viewerActorId,
-          viewerActorId,
-        ) as {
-        readonly thread_id: string;
-        readonly unread_count: number;
-        readonly unread_mention_count: number | null;
-      }[];
+      for (const id of readOnlyGroups(this.db,chunkThreads.filter(t=>t.thread_kind==="group").map(t=>t.thread_id))) {
+        readOnly.add(id);
+      }
+      // Visible unread messages include quiet group traffic. Only eligible
+      // senders contribute to all-message or mention alerts.
+      const unreadAggRows = this.db.prepare(`SELECT messages.thread_id,
+          COUNT(*) AS unread_count, SUM(can_alert) AS unread_alert_count,
+          SUM(CASE WHEN ? != '' AND INSTR(mentions_json, ?) > 0 THEN can_alert ELSE 0 END) AS unread_mention_count
+        FROM (
+          SELECT msg.thread_id, msg.mentions_json,
+            CASE WHEN q.message IS NULL AND NOT EXISTS (
+              SELECT 1 FROM bc_actor_blocks b
+              WHERE (b.blocker_actor_id=? AND b.blocked_actor_id IN (sender.actor_id,sender.owner_actor_id))
+                 OR (b.blocked_actor_id=? AND b.blocker_actor_id IN (sender.actor_id,sender.owner_actor_id))
+            ) THEN 1 ELSE 0 END AS can_alert
+          FROM im_messages msg
+          JOIN platform_actors sender ON sender.actor_id=msg.sender_actor_id
+          LEFT JOIN im_members mym ON mym.thread_id=msg.thread_id AND mym.actor_id=?
+          LEFT JOIN im_group_quiet q ON q.message=msg.message_id AND q.viewer=?
+          WHERE msg.thread_id IN (${placeholders}) AND msg.seq>COALESCE(mym.last_read_seq,0)
+            AND msg.sender_actor_id!=? AND msg.retracted_at IS NULL AND ${visibleSender("msg")}
+        ) messages GROUP BY messages.thread_id`)
+        .all(resolvedViewerHandle,viewerMentionNeedle,viewerActorId,viewerActorId,viewerActorId,viewerActorId,
+          ...chunkIds,viewerActorId,viewerActorId,viewerActorId);
       for (const ur of unreadAggRows) {
-        unreadByThread.set(ur.thread_id, {
+        unreadByThread.set(String(ur.thread_id), {
           unread_count: Number(ur.unread_count ?? 0),
           unread_mention_count: Number(ur.unread_mention_count ?? 0),
+          unread_alert_count: Number(ur.unread_alert_count ?? 0),
         });
       }
 
@@ -11741,7 +11754,7 @@ export class PlatformStore {
         pendingDecisionByThread.set(dr.thread_id, Number(dr.cnt ?? 0));
       }
 
-      // Q5: Batched latest message per thread via covering (thread_id, seq) MAX index join (excluding bilaterally blocked senders)
+      // Q5: Batched latest message per thread via covering (thread_id, seq) MAX index join
       const lastRows = this.db
         .prepare(
           `SELECT m.thread_id, m.message_id, m.seq, m.message_kind, m.body,
@@ -11752,11 +11765,7 @@ export class PlatformStore {
              SELECT thread_id, MAX(seq) AS max_seq
              FROM im_messages
              WHERE thread_id IN (${placeholders})
-               AND NOT EXISTS (
-                 SELECT 1 FROM bc_actor_blocks blk
-                 WHERE (blk.blocker_actor_id = ? AND blk.blocked_actor_id = im_messages.sender_actor_id)
-                    OR (blk.blocker_actor_id = im_messages.sender_actor_id AND blk.blocked_actor_id = ?)
-               )
+               AND ${visibleSender("im_messages")}
              GROUP BY thread_id
            ) lm
            JOIN im_messages m ON m.thread_id = lm.thread_id AND m.seq = lm.max_seq
@@ -11810,11 +11819,7 @@ export class PlatformStore {
              JOIN platform_actors a ON a.actor_id = m.sender_actor_id
              WHERE m.message_id IN (${pinnedPh})
                AND m.retracted_at IS NULL
-               AND NOT EXISTS (
-                 SELECT 1 FROM bc_actor_blocks blk
-                 WHERE (blk.blocker_actor_id = ? AND blk.blocked_actor_id = m.sender_actor_id)
-                    OR (blk.blocker_actor_id = m.sender_actor_id AND blk.blocked_actor_id = ?)
-               )`,
+               AND ${visibleSender("m")}`,
           )
           .all(...pinnedIds, viewerActorId, viewerActorId) as {
           readonly thread_id: string;
@@ -12185,7 +12190,11 @@ export class PlatformStore {
           member_count: members.length,
           members: Object.freeze(members),
           unread_count: unreadStats?.unread_count ?? 0,
-          unread_mention_count: unreadStats?.unread_mention_count ?? 0,
+          unread_mention_count: readOnly.has(thread.thread_id) ? 0 : unreadStats?.unread_mention_count ?? 0,
+          ...(thread.thread_kind==="group" ? {
+            unread_alert_count: readOnly.has(thread.thread_id) ? 0 : unreadStats?.unread_alert_count ?? 0,
+            is_read_only: readOnly.has(thread.thread_id),
+          } : {}),
           pinned: myPinned === 1,
           muted: myMuted === 1,
           pending_decision_count: pendingDecisionCount,
@@ -12999,6 +13008,7 @@ export class PlatformStore {
       );
     }
 
+    assertGroupWritable(this.db,thread.thread_id);
     if (thread.thread_kind === "direct" || thread.is_saved_messages === 1) {
       throw new BotCampApiError(
         API_ERROR_CODES.POLICY_VIOLATION,
@@ -13194,6 +13204,7 @@ export class PlatformStore {
         this.inbox.removed(thread.thread_id,targetRow.actor_id);
         this.syncGroupAssistants(thread.thread_id,params.actorId);
       }
+      if (readOnlyGroups(this.db,[thread.thread_id]).length) freezeGroup(this,thread.thread_id);
       const revokedGrants = this.ledger.revokeActorGrantsForThread({
         threadId: thread.thread_id,
         targetActorId: targetRow.actor_id,
@@ -13232,6 +13243,7 @@ export class PlatformStore {
       params.actorId,
       false,
     );
+    assertGroupWritable(this.db,thread.thread_id);
     if (thread.thread_kind === "direct" || thread.is_saved_messages === 1) {
       throw new BotCampApiError(
         API_ERROR_CODES.POLICY_VIOLATION,
@@ -13412,6 +13424,7 @@ export class PlatformStore {
       false,
     );
 
+    if (Object.keys(settings).some(key=>key!=="pinned" && key!=="muted")) assertGroupWritable(this.db,threadId);
     // 1. Validate EVERY explicit field BEFORE mutating any row (atomicity guarantee)
     if (
       settings.bot_mode !== undefined &&
@@ -13865,8 +13878,8 @@ export class PlatformStore {
         | undefined;
       if (
         parent &&
-        (!viewerActorId ||
-          !this.isBlockedEitherDirection(viewerActorId, parent.sender_actor_id))
+        (!viewerActorId || !this.isBlockedEitherDirection(viewerActorId, parent.sender_actor_id) ||
+          this.isGroupHistory(row.thread_id,parent.sender_actor_id))
       ) {
         const parentSnap = parent.sender_snapshot_json
           ? safeJsonParse<PublicActorView | null>(
@@ -14202,6 +14215,7 @@ export class PlatformStore {
       }
     }
 
+    assertGroupWritable(this.db, params.threadId);
     const maxSeqRow = this.db
       .prepare(
         "SELECT COALESCE(MAX(seq), 0) AS max_seq FROM im_messages WHERE thread_id = ?",
@@ -14250,6 +14264,10 @@ export class PlatformStore {
     this.prepareStmt(
       "UPDATE im_threads SET last_message_at = ?, updated_at = ? WHERE thread_id = ?",
     ).run(nowIso, nowIso, params.threadId);
+
+    if (this.getThreadRow(params.threadId)?.thread_kind === "group") {
+      silenceGroupDelivery(this.db,messageId,params.threadId,params.senderActorId);
+    }
 
     // Sender has implicitly read up to their own sent message
     this.prepareStmt(
@@ -14301,11 +14319,7 @@ export class PlatformStore {
     const limit = Math.min(Math.max(params.limit ?? 120, 1), 300);
     const clauses: string[] = [
       "thread_id = ?",
-      `NOT EXISTS (
-        SELECT 1 FROM bc_actor_blocks blk
-        WHERE (blk.blocker_actor_id = ? AND blk.blocked_actor_id = sender_actor_id)
-           OR (blk.blocker_actor_id = sender_actor_id AND blk.blocked_actor_id = ?)
-      )`,
+      `${visibleSender("im_messages")}`,
     ];
     const args: SQLInputValue[] = [
       params.threadId,
@@ -14347,11 +14361,7 @@ export class PlatformStore {
           this.prepareStmt(
             `SELECT 1 FROM im_messages
              WHERE thread_id = ? AND seq < ?
-               AND NOT EXISTS (
-                 SELECT 1 FROM bc_actor_blocks blk
-                 WHERE (blk.blocker_actor_id = ? AND blk.blocked_actor_id = sender_actor_id)
-                    OR (blk.blocker_actor_id = sender_actor_id AND blk.blocked_actor_id = ?)
-               )
+               AND ${visibleSender("im_messages")}
              LIMIT 1`,
           ).get(
             params.threadId,
@@ -14364,11 +14374,7 @@ export class PlatformStore {
           this.prepareStmt(
             `SELECT 1 FROM im_messages
              WHERE thread_id = ? AND seq <= ?
-               AND NOT EXISTS (
-                 SELECT 1 FROM bc_actor_blocks blk
-                 WHERE (blk.blocker_actor_id = ? AND blk.blocked_actor_id = sender_actor_id)
-                    OR (blk.blocker_actor_id = sender_actor_id AND blk.blocked_actor_id = ?)
-               )
+               AND ${visibleSender("im_messages")}
              LIMIT 1`,
           ).get(
             params.threadId,
@@ -14634,10 +14640,9 @@ export class PlatformStore {
           `Reply target message "${params.replyToMessageId}" not found in thread "${params.threadId}".`,
         );
       }
-      this.assertNotBlockedEitherDirection(
-        params.senderActorId,
-        replyTarget.sender_actor_id,
-      );
+      if (!this.isGroupHistory(params.threadId,replyTarget.sender_actor_id)) {
+        this.assertNotBlockedEitherDirection(params.senderActorId,replyTarget.sender_actor_id);
+      }
     }
 
     if (params.forwardedMessageId) {
@@ -15111,6 +15116,7 @@ export class PlatformStore {
       params.actorId,
       true,
     );
+    assertGroupWritable(this.db,thread.thread_id);
     this.assertNotBlockedEitherDirection(
       params.actorId,
       msgRow.sender_actor_id,
@@ -15229,11 +15235,7 @@ export class PlatformStore {
              AND msg.seq > ?
              AND msg.sender_actor_id != ?
              AND msg.retracted_at IS NULL
-             AND NOT EXISTS (
-               SELECT 1 FROM bc_actor_blocks blk
-               WHERE (blk.blocker_actor_id = ? AND blk.blocked_actor_id = msg.sender_actor_id)
-                  OR (blk.blocker_actor_id = msg.sender_actor_id AND blk.blocked_actor_id = ?)
-             )`,
+             AND ${visibleSender("msg")}`,
         )
         .get(
           params.threadId,
@@ -15512,6 +15514,7 @@ export class PlatformStore {
         if (!sessionCheck()) throw new BotCampApiError(API_ERROR_CODES.UNAUTHORIZED, 401, "请重新登录。");
         this.requireActorRowById(staged.uploader.actor_id);
         if (staged.boundThreadId) this.requireThreadMembership(staged.boundThreadId, staged.uploader.actor_id, false);
+        if (staged.boundThreadId) assertGroupWritable(this.db,staged.boundThreadId);
         const result = this.publishUpload(staged);
         if (nested) this.pendingRollbackBlobUnlinks?.set(staged.uploadId, this.blobStoreDir ? attachmentPath(staged.sha256) : null);
         return result;
@@ -15537,6 +15540,7 @@ export class PlatformStore {
     if (params.threadId && params.threadId.trim().length > 0) {
       const tid = params.threadId.trim();
       this.requireThreadMembership(tid, uploader.actor_id, false);
+      assertGroupWritable(this.db,tid);
       boundThreadId = tid;
     }
 
@@ -15810,6 +15814,7 @@ export class PlatformStore {
     }
 
     this.requireThreadMembership(row.thread_id, params.actorId, false);
+    assertGroupWritable(this.db,row.thread_id);
     if (row.sender_actor_id !== params.actorId) {
       throw new BotCampApiError(
         API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
@@ -16094,6 +16099,7 @@ export class PlatformStore {
       );
     }
 
+    assertGroupWritable(this.db,params.threadId);
     let nextPinnedId: string | null = null;
     if (params.messageId !== null) {
       const targetId = params.messageId.trim();
@@ -16502,11 +16508,7 @@ export class PlatformStore {
 
         const extraWhereClauses: string[] = [
           "m.retracted_at IS NULL",
-          `NOT EXISTS (
-            SELECT 1 FROM bc_actor_blocks blk
-            WHERE (blk.blocker_actor_id = ? AND blk.blocked_actor_id = m.sender_actor_id)
-               OR (blk.blocker_actor_id = m.sender_actor_id AND blk.blocked_actor_id = ?)
-          )`,
+          `${visibleSender("m")}`,
         ];
         const extraArgs: SQLInputValue[] = [
           params.viewerActorId,
@@ -16569,11 +16571,7 @@ export class PlatformStore {
       if (!usedFtsForMessages) {
         const aclClauses: string[] = [
           "m.retracted_at IS NULL",
-          `NOT EXISTS (
-            SELECT 1 FROM bc_actor_blocks blk
-            WHERE (blk.blocker_actor_id = ? AND blk.blocked_actor_id = m.sender_actor_id)
-               OR (blk.blocker_actor_id = m.sender_actor_id AND blk.blocked_actor_id = ?)
-          )`,
+          `${visibleSender("m")}`,
         ];
         const aclArgs: SQLInputValue[] = [
           params.viewerActorId,
@@ -23080,6 +23078,7 @@ export class PlatformStore {
     readonly createdAt?: string;
     readonly updatedAt?: string;
   }): WorkspaceTaskView {
+    if (params.threadId) assertGroupWritable(this.db,params.threadId);
     const nowIso = params.createdAt ?? new Date().toISOString();
     const updatedIso = params.updatedAt ?? nowIso;
     const taskId =
@@ -25790,6 +25789,7 @@ export class PlatformStore {
   getMessageByIdForViewer(
     messageId: string,
     viewerActorId: string | null,
+    groupHistory = false,
   ): PlatformMessageView | null {
     const row = this.db
       .prepare("SELECT * FROM im_messages WHERE message_id = ?")
@@ -25800,7 +25800,8 @@ export class PlatformStore {
     if (
       viewerActorId &&
       row.sender_actor_id !== viewerActorId &&
-      this.isBlockedEitherDirection(viewerActorId, row.sender_actor_id)
+      this.isBlockedEitherDirection(viewerActorId, row.sender_actor_id) &&
+      !(groupHistory && this.isGroupHistory(row.thread_id,row.sender_actor_id))
     ) {
       return null;
     }
@@ -25930,6 +25931,11 @@ export class PlatformStore {
         404,
         `Message "${params.messageId}" not found.`,
       );
+    }
+
+    if (this.getThreadRow(existing.thread_id)?.thread_kind === "group" &&
+        (existing.streaming_state === "error" || readOnlyGroups(this.db,[existing.thread_id]).length)) {
+      return {message:this.hydrateMessageRow(existing,null), memberActorIds:[]};
     }
 
     let draft = existing.draft_activity_json
@@ -28043,6 +28049,7 @@ export class PlatformStore {
     readonly a2aTraceId?: string | null;
     readonly a2aSpanId?: string | null;
   }): RunnerBotJobView {
+    if (params.threadId) assertGroupWritable(this.db,params.threadId);
     const jobId = `rjob_${randomUUID().replace(/-/g, "").slice(0, 14)}`;
     const nowIso = new Date().toISOString();
     const jobKind: RunnerBotJobKind = params.jobKind ?? "execute";

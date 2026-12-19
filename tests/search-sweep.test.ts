@@ -290,3 +290,163 @@ it("delivers a watched condition change and search deadline separately without r
   await tick(day+hour);
   expect(a.messages()).toHaveLength(3);
 });
+
+it("sends urgent and evidenced matches after today's digest, deferring only ordinary entries",async()=>{
+  const {a,b,c,tick,restart,store}=fixture();
+  const ongoing={longTerm:true};
+  await a.publish("第一次设计交流",ongoing,"design");
+  await b.publish("分享名片经验",ongoing,"design",true);
+  await tick(hour);
+  expect(a.messages().map(m=>m.notice?.kind)).toEqual(["brief"]);
+  await tick(7*hour);
+  const film=await a.publish("试拍活动",ongoing,"film");
+  const lead=await a.publish("运营规划",ongoing,"growth");
+  const regular=await a.publish("地图交流",ongoing,"map");
+  await b.publish("今天确定试拍对象",{expiresAt:epoch+12*hour},"film",true);
+  await c.publish("做过运营规划",ongoing,"growth",true,{disclosed:["skill"]});
+  await b.publish("本周五交流地图制图",{expiresAt:epoch+32*hour},"map",true);
+  // Overlap manual, repeated and automatic discovery without saving any
+  // expected deliveries out of band.
+  for(const intentId of [lead,film,regular,lead])
+    store().notices.matches(a.id,await a.send({kind:"list",intentId}));
+  await tick(7*hour+5_000);
+  const immediate=a.messages().filter(m=>m.notice?.kind==="match");
+  expect(immediate).toHaveLength(2);
+  const urgent=immediate.find(m=>m.notice?.links[0]?.intent_id===film);
+  const valuable=immediate.find(m=>m.notice?.links[0]?.intent_id===lead);
+  expect(urgent?.body).toContain("20:00 截止");
+  expect(urgent?.body).toContain("2026-06-11 09:00");
+  expect(valuable?.body).toContain("「growth」");
+  expect(valuable?.body).not.toContain("截止");
+  for(const m of immediate){
+    expect(m.notice).toMatchObject({time:"15:00",actionable:false});
+    expect(m.notice?.links).toHaveLength(1);
+    expect(m.notice?.links[0]?.match_id).toBeTruthy();
+    expect(store().getMessageByIdForViewer(m.message_id,b.id)).toBeNull();
+    expect(store().getMessageByIdForViewer(m.message_id,c.id)).toBeNull();
+  }
+  restart();
+  await tick(8*hour);
+  expect(a.messages()).toHaveLength(3);
+  await tick(day+hour);
+  expect(a.messages()).toHaveLength(4);
+  expect(a.messages().at(-1)?.notice).toMatchObject({kind:"brief",links:[{intent_id:regular}]});
+  expect(a.messages().find(m=>m.message_id===urgent?.message_id)?.notice).toBeUndefined();
+  await tick(2*day+hour);
+  expect(a.messages()).toHaveLength(4);
+});
+
+it("requires the recipient's own confirmed conditions, not a shared high rank or an undisclosed field",async()=>{
+  const {a,b,c,tick}=fixture();
+  const ongoing={longTerm:true};
+  await a.publish("寻找负责品牌策略的搭档",ongoing,"strategy");
+  const text="想认识同行";
+  const {draftId}=await b.send({kind:"preview",text,domain:"custom",role:"demand"});
+  await b.send({kind:"publish",draftId,summary:text,alias:"peer",disclosed:[],confirmed:true,...ongoing});
+  await c.publish("愿意交流项目经验",ongoing,"strategy",true,{disclosed:["skill"]});
+  await tick(15_000);
+  expect(a.messages()[0]?.notice?.kind).toBe("match");
+  expect(b.messages()).toHaveLength(0);
+  await tick(hour);
+  expect(b.messages()[0]?.notice?.kind).toBe("brief");
+  expect(a.messages()).toHaveLength(1);
+  await a.publish("校对",ongoing,"private_term");
+  await c.publish("可以协作",ongoing,"private_term",true);
+  await tick(2*hour);
+  expect(a.messages()).toHaveLength(1);
+  await tick(day+hour);
+  expect(a.messages().at(-1)?.notice?.kind).toBe("brief");
+  expect(JSON.stringify(a.messages())).not.toContain("private_term");
+});
+
+it("re-evaluates real deadlines against changed local briefing hours and promotes once across failures",async()=>{
+  const {a,b,tick,db,restart,store}=fixture();
+  const mine=await a.publish("找搭档",{longTerm:true});
+  const listing=await b.publish("今天可参与",{expiresAt:epoch+2*hour},"alpha",true);
+  await tick(10_000);
+  expect(a.messages()).toHaveLength(0);
+  a.config({timezone:"UTC",brief_time:"01:30"});
+  await tick(20_000);
+  expect(a.messages()).toHaveLength(0);
+  a.config({brief_time:"02:30"});
+  db().exec(`CREATE TRIGGER reject_priority BEFORE INSERT ON im_messages
+    WHEN NEW.message_id LIKE 'msg_notice_%' BEGIN SELECT RAISE(ABORT,'failed'); END;`);
+  await expect(tick(30_000)).rejects.toThrow();
+  expect(a.messages()).toHaveLength(0);
+  expect(db().prepare("SELECT * FROM im_notice_priority WHERE owner=?").get(a.id)).toBeUndefined();
+  db().exec("DROP TRIGGER reject_priority");
+  restart();
+  await tick(45_000);
+  expect(a.messages()[0]?.body).toContain("02:00 截止");
+  expect(a.messages()[0]?.body).toContain("02:30 的简报");
+  expect(a.messages()[0]?.notice?.links[0]?.intent_id).toBe(mine);
+  store().notices.matches(a.id,await a.send({kind:"list",intentId:mine}));
+  await tick(50_000);
+  expect(a.messages()).toHaveLength(1);
+  await b.send({kind:"pause",intentId:listing,revision:1,confirmed:true});
+  expect(a.messages()[0]?.body).toBe("来源已不可用");
+});
+
+it("rechecks changed search terms, suppresses withdrawn queue entries even after a restart",async()=>{
+  const {a,b,c,store,restart,tick}=fixture();
+  const ongoing={longTerm:true};
+  const id=await a.publish("找运营伙伴",ongoing);
+  const target=await b.publish("运营",ongoing,"alpha",true);
+  await c.publish("运营支持",ongoing,"alpha",true);
+  await tick(15_000);
+  expect(a.messages()).toHaveLength(0);
+  // A back-to-back block and unblock must not replay the stale work.
+  const block={blocker_actor_id:a.id,blocked_actor_id:c.id};
+  store().governance.blockActor(block);
+  store().governance.unblockActor(block);
+  await b.send({kind:"search",intentId:target,op:"time",expiresAt:epoch+30*60_000,revision:1,confirmed:true});
+  restart();
+  await tick(20_000);
+  expect(a.messages()).toHaveLength(1);
+  expect(a.messages()[0]?.notice).toMatchObject({kind:"match",links:[{intent_id:id}]});
+  expect(a.messages()[0]?.body).toContain("08:30 截止");
+  await tick(hour);
+  expect(a.messages()).toHaveLength(1);
+});
+
+it("coalesces both reasons, ignores paused work and does not resend on the next day's sweep",async()=>{
+  const {a,b,c,tick,restart}=fixture();
+  const active=await a.publish("核心条件",{longTerm:true});
+  const paused=await a.publish("暂不考虑",{longTerm:true},"other");
+  await c.publish("普通合作",{longTerm:true},"other",true);
+  await tick(1_000);
+  await a.send({kind:"pause",intentId:paused,revision:1,confirmed:true});
+  await a.send({kind:"resume",intentId:paused,revision:2,confirmed:true});
+  await b.publish("符合需求",{expiresAt:epoch+45*60_000},"alpha",true,{disclosed:["skill"]});
+  await tick(5_000);
+  const [notice]=a.messages();
+  expect(notice?.notice?.links[0]?.intent_id).toBe(active);
+  expect(notice?.body).toContain("关键条件");
+  expect(notice?.body).toContain("截止");
+  restart();
+  await tick(hour);
+  await tick(day+hour);
+  expect(a.messages()).toHaveLength(1);
+});
+
+it("uses only a public role claim for an approved profile match and never confers permission to contact",async()=>{
+  const {a,b,c,tick,db}=fixture();
+  async function profile(person:typeof a,summary:string) {
+    const {draftId}=await person.send({kind:"preview",text:summary});
+    return person.send({kind:"publish",draftId,summary,longTerm:true,disclosed:[],confirmed:true,
+      privacy:{chat:false,group:false,project:"",ceiling:"",notes:""}});
+  }
+  const {intentId}=await profile(a,"长期寻找增长合伙人，想一起做社区运营");
+  await profile(b,"我是增长合伙人，愿意提供社区运营经验");
+  await profile(c,"我是创始人，想请增长合伙人提供社区运营经验");
+  await tick(15_000);
+  expect(a.messages()).toHaveLength(1);
+  const notice=a.messages()[0];
+  expect(notice?.notice).toMatchObject({kind:"match",actionable:false,links:[{intent_id:intentId}]});
+  expect(notice?.body).toContain("一直在找「增长合伙人」");
+  expect(notice?.body).toContain("愿意提供社区运营经验");
+  expect((await a.send({kind:"prechat",op:"list"})).preChats).toEqual([]);
+  expect(db().prepare("SELECT * FROM br_group_rooms").all()).toEqual([]);
+  await tick(hour);
+  expect(a.messages().at(-1)?.notice).toMatchObject({kind:"brief",links:[{label:expect.stringContaining("创始人")}]});
+});

@@ -299,7 +299,7 @@ it("requires fresh consent when editing an alias after a group grant was revoked
   expect((await a.act()).grants[previousId]?.autoGroup).toBe(false);
 });
 
-it("does not turn a withdrawn recommendation into a prompt or a group, keeping the owner's history",async()=>{
+it.each(["direction","opportunity"] as const)("does not turn a suppressed %s into a prompt or a group, keeping the owner's history",async scope=>{
   const {a,b}=setup();
   const first=await a.publish(grant);
   await b.publish(grant);
@@ -308,7 +308,7 @@ it("does not turn a withdrawn recommendation into a prompt or a group, keeping t
   const [card]=(await a.send({kind:"list",intentId:first})).cards;
   expect(card?.direction).toBe("交流"+grant.topic);
   const {feedbackReceipt}=await a.send({kind:"feedbackSet",recommendationId:card?.recommendationId,
-    scope:"direction",requestId:randomUUID()});
+    scope,requestId:randomUUID()});
   expect((await a.send({kind:"introductions",op:"list"},true)).introductionPrompts).toEqual([]);
   expect(await a.first()).toMatchObject({recommendationStopped:true,messages:old.messages});
   await expect(a.decide(old,"agree")).rejects.toMatchObject({httpStatus:403});

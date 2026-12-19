@@ -1,3 +1,4 @@
+import type { MessageSelection } from "./selected-message.js";
 import type { RecommendationFeedbackAction } from "./botrank.js";
 import type { ConfirmedPostInput } from "./confirmed-post.js";
 import type { DraftSource } from "./draft-activity.js";
@@ -355,6 +356,7 @@ export type ReverseMcpToolName =
   | "personal.timeline"
   | "personal.collaboration_records"
   | "personal.schedule_run"
+  | "personal.read_message"
   | "personal.prechat"
   | "personal.file_preview"
   | "personal.share_public_work"
@@ -449,6 +451,7 @@ export interface CollaborationMcpScope {
     readonly collaborationRecords?: DelegatedRecordSelection;
     /** A read-only grant for one run, never a schedule listing or a confirmation. */
     readonly scheduleRun?: ScheduleRunSelection;
+    readonly selectedMessage?: MessageSelection;
     readonly prechat?: {readonly matchId: string};
     readonly filePreview?: {readonly token: string};
     readonly publicWork?: Omit<Extract<DelegatedPrivacyAction, {op:"share"}>, "op">;
