@@ -7,6 +7,7 @@ import {
   isSyncWriteKey, previewMemorySupplement, previewMemorySync, syncInboxReceipt, syncInboxRequest, syncTemplate,
   personalKinds, memorySyncStatementLimit, memorySyncPacketLimit, memorySyncItemLimit,
   matchesCollaborationRecord, contactAnswer, type PreferenceResult, isMessageSelection, readSelectedMessage,
+  assistantRequestEndpoint, assistantRequestStatus,
   collaborationMcpStatus, regionProjectStatus, type RegionHome, type RegionAction,
 } from "@botcamp/contracts";
 import type {
@@ -220,6 +221,8 @@ const personalTools: readonly ReverseMcpToolDescriptor[] = Object.freeze([
   {name:"personal.specialist_turn",description:"Submit the exact writing request authorized by the owner. Returns only a receipt.",
     inputSchema:{type:"object",additionalProperties:false,properties:{}}},
   {name:"personal.read_message",description:"Read one owner-selected group text or private opportunity notice at its current permissions. No sending or history listing.",
+    inputSchema:{type:"object",additionalProperties:false,properties:{}}},
+  {name:"personal.assistant_status",description:"Check the status of one owner-selected assistant request. Cannot connect an assistant, approve access, or read the question or result.",
     inputSchema:{type:"object",additionalProperties:false,properties:{}}},
   {name:"personal.schedule_run",description:"Read the one scheduled result selected by the owner. Cannot schedule or send anything.",
     inputSchema:{type:"object",additionalProperties:false,properties:{}}},
@@ -921,6 +924,8 @@ class CollaborationTools {
         ...(scope.personal?.specialistTurn ? {specialistTurn: {...scope.personal.specialistTurn}} : {}),
         ...(isMessageSelection(scope.personal?.selectedMessage)
           ? {selectedMessage: {...scope.personal.selectedMessage}} : {}),
+        ...(scope.personal?.assistantRequest && assistantRequestEndpoint(scope.personal.assistantRequest)
+          ? {assistantRequest: {...scope.personal.assistantRequest}} : {}),
         ...(scope.personal?.scheduleRun && scheduleRunEndpoint(scope.personal.scheduleRun)
           ? {scheduleRun: {...scope.personal.scheduleRun}} : {}),
         ...(scope.personal?.prechat ? {prechat: {...scope.personal.prechat}} : {}),
@@ -1013,6 +1018,7 @@ class CollaborationTools {
       t.name === "personal.forward_receipt" ? !!personal?.forwardReceipt :
       t.name === "personal.publish_confirmed" ? !!personal?.confirmedPost :
       t.name === "personal.read_message" ? !!personal?.selectedMessage :
+      t.name === "personal.assistant_status" ? !!personal?.assistantRequest :
       t.name === "personal.schedule_run" ? !!personal?.scheduleRun :
       t.name === "personal.prechat" ? !!personal?.prechat :
       t.name === "personal.file_preview" ? !!personal?.filePreview :
@@ -1264,6 +1270,19 @@ class CollaborationTools {
         if (!message) throw new ReverseMcpError("Message unavailable.", 403, "FORBIDDEN_RESOURCE_DOMAIN");
         return done(message);
       }
+      if (tool_name === "personal.assistant_status") {
+        const selection = this.#scope.personal?.assistantRequest;
+        const path = selection && assistantRequestEndpoint(selection);
+        if (!selection || !path) throw humanOnly();
+        const result = await this.#request(path) as {requests?: unknown[]};
+        const receipt = Array.isArray(result?.requests) && result.requests.length === 1
+          ? assistantRequestStatus(result.requests[0]) : undefined;
+        if (!receipt || receipt.thread_id !== selection.thread_id || receipt.message_id !== selection.message_id ||
+            receipt.family !== selection.family) {
+          throw new ReverseMcpError("Assistant request unavailable.", 403, "FORBIDDEN_RESOURCE_DOMAIN");
+        }
+        return done({...receipt});
+      }
       if (tool_name === "personal.schedule_run") {
         const selection = this.#scope.personal?.scheduleRun;
         const path = selection && scheduleRunEndpoint(selection);
@@ -1396,6 +1415,13 @@ class CollaborationTools {
         });
         if (reply && typeof reply === "object") {
           if ("preference" in reply || "recommendationFeedback" in reply) throw humanOnly();
+          if ("assistant_request" in reply) {
+            const receipt = assistantRequestStatus(reply.assistant_request);
+            if (!receipt || !("thread_id" in reply) || !("message_id" in reply) || !("status" in reply) ||
+                receipt.thread_id !== reply.thread_id || receipt.message_id !== reply.message_id ||
+                (reply.status !== "awaiting_approval" && reply.status !== "final")) throw humanOnly();
+            return done({status:reply.status, thread_id:receipt.thread_id, message_id:receipt.message_id, assistant_request:receipt});
+          }
           if ("candidates" in reply || ("status" in reply && reply.status === "clarify")) {
             return done({status:"clarify"});
           }

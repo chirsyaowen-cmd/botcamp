@@ -34,6 +34,7 @@ import {
 } from "./cli-memory-executor.js";
 import { isSensitiveSecretFile } from "./data-plane-transfer.js";
 import { DEFAULT_V55_TEXT_TIMEOUT_MS, executeV55Text, type V55TextSettings } from "./v55-text.js";
+import { AssistantConfigurationError, executeAssistantRequest } from "./assistant-request.js";
 import {
   ManagedWorkspaceEngine,
   WorkspaceWriteBackConflictError,
@@ -77,6 +78,9 @@ export interface ClaimedRunnerBotJob {
   readonly owner_actor_id?: string | null;
   readonly main_draft?: boolean;
   readonly project_review?: boolean;
+  readonly assistant_scope?: "week_commits" | "question";
+  readonly assistant_approved_at?: string;
+  readonly assistant_expires_at?: string;
   readonly v55_expires_at?: string;
   readonly v55_provider?: V55Provider;
   readonly job_kind?:
@@ -1109,7 +1113,7 @@ export class LocalBotJobWorker {
         readonly job: ClaimedRunnerBotJob | null;
         readonly paused?: boolean;
         readonly control_directives?: readonly RunnerControlDirective[];
-      }>("/v1/runner/jobs/claim", { v55_text_only: true, scoped_review: true });
+      }>("/v1/runner/jobs/claim", { v55_text_only: true, scoped_review: true, assistant_request: true });
 
       if (claimRes.ok && claimRes.body?.control_directives) {
         await this.applyControlDirectives(claimRes.body.control_directives);
@@ -2051,9 +2055,72 @@ export class LocalBotJobWorker {
     }
   }
 
+  private async runAssistantJob(job: ClaimedRunnerBotJob): Promise<BotJobPollOutcome> {
+    const jobId = job.job_id;
+    const route = "/v1/runner/jobs/" + encodeURIComponent(jobId);
+    const controller = new AbortController();
+    const expiry = Math.min(Date.parse(job.assistant_expires_at ?? ""), Date.parse(job.task_grant_expires_at ?? ""));
+    const remaining = Number.isFinite(expiry) ? Math.max(0, expiry - Date.now()) : 0;
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(Math.min(this.v55TextTimeoutMs, remaining))]);
+    this.activeJobControllers.set(jobId, controller);
+    this.activeJobLeases.set(jobId, job.lease_epoch ?? 0);
+    const authorize = async () => {
+      signal.throwIfAborted();
+      const state = await this.getRunnerControlJson<{
+        job_id: string; status: string; stop_requested: boolean; lease_epoch: number;
+        control_directives?: readonly RunnerControlDirective[];
+      }>(route + "/status", Math.min(this.fetchTimeoutMs, 3000), signal);
+      if (state.ok && state.body?.control_directives?.length) await this.applyControlDirectives(state.body.control_directives);
+      if (!state.ok || state.body?.job_id !== jobId || state.body.lease_epoch !== job.lease_epoch ||
+          !["claimed", "running"].includes(state.body.status) || state.body.stop_requested !== false ||
+          !(Date.now() < expiry) || this.isPaused()) controller.abort();
+      signal.throwIfAborted();
+    };
+    let polling = false;
+    let reporting = false;
+    const watcher = setInterval(() => {
+      if (polling || signal.aborted || reporting) return;
+      polling = true;
+      void authorize().catch(() => controller.abort()).finally(() => { polling = false; });
+    }, 400);
+    watcher.unref();
+    try {
+      const answer = await executeAssistantRequest(job, {
+        authorize, signal, roots: this.allowedSourceRoots, settings: this.v55TextSettings,
+        runtime: this.customRuntimes[job.oar_runtime_family], workspace: this.workspaceEngine,
+        request: this.fetchImpl, path: this.env["PATH"] ?? "/usr/bin:/bin",
+      });
+      await authorize();
+      reporting = true;
+      const receipt = await this.postCompleteReceiptWithRetry(job, {
+        assistant_text: answer.replaceAll(this.deviceCredential, "[REDACTED]"),
+        artifacts: [], has_source_changes: false,
+      }, signal);
+      return receipt.ok ? { claimed: true, jobId, status: "completed" }
+        : { claimed: true, jobId, status: "failed", errorMessage: "提交结果未确认，请核对原任务。" };
+    } catch (error) {
+      const stopped = signal.aborted || !(Date.now() < expiry);
+      const message = error instanceof AssistantConfigurationError
+        ? "这台电脑尚未单独配置指定助手的纯文本模型，未执行。"
+        : "未收到有效结果，请核对设备、授权范围和助手配置。";
+      // A lost completion response must never trigger a second execution or a conflicting receipt.
+      if (!reporting) await this.postRunnerControlJson(route + (stopped ? "/stopped" : "/fail"), {
+        lease_epoch: job.lease_epoch, ...(stopped ? {summary: "授权已失效或已停止。"} : {error_message: message}),
+      }, this.buildJobLeaseHeaders(job)).catch(() => undefined);
+      return { claimed: true, jobId, status: stopped ? "stopped" : "failed", errorMessage: message };
+    } finally {
+      clearInterval(watcher);
+      this.activeJobLeases.delete(jobId);
+      this.activeJobControllers.delete(jobId);
+    }
+  }
+
   private async executeClaimedJob(
     job: ClaimedRunnerBotJob,
   ): Promise<BotJobPollOutcome> {
+    if (job.assistant_scope !== undefined || job.assistant_approved_at !== undefined || job.assistant_expires_at !== undefined) {
+      return this.runAssistantJob(job);
+    }
     const jobKind = job.job_kind ?? "execute";
     if (jobKind === "v55_text") {
       return this.runV55TextJob(job);

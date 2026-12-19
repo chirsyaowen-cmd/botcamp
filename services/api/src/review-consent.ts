@@ -63,8 +63,10 @@ export class ReviewConsents {
   }
 
   private live(c: ConsentRow) {
-    return this.active(c) && !!this.db.prepare(`SELECT 1 FROM workspace_tasks t
-      JOIN im_review_scopes s ON s.grant_id=? AND s.owner_id=t.requested_by_actor_id AND s.main_id=t.assigned_bot_actor_id
+    const single = c.grant_id.startsWith("single_");
+    const active = single ? Date.parse(c.expires_at) > Date.now() : this.active(c);
+    return active && !!this.db.prepare(`SELECT 1 FROM workspace_tasks t
+      JOIN ${single ? "im_assistant_grants" : "im_review_scopes"} s ON s.grant_id=? AND s.owner_id=t.requested_by_actor_id AND s.main_id=t.assigned_bot_actor_id
       JOIN im_messages m ON m.message_id=? AND m.thread_id=t.thread_id AND m.sender_actor_id=t.requested_by_actor_id
       WHERE t.task_id=? AND t.requested_by_actor_id=? AND t.assigned_bot_actor_id=?
         AND t.status IN ('queued','running','delivered','waiting_approval')
@@ -81,7 +83,7 @@ export class ReviewConsents {
   forMessage(owner: string, messageId: string): ReviewConsent | undefined {
     const c = this.db.prepare("SELECT * FROM im_review_consents WHERE owner_id=? AND message_id=?")
       .get(owner, messageId) as unknown as ConsentRow | undefined;
-    if (!c) return;
+    if (!c || c.grant_id.startsWith("single_")) return;
     const bot = this.store.getActorById(c.bot_id);
     const device = this.db.prepare("SELECT device_label FROM platform_paired_device_credentials WHERE device_id=? AND owner_actor_id=?")
       .get(c.device_id, owner);
@@ -143,7 +145,7 @@ export class ReviewConsents {
     return this.store.runAtomicTransaction(() => {
       const c = this.db.prepare("SELECT * FROM im_review_consents WHERE consent_id=? AND owner_id=?")
         .get(input.consent_id, owner) as unknown as ConsentRow | undefined;
-      if (!c) throw denied();
+      if (!c || c.grant_id.startsWith("single_")) throw denied();
       const revoke = input.action === "revoke";
       const limit = input.action === "allow" ? input.limit_reads : 0;
       if (c.status !== (revoke ? "allowed" : "pending")) throw denied();
@@ -170,6 +172,26 @@ export class ReviewConsents {
   authorized(taskId: string) {
     const row = this.row(taskId);
     return row && row.status === "allowed" && this.live(row) ? row : null;
+  }
+
+  // The owner has just confirmed this exact request. Use the same quota,
+  // ledger checks and one-job reservation as other read-only reviews, without
+  // replacing the assistant's reusable project scope or another message.
+  reserveOnce(task: WorkspaceTaskView, scope: ReviewScope, messageId: string, purpose: string, jobId: string) {
+    const prior = this.db.prepare("SELECT consent_id, grant_id, status FROM im_review_consents WHERE message_id=?")
+      .get(messageId);
+    if (prior) {
+      if (!String(prior.grant_id).startsWith("single_") || prior.status !== "expired") throw denied();
+      // Keep the immutable per-job grant for audit and old-worker rejection.
+      this.db.prepare("DELETE FROM im_review_reservations WHERE consent_id=?").run(String(prior.consent_id));
+      this.db.prepare("DELETE FROM im_review_consents WHERE consent_id=?").run(String(prior.consent_id));
+    }
+    this.db.prepare(`INSERT INTO im_review_consents
+      (consent_id,task_id,revision,message_id,grant_id,owner_id,main_id,bot_id,family,device_id,directory,
+       expires_at,purpose,status,change_note,limit_reads) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'allowed','',1)`)
+      .run(randomUUID(), task.task_id, task.revision, messageId, scope.grant_id, scope.owner_id,
+        scope.main_id, scope.bot_id, scope.family, scope.device_id, scope.directory, scope.expires_at, purpose);
+    this.reserve(task, scope, messageId, purpose, jobId);
   }
 
   reserve(task: WorkspaceTaskView, scope: ReviewScope, messageId: string, purpose: string, jobId: string) {

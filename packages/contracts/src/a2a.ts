@@ -362,6 +362,7 @@ export type ReverseMcpToolName =
   | "personal.visitor_questions"
   | "personal.schedule_run"
   | "personal.read_message"
+  | "personal.assistant_status"
   | "personal.prechat"
   | "personal.file_preview"
   | "personal.share_public_work"
@@ -476,6 +477,8 @@ export interface CollaborationMcpScope {
     /** A read-only grant for one run, never a schedule listing or a confirmation. */
     readonly scheduleRun?: ScheduleRunSelection;
     readonly selectedMessage?: MessageSelection;
+    /** Observe one request. No permission to connect, approve, or read its prompt and files. */
+    readonly assistantRequest?: AssistantRequestSelection;
     readonly prechat?: {readonly matchId: string};
     readonly filePreview?: {readonly token: string};
     readonly publicWork?: Omit<Extract<DelegatedPrivacyAction, {op:"share"}>, "op">;
@@ -521,6 +524,42 @@ export interface CollaborationMcpScope {
     readonly allowSuggest?: boolean;
     readonly search?: {readonly query: string; readonly consentTo: RegionCode};
   };
+}
+
+export interface AssistantRequestSelection {
+  readonly thread_id: string;
+  readonly message_id: string;
+  readonly family: "codex" | "claude";
+}
+
+const assistantStates = ["pending", "cancelled", "declined", "queued", "running", "revoked",
+  "failed", "expired", "completed", "uncertain"] as const;
+
+export interface AssistantRequestStatus extends AssistantRequestSelection {
+  readonly state: typeof assistantStates[number];
+  readonly revision: number;
+}
+
+function isAssistantSelection(selection: Partial<AssistantRequestSelection>): selection is AssistantRequestSelection {
+  const {thread_id, message_id, family} = selection;
+  return typeof thread_id === "string" && /^[\w-]{1,160}$/.test(thread_id) &&
+    typeof message_id === "string" && /^[\w-]{1,160}$/.test(message_id) &&
+    (family === "codex" || family === "claude") && Object.keys(selection).length === 3;
+}
+
+export function assistantRequestEndpoint(selection: Partial<AssistantRequestSelection>): string | undefined {
+  if (!isAssistantSelection(selection)) return;
+  const {thread_id, message_id, family} = selection;
+  return "/v1/platform/im/assistant-requests?" + new URLSearchParams({thread_id, message_id, family});
+}
+
+/** Never pass through a full owner response to a delegated reader. */
+export function assistantRequestStatus(value: unknown): AssistantRequestStatus | undefined {
+  if (!value || typeof value !== "object") return;
+  const {thread_id, message_id, family, state, revision} = value as AssistantRequestStatus;
+  if (!isAssistantSelection({thread_id, message_id, family}) ||
+      !assistantStates.includes(state) || !Number.isSafeInteger(revision) || revision < 1) return;
+  return {thread_id, message_id, family, state, revision};
 }
 
 export interface ScheduleRunSelection {

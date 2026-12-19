@@ -1,3 +1,4 @@
+export * from "./assistant-intent.js";
 export * from "./envelopes.js";
 export * from "./errors.js";
 export * from "./capabilities.js";

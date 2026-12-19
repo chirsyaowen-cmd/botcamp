@@ -15,6 +15,7 @@ import { CollaborationEvents } from "./collaboration-events.js";
 import { missingDraft, requestedVersion, selectedText, type ReviewTarget } from "./draft-review.js";
 import { digest as draftDigest } from "./review-recovery.js";
 import { ProjectReviews } from "./project-review.js";
+import { AssistantConnections } from "./assistant-connections.js";
 import { stopBlockedPrechats } from "./botrank/prechat.js";
 import { propose, suggestionFor } from "./botrank/suggestions.js";
 import type { CollaborationSuggestion } from "@botcamp/contracts";
@@ -2208,6 +2209,9 @@ export interface RunnerBotJobView {
   readonly job_id: string;
   readonly main_draft?: boolean;
   readonly project_review?: boolean;
+  readonly assistant_scope?: "week_commits" | "question";
+  readonly assistant_approved_at?: string;
+  readonly assistant_expires_at?: string;
   readonly job_kind: RunnerBotJobKind;
   readonly task_id: string | null;
   readonly thread_id: string | null;
@@ -5503,6 +5507,7 @@ export class PlatformStore {
   readonly collaborationEvents: CollaborationEvents;
   readonly managedSchedules: ManagedSchedules;
   readonly projectReviews: ProjectReviews;
+  readonly assistantConnections: AssistantConnections;
   readonly v55Execution: V55Execution;
   private a2aRuntimeHooks: {
     readonly resolveSessionActorId?: (params: {
@@ -5596,6 +5601,7 @@ export class PlatformStore {
     initPostDrafts(this.db);
     if (options?.regionConfig) this.admission = new RegionalAdmission(this.db, options.regionConfig);
     this.v55Execution = new V55Execution(this);
+    this.assistantConnections = new AssistantConnections(this);
     this.inbox = new SocialInbox(this,this.db);
     this.projectReviews = new ProjectReviews(this);
     this.notices = new PrivateNotices(this);
@@ -28242,6 +28248,14 @@ export class PlatformStore {
 
   getRunnerBotJob(jobId: string): RunnerBotJobView {
     const job = this.requireRunnerBotJob(jobId);
+    // A status check may race the periodic lease sweep. Never let a stale
+    // worker proceed with an authorized local read while waiting for it.
+    if ((job.status === "claimed" || job.status === "running") &&
+        !(Date.parse(job.lease_expires_at ?? "") > Date.now()) && this.isAssistantRequestJob(job)) {
+      return this.expireRunnerJobLeaseToVerificationRequired({
+        jobId, expectedStatus: job.status, expectedLeaseEpoch: job.lease_epoch,
+      }).job;
+    }
     if ((job.status === "queued" || job.status === "claimed" || job.status === "running") &&
         this.projectReviews.binding(job)?.valid === false) {
       this.requestStopRunnerJob({jobId, runnerOnline: false});
@@ -28348,6 +28362,7 @@ export class PlatformStore {
     readonly permissionProfile: PlatformPermissionProfile;
     readonly allowedUploadIds: readonly string[];
     readonly ttlMs?: number;
+    readonly deadline?: string;
   }): {
     readonly grant: PlatformTaskScopedGrantView;
     readonly raw_token: string;
@@ -28358,7 +28373,8 @@ export class PlatformStore {
         : DEFAULT_PLATFORM_TASK_GRANT_TTL_MS;
     const nowMs = Date.now();
     const createdAt = new Date(nowMs).toISOString();
-    const expiresAt = new Date(nowMs + ttlMs).toISOString();
+    const expiresAt = new Date(params.deadline
+      ? Math.min(nowMs + ttlMs, Date.parse(params.deadline)) : nowMs + ttlMs).toISOString();
     const grantId = `pgrant_${randomUUID().replace(/-/g, "").slice(0, 14)}`;
     const rawToken = `${PLATFORM_TASK_GRANT_TOKEN_PREFIX}${randomBytes(32).toString("base64url")}`;
     const tokenSha256 = createHash("sha256").update(rawToken, "utf8").digest("hex");
@@ -28551,6 +28567,21 @@ export class PlatformStore {
     return Object.freeze(rows.map((r) => this.mapTaskScopedGrantRow(r)));
   }
 
+  isAssistantRequestJob(job: RunnerBotJobView | WorkspaceTaskReviewView): boolean {
+    return !!job.review_id && !!job.job_id && !!this.db.prepare(
+      "SELECT 1 FROM im_assistant_grants WHERE job_id=?",
+    ).get(job.job_id);
+  }
+
+  // These reviews have a dedicated task, so a lost receipt must also block
+  // the original request from being dispatched again.
+  private endAssistantReview(job: RunnerBotJobView, status: "failed" | "stopped" | "verification_required") {
+    if (!job.task_id || !this.isAssistantRequestJob(job)) return;
+    this.projectReviews.consents.end(job.task_id);
+    this.updateWorkspaceTask(job.task_id, {status,
+      summary: status === "verification_required" ? "执行回执未确认，未自动重试。" : "本次助手请求未完成。"});
+  }
+
   claimNextRunnerBotJob(
     deviceId: string,
     ownerPrincipalId?: string,
@@ -28558,6 +28589,7 @@ export class PlatformStore {
     supportsV55Text = false,
     onExpired?: (jobs: ReturnType<PlatformStore["sweepExpiredRunnerJobLeases"]>) => void,
     supportsScopedReview = true,
+    supportsAssistantRequest = false,
   ): {
     readonly job: RunnerBotJobView | null;
     readonly task: WorkspaceTaskView | null;
@@ -28573,6 +28605,12 @@ export class PlatformStore {
     const canClaimText = supportsV55Text && !allowBotOwnerMatchForDevBootstrap &&
       !!ownerPrincipalId && resolvedOwnerActorId === ownerPrincipalId;
     if (canClaimText) this.v55Execution.notePoll(deviceId);
+    // Older workers would copy a whole workspace. Skip these jobs while
+    // selecting a candidate so unrelated work on that device can still run.
+    const canClaimAssistant = supportsScopedReview && supportsAssistantRequest &&
+      !allowBotOwnerMatchForDevBootstrap && !!ownerPrincipalId && resolvedOwnerActorId === ownerPrincipalId;
+    const assistantFilter = canClaimAssistant ? "" :
+      "AND NOT EXISTS (SELECT 1 FROM im_assistant_grants g WHERE g.job_id=j.job_id)";
     const selectNextQueuedJob = (): RunnerBotJobRow | undefined =>
       resolvedOwnerActorId
         ? allowBotOwnerMatchForDevBootstrap
@@ -28580,6 +28618,7 @@ export class PlatformStore {
               .prepare(
                 `SELECT j.* FROM runner_bot_jobs j
                  WHERE j.status = 'queued'
+                   ${assistantFilter}
                    AND j.job_kind <> 'v55_text'
                    AND (j.target_device_id IS NULL OR j.target_device_id = ?)
                  ORDER BY j.created_at ASC
@@ -28592,6 +28631,7 @@ export class PlatformStore {
                  LEFT JOIN workspace_tasks t ON t.task_id = j.task_id
                  LEFT JOIN platform_actors b ON b.actor_id = j.bot_actor_id
                  WHERE j.status = 'queued'
+                   ${assistantFilter}
                    AND (j.target_device_id IS NULL OR j.target_device_id = ?)
                    AND (j.job_kind <> 'v55_text' OR (? = 1 AND j.target_device_id IS NOT NULL))
                    AND (
@@ -28608,8 +28648,9 @@ export class PlatformStore {
               .get(deviceId, Number(canClaimText), resolvedOwnerActorId) as RunnerBotJobRow | undefined)
         : (this.db
             .prepare(
-              `SELECT * FROM runner_bot_jobs
+              `SELECT j.* FROM runner_bot_jobs j
                WHERE status = 'queued'
+                 ${assistantFilter}
                  AND job_kind <> 'v55_text'
                  AND (target_device_id IS NULL OR target_device_id = ?)
                ORDER BY created_at ASC
@@ -28731,7 +28772,8 @@ export class PlatformStore {
           continue;
         }
         if (project) {
-          if (!project.valid) {
+          if (!project.valid || (project.assistant && (!canClaimAssistant ||
+              row.target_device_id !== deviceId || row.lease_epoch !== 0))) {
             this.requestStopRunnerJob({jobId: row.job_id, runnerOnline: false});
             continue;
           }
@@ -28864,7 +28906,9 @@ export class PlatformStore {
                 row.review_id,
               );
             if (row.task_id) {
-              task = this.getWorkspaceTaskOrNull(row.task_id);
+              task = project?.assistant
+                ? this.updateWorkspaceTask(row.task_id, {status: "running"})
+                : this.getWorkspaceTaskOrNull(row.task_id);
             }
           } else if (row.task_id) {
             const taskRow = this.db
@@ -29031,6 +29075,7 @@ export class PlatformStore {
             deviceId,
             permissionProfile: row.permission_profile,
             allowedUploadIds,
+            ...(project?.assistant ? {deadline: project.deadline} : {}),
           });
 
           if (mainDraft && row.bot_message_id) {
@@ -29067,6 +29112,11 @@ export class PlatformStore {
           const claimed: RunnerBotJobView = Object.freeze({
             ...baseClaimed,
             ...(project ? { project_review: true } : {}),
+            ...(project?.assistant ? {
+              assistant_scope: project.assistant.scope,
+              assistant_approved_at: project.assistant.approved_at,
+              assistant_expires_at: project.assistant.expires_at,
+            } : {}),
             ...(mainDraft ? {main_draft: true} : {}),
             ...(textGrant
               ? { v55_expires_at: textGrant.expiresAt, v55_provider: textGrant.provider } : {}),
@@ -29139,7 +29189,7 @@ export class PlatformStore {
     job: RunnerBotJobView,
     leaseEpoch?: number,
   ): void {
-    if (job.job_kind === "v55_text" && leaseEpoch === undefined) {
+    if (leaseEpoch === undefined && (job.job_kind === "v55_text" || this.isAssistantRequestJob(job))) {
       throw new BcLedgerError(BC_LEDGER_ERROR_CODES.STALE_ATTEMPT_LEASE, 409,
         "项目回执缺少执行租约。");
     }
@@ -29398,6 +29448,7 @@ export class PlatformStore {
              WHERE review_id = ? AND status IN ('queued', 'running')`,
           )
           .run(notice, nowIso, job.review_id);
+        this.endAssistantReview(job, "verification_required");
         if (job.task_id) {
           task = this.getWorkspaceTaskOrNull(job.task_id);
         }
@@ -29813,7 +29864,7 @@ export class PlatformStore {
         "任务在排队阶段已被手动停止（尚未派发至 Runner 执行，已立即确认停止）。";
       const stopped = this.markRunnerJobStopped({
         jobId: job.job_id,
-        ...(job.job_kind === "v55_text" ? { leaseEpoch: job.lease_epoch } : {}),
+        leaseEpoch: job.lease_epoch,
         summary: stopNotice,
       });
       return Object.freeze({
@@ -30014,6 +30065,7 @@ export class PlatformStore {
 
       // Stopping a depth=1 review job only stops that review record, preserving the primary task!
       if (job.review_id) {
+        this.endAssistantReview(job, "stopped");
         const stopMarker = params.stopMarker ?? "_[已手动停止复核]_";
         const stopText =
           params.partialText && params.partialText.trim().length > 0
@@ -30173,7 +30225,7 @@ export class PlatformStore {
     for (const active of activeJobs) {
       const res = this.markRunnerJobStopped({
         jobId: active.job_id,
-        ...(active.job_kind === "v55_text" ? { leaseEpoch: active.lease_epoch } : {}),
+        leaseEpoch: active.lease_epoch,
         summary,
         stopMarker: "_[已触发紧急停止]_",
       });
@@ -30358,6 +30410,11 @@ export class PlatformStore {
       // 0. Single-hop depth=1 read-only review job completion (`review_id !== null`)
       if (job.review_id) {
         const project = this.projectReviews.binding(job);
+        if (project?.assistant && (params.diffSha256 || params.appliedPaths?.length || params.appliedAt ||
+            params.wbsProbeReceipt !== undefined || !(Date.parse(job.lease_expires_at ?? "") > Date.now()) ||
+            !/[\p{L}\p{N}]/u.test(params.assistantText.replace(/\[VERDICT:\w+\]/gi, "")))) {
+          throw new BotCampApiError(API_ERROR_CODES.POLICY_VIOLATION, 409, "请在执行租约内只提交有效文本结果。");
+        }
         if (project && (!project.valid || !params.assistantText.replace(/\[VERDICT:\w+\]/gi, "").trim() ||
             params.artifacts?.length || params.hasSourceChanges || params.unifiedDiff)) {
           throw new BotCampApiError(API_ERROR_CODES.POLICY_VIOLATION, 409, "授权已失效或没有有效的只读核对结果。");
@@ -30378,6 +30435,7 @@ export class PlatformStore {
               ? "⚠️ 建议修改"
               : "💬 复核意见";
         commitComplete(project?.deadline ?? null);
+        if (project?.assistant) this.projectReviews.assistantRequests.complete(job, parsed.summary);
 
         const updatedReview = this.updateWorkspaceTaskReview({
           reviewId: job.review_id,
@@ -30988,6 +31046,7 @@ export class PlatformStore {
           600,
         );
         commitFail(safeReviewErr);
+        this.endAssistantReview(job, "failed");
 
         const updatedReview = this.updateWorkspaceTaskReview({
           reviewId: job.review_id,
@@ -32208,7 +32267,8 @@ export class PlatformStore {
     task: WorkspaceTaskView,
     review: WorkspaceTaskReviewView,
   ): CampHarvestView | null {
-    if (review.status !== "completed") {
+    // Keep private answers in their original thread.
+    if (review.status !== "completed" || this.isAssistantRequestJob(review)) {
       return null;
     }
     const existing = this.db
@@ -35388,6 +35448,16 @@ export class PlatformStore {
       expires_at: expiresAt,
       qr_pairing_uri: qrPairingUri,
       cli_command: cliCommand,
+    });
+  }
+
+  cancelRunnerPairIntentForOwner(pairId: string, owner: string) {
+    return this.runInTransaction(() => {
+      this.db.prepare(`UPDATE platform_device_pair_codes SET status='expired'
+        WHERE pair_id=? AND owner_actor_id=? AND status='pending'`).run(pairId, owner);
+      // A concurrent exchange may have won. Never unpair an existing computer.
+      const {pair_id, status} = this.getRunnerPairIntentForOwner({pairId, viewerActorId:owner});
+      return {pair_id, status};
     });
   }
 

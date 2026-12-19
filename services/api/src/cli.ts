@@ -7,7 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import { parseArgs } from "node:util";
 import {
   API_ERROR_CODES, BotCampApiError, changeShelf, emptyShelf, shelfScope, collaborationEndpoint, draftComparisonEndpoint, scheduleRunEndpoint,
-  isForwardArtifact, parseSchedule, type ScheduleChoices, isMessageSelection, readSelectedMessage,
+  isForwardArtifact, parseSchedule, type ScheduleChoices, isMessageSelection, readSelectedMessage, assistantRequestEndpoint,
   type VisitorQuestionTarget,
   type ApiErrorEnvelope, type LocalGoal, type PrivateShelf, type ShelfChange,
   type V55Action, type V55Home, type RegionAction, type RegionHome,
@@ -536,6 +536,24 @@ async function collabCommand(args: readonly string[], stdinFd: number) {
     reads: "op: reports (default), queue (human operator) or blocks.",
     writes: "op: report, block or unblock (blocked_actor_id), or decide (report_id, target_kind, target_id, version, action, feedback_code and private reason). Use queue for permitted choices. Restores require removal_id.",
   };
+  if (args[0] === "assistants" && ["--help","-h"].includes(args[1] ?? "")) return {
+    usage: "collab assistants --api-url URL [--json -] (BOTCAMP_SESSION_TOKEN)",
+    status: "Omit input to review assistant_devices and connections. A detected runtime is not a connection.",
+    pair: "Only for a new computer, use action=pair with optional device_label. Enter the private short_code on that computer with Runner pair. Check action=pair-status or discard a pending code with action=cancel-pair and pair_id.",
+    connect: "Supply action=connect, family (codex or claude) and device_id. This does not grant project access or change the main assistant.",
+    recover: "Supply action=reprobe and device_id, then check status again after the device reports.",
+    disconnect: "Supply action=disconnect, family, device_id and connection_id to disconnect just that assistant.",
+    unpair: "Supply action=unpair, device_id and confirmed=true to disconnect the computer and all its assistants.",
+  };
+  if (args[0] === "assistant-requests" && ["--help","-h"].includes(args[1] ?? "")) return {
+    usage: "collab assistant-requests --api-url URL [--json -] (BOTCAMP_SESSION_TOKEN)",
+    list: "Omit input to review your questions. Use collab main to submit an explicit request with a stable client_message_id.",
+    status: "Supply action=status with thread_id, message_id and family for one receipt.",
+    decision: "Only the owner can submit allow, decline, cancel or revoke as action with thread_id, message_id, family, current revision and confirmed=true.",
+    allow: "Review the original question and selected device. Supply connection_id. For week_commits also supply the absolute project directory as directory. Only this week's latest 100 commit IDs, dates and titles may be read. No file contents.",
+    cost: "One text call within 10 minutes. No platform fee. The configured provider can charge separately.",
+    retry: "Check the receipt before retrying. Never increase the revision to replay an uncertain submission.",
+  };
   if (args[0] === "read-message" && ["--help","-h"].includes(args[1] ?? "")) return {
     usage: "collab read-message --api-url URL --json - (BOTCAMP_SESSION_TOKEN)",
     selection: "Supply thread_id, message_id, seq and updated_at from one group text or private recommendation notice.",
@@ -590,7 +608,7 @@ async function collabCommand(args: readonly string[], stdinFd: number) {
     compare: 'collab compare-drafts --api-url URL --json \'{"task_id":"…","from_artifact_id":"…","to_artifact_id":"…"}\'',
     forward: "collab forward-artifact --api-url URL --json - (review sender_actor_id, thread_id, task_id, revision, artifact_id, client_message_id and confirm with confirmed:true. Retry unchanged.)",
     publish: "collab publish-confirmed --api-url URL --json - (human-approved author_actor_id, client_post_id, body, confirmed:true and draft_source:null or {task_id,artifact_id,revision,content}; retry unchanged)",
-    actions: ["home", "review-consent", "main", "timeline", "direct-invitation", "records", "moderation", "read-message","questions", "specialists","schedules","privacy", "compare-drafts", "forward-artifact", "post-drafts", "publish-confirmed", ...collabActions, "shelf","botrank","personal","mobile-notify"],
+    actions: ["home", "review-consent", "main", "timeline", "assistants", "assistant-requests", "direct-invitation", "records", "moderation", "read-message","questions", "specialists","schedules","privacy", "compare-drafts", "forward-artifact", "post-drafts", "publish-confirmed", ...collabActions, "shelf","botrank","personal","mobile-notify"],
     directInvitation: "collab direct-invitation --help",
     records: "collab records --help",
     questions: "collab questions --help",
@@ -618,7 +636,7 @@ async function collabCommand(args: readonly string[], stdinFd: number) {
   const apiUrl = values["api-url"]?.trim().replace(/\/+$/, "");
   const file = values["shelf-file"]?.trim();
   const token = (values.token ?? process.env["BOTCAMP_SESSION_TOKEN"])?.trim();
-  if (!action || !(regional ? [...regionalReads,...regionActions] : ["home","main","timeline","direct-invitation","records","moderation", "read-message","questions","specialists","schedules","privacy","compare-drafts","forward-artifact","post-drafts","publish-confirmed","review-consent","shelf","circle","botrank","personal","mobile-notify",...collabActions]).includes(action)) invalidCli("Unknown action. See collab --help.");
+  if (!action || !(regional ? [...regionalReads,...regionActions] : ["home","main","timeline","assistants","assistant-requests","direct-invitation","records","moderation", "read-message","questions","specialists","schedules","privacy","compare-drafts","forward-artifact","post-drafts","publish-confirmed","review-consent","shelf","circle","botrank","personal","mobile-notify",...collabActions]).includes(action)) invalidCli("Unknown action. See collab --help.");
   if ([apiUrl, dbPath, values.postgres].filter(Boolean).length !== 1)
     invalidCli("Choose exactly one of --api-url, --db-path and --postgres.");
   const pg=values.postgres ? postgresFromEnv(process.env) : undefined;
@@ -626,7 +644,7 @@ async function collabCommand(args: readonly string[], stdinFd: number) {
   if (regional && !apiUrl) invalidCli("Regional commands require the home gateway --api-url.");
   if (apiUrl) {
     const url = new URL(apiUrl);
-    if ((regional || ["main","timeline","direct-invitation","records","moderation", "read-message","questions","specialists","schedules","privacy","compare-drafts","forward-artifact","post-drafts","publish-confirmed","review-consent","botrank","personal","mobile-notify","submit-step"].includes(action)) && url.protocol !== "https:" && !["localhost","127.0.0.1","[::1]"].includes(url.hostname)) {
+    if ((regional || ["main","timeline","assistants","assistant-requests","direct-invitation","records","moderation", "read-message","questions","specialists","schedules","privacy","compare-drafts","forward-artifact","post-drafts","publish-confirmed","review-consent","botrank","personal","mobile-notify","submit-step"].includes(action)) && url.protocol !== "https:" && !["localhost","127.0.0.1","[::1]"].includes(url.hostname)) {
       invalidCli("Regional commands require HTTPS outside loopback.");
     }
     if (!["https:", "http:"].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
@@ -678,6 +696,8 @@ async function collabCommand(args: readonly string[], stdinFd: number) {
         action === "forward-artifact" ? "Check the destination. Retry unchanged with the original client_message_id." :
         action === "privacy" ? "Check collab privacy and the selected conversation before retrying." :
         action === "schedules" && method !== "GET" ? "Check the schedule and its history before retrying." :
+        (action === "assistants" || action === "assistant-requests") && payload
+          ? "Read collab " + action + " without input to reconcile the outcome before retrying." :
         action === "botrank" && (payload?.kind === "feedbackSet" || payload?.kind === "feedbackRestore")
           ? "Check feedbackList and retry the same request with its original requestId." :
         action === "botrank" && payload?.kind === "introductions" ? "Read introductions with op=list before retrying." :
@@ -788,6 +808,38 @@ async function collabCommand(args: readonly string[], stdinFd: number) {
   if (action === "records") {
     if (!apiUrl) invalidCli("Collaboration records require --api-url.");
     return request("/v1/platform/collaboration-records", input);
+  }
+  if (action === "assistants") {
+    if (!apiUrl) invalidCli("Assistant connections require --api-url.");
+    const runner = "/v1/platform/runner/";
+    const {action:op, pair_id, device_id, device_label} = input;
+    if (!Object.keys(input).length || (op === "status" && Object.keys(input).length === 1)) return request(runner + "status");
+    if (op === "connect" || op === "disconnect") return request(runner + "assistants", input);
+    if (op === "pair" && Object.keys(input).every(k => k === "action" || k === "device_label") &&
+        (device_label === undefined || typeof device_label === "string"))
+      return request(runner + "pair-intents", {device_label});
+    if ((op === "pair-status" || op === "cancel-pair") && typeof pair_id === "string" && /^[\w-]+$/.test(pair_id) && Object.keys(input).length === 2)
+      return request(runner + "pair-intents/" + pair_id, undefined, op === "cancel-pair" ? "DELETE" : "GET");
+    if (typeof device_id === "string" && device_id.trim()) {
+      if (op === "reprobe" && Object.keys(input).length === 2) return request(runner + "control", input);
+      if (op === "unpair" && input.confirmed === true && Object.keys(input).length === 3)
+        return request(runner + "unpair", {device_id});
+    }
+    invalidCli("Check the device and operation. See collab assistants --help.");
+  }
+  if (action === "assistant-requests") {
+    if (!apiUrl) invalidCli("Assistant requests require --api-url.");
+    const path = "/v1/platform/im/assistant-requests";
+    const {action:op, ...selection} = input;
+    if (!Object.keys(input).length || (op === "list" && !Object.keys(selection).length)) return request(path);
+    if (op === "status") {
+      const target = assistantRequestEndpoint(selection);
+      if (!target) invalidCli("Supply thread_id, message_id and family.");
+      return request(target);
+    }
+    if (typeof op !== "string" || !["allow","decline","cancel","revoke"].includes(op) || input.confirmed !== true)
+      invalidCli("Check the action and owner confirmation. See collab assistant-requests --help.");
+    return request(path, input);
   }
   if (action === "read-message") {
     if (!apiUrl || !isMessageSelection(input)) invalidCli("Specify --api-url and an exact message selection.");

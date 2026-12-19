@@ -1198,6 +1198,7 @@ export interface InteractiveTaskCardRecord {
 
 export interface RunnerHeartbeatSnapshot {
   readonly device_id: string;
+  readonly last_inspection_at?: string;
   readonly owner_principal_id: string;
   readonly paused_locally: boolean;
   readonly active_workspace_roots: readonly string[];
@@ -2110,6 +2111,17 @@ export class BotCampApiGateway {
           : {}),
       });
     this.platformStore.managedSchedules.driver = this.cloudLlmDriver;
+    this.platformStore.assistantConnections.inspect = (owner, device) => {
+      const hb = this.runnerHeartbeatsByDevice.get(device);
+      if (!hb || this.resolveOwnerKey(hb.owner_principal_id) !== owner) {
+        return {online: false, paused: false, inspections: []};
+      }
+      const paused = hb.paused_locally || this.isSharedWorkstationDesiredPaused(owner);
+      // A control-only poll can report a pause, but cannot renew an old probe.
+      const recent = Date.now() - Date.parse(hb.last_inspection_at ?? "") <= RUNNER_HEARTBEAT_FRESH_MS;
+      const online = (paused || recent) && this.getRunnerDeviceHeartbeatStatus(device, owner).runnerOnline;
+      return {online, paused, inspections: hb.runtime_inspections};
+    };
     this.cliMemoryService = new CliMemoryService({
       store: this.platformStore,
       events: this.platformEvents,
@@ -2129,12 +2141,10 @@ export class BotCampApiGateway {
       cliMemoryService: this.cliMemoryService,
       getLiveRunnerStatus: (ownerActorId, deviceId) => {
         if (!deviceId) return this.getLiveRunnerStatusSnapshot(ownerActorId);
-        const hb = this.runnerHeartbeatsByDevice.get(deviceId);
+        const snapshot = this.platformStore.assistantConnections.inspect(ownerActorId ?? "", deviceId);
         return {
-          runnerOnline: !!hb && this.resolveOwnerKey(hb.owner_principal_id) === ownerActorId &&
-            !hb.paused_locally && !this.isSharedWorkstationDesiredPaused(ownerActorId ?? null) &&
-            Date.now() - Date.parse(hb.last_heartbeat_at) <= RUNNER_HEARTBEAT_FRESH_MS,
-          inspections: hb?.runtime_inspections ?? [], activeWorkspaceRoots: [],
+          runnerOnline: snapshot.online && !snapshot.paused,
+          inspections: snapshot.inspections, activeWorkspaceRoots: [],
         };
       },
       ...(options?.defaultSourceProjectDir !== undefined
@@ -2366,6 +2376,7 @@ export class BotCampApiGateway {
       deviceId: trimmed,
       reason,
     });
+    this.platformStore.assistantConnections.unpaired(trimmed);
     this.publishReconciledRunnerJobs(
       storeRes.reconciled_jobs,
       "verification_required",
@@ -3084,6 +3095,7 @@ export class BotCampApiGateway {
 
   private controlPlatformRunner(params: {
     readonly action: RunnerControlDirective;
+    readonly deviceId?: string;
     readonly reason?: string;
     readonly actorHandle: string;
     readonly actorId: string;
@@ -3182,9 +3194,10 @@ export class BotCampApiGateway {
     }
 
     // action === "reprobe"
-    const currentStatus = this.getPlatformRunnerStatus(ownerKey);
-    const queued = currentStatus.runner_online;
-    if (queued) {
+    const queued = params.deviceId
+      ? this.platformStore.assistantConnections.reprobe(ownerKey, params.deviceId)
+      : this.getPlatformRunnerStatus(ownerKey).runner_online;
+    if (queued && !params.deviceId) {
       this.enqueueRunnerControlDirective(ownerKey, "reprobe");
       if (usesSharedWorkstationRunner) {
         this.enqueueRunnerControlDirective(
@@ -4725,6 +4738,7 @@ export class BotCampApiGateway {
 
         const snapshot: RunnerHeartbeatSnapshot = Object.freeze({
           device_id: claims.device_id,
+          last_inspection_at: nowIso,
           owner_principal_id: claims.owner_principal_id,
           paused_locally: pausedLocally,
           active_workspace_roots: activeWorkspaceRoots,
@@ -4733,6 +4747,9 @@ export class BotCampApiGateway {
         });
         const ownerKey = this.resolveOwnerKey(claims.owner_principal_id);
         this.recordRunnerHeartbeatSnapshot(snapshot, ownerKey);
+        const reprobeId = this.platformStore.assistantConnections.heartbeat(
+          claims.device_id, payload["reprobe_id"], payload["reprobe_ok"] === true && runtimeInspections.length > 0,
+        );
         this.botOrchestrator.reconcileReviews({owner:ownerKey, device:claims.device_id});
         if (!pausedLocally && runtimeInspections.length > 0) {
           try {
@@ -4811,7 +4828,9 @@ export class BotCampApiGateway {
             paused: effectivePaused,
             job_available: jobAvailable,
             renewed_job_leases: renewedLeaseCount,
-            control_directives: controlDirectives,
+            control_directives: reprobeId && !controlDirectives.includes("reprobe")
+              ? [...controlDirectives, "reprobe"] : controlDirectives,
+            ...(reprobeId ? {reprobe_id: reprobeId} : {}),
             stop_requested_job_ids: this.platformStore.listStopRequestedJobIds(
               claims.device_id,
             ),
@@ -4854,6 +4873,7 @@ export class BotCampApiGateway {
 
         const refreshed: RunnerHeartbeatSnapshot = Object.freeze({
           device_id: claims.device_id,
+          ...(existingHb?.last_inspection_at ? {last_inspection_at: existingHb.last_inspection_at} : {}),
           owner_principal_id: claims.owner_principal_id,
           paused_locally: pausedLocally,
           active_workspace_roots: activeWorkspaceRoots,
@@ -4964,14 +4984,16 @@ export class BotCampApiGateway {
             }),
           };
         }
+        const capabilities = req.body && typeof req.body === "object"
+          ? req.body as Record<string, unknown> : {};
         const claimed = this.platformStore.claimNextRunnerBotJob(
           claims.device_id,
           claims.owner_principal_id,
           isClaimBootstrapDevice,
-          !!req.body && typeof req.body === "object" &&
-            (req.body as Record<string, unknown>)["v55_text_only"] === true,
+          capabilities["v55_text_only"] === true,
           (expired) => this.publishReconciledRunnerJobs(expired, "verification_required"),
-          !!req.body && typeof req.body === "object" && (req.body as Record<string, unknown>)["scoped_review"] === true,
+          capabilities["scoped_review"] === true,
+          capabilities["assistant_request"] === true,
         );
         if (claimed.job?.job_kind === "memory_pulse") {
           try {
@@ -5106,7 +5128,8 @@ export class BotCampApiGateway {
         );
         const jobId = safeDecodeUriSegment(runnerJobStatusMatch[1]);
         const job = this.platformStore.getRunnerBotJob(jobId);
-        if (job.claimed_by_device_id !== claims.device_id) {
+        if (job.claimed_by_device_id !== claims.device_id ||
+            (this.platformStore.isAssistantRequestJob(job) && job.owner_actor_id !== claims.owner_principal_id)) {
           throw new BotCampApiError(
             API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
             403,
@@ -5120,6 +5143,7 @@ export class BotCampApiGateway {
           body: Object.freeze({
             job_id: job.job_id,
             status: job.status,
+            lease_epoch: job.lease_epoch,
             stop_requested:
               job.status === "stop_requested" || job.status === "stopped",
             control_directives: controlDirectives,
@@ -5139,7 +5163,9 @@ export class BotCampApiGateway {
         );
         const jobId = safeDecodeUriSegment(runnerJobActionMatch[1]);
         const existingJob = this.platformStore.getRunnerBotJob(jobId);
-        if (existingJob.claimed_by_device_id !== claims.device_id) {
+        const assistantRequest = this.platformStore.isAssistantRequestJob(existingJob);
+        if (existingJob.claimed_by_device_id !== claims.device_id ||
+            (assistantRequest && existingJob.owner_actor_id !== claims.owner_principal_id)) {
           throw new BotCampApiError(
             API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
             403,
@@ -5185,6 +5211,7 @@ export class BotCampApiGateway {
               ? { leaseEpoch: parsedLeaseEpoch }
               : {}),
           });
+          if (assistantRequest) return {status: 200, body: {ok: true, replayed: res.replayed}};
           if (!res.replayed) {
             if (res.job.job_kind === "memory_pulse") {
               try {
@@ -5268,6 +5295,9 @@ export class BotCampApiGateway {
               ? { leaseEpoch: parsedLeaseEpoch }
               : {}),
           });
+          if (assistantRequest) return {
+            status: 200, body: {ok: true, accepted: res.accepted, stop_requested: res.stopRequested},
+          };
           if (res.message) {
             this.platformEvents.publish({
               type: "im.message.updated",
@@ -5421,7 +5451,7 @@ export class BotCampApiGateway {
               ? payload["applied_at"]
               : null;
 
-          if (this.platformStore.hasIssuedGrantForJob(jobId)) {
+          if (assistantRequest || this.platformStore.hasIssuedGrantForJob(jobId)) {
             const effectiveGrantToken = taskGrantHeader ?? "";
             if (effectiveGrantToken.length === 0) {
               throw new BotCampApiError(
@@ -5506,6 +5536,9 @@ export class BotCampApiGateway {
           const { res, memoryPulseOutcome } = existingJob.job_kind === "memory_pulse"
             ? commitMemoryPulse()
             : { res: complete(), memoryPulseOutcome: null };
+          // The private reply has already been saved in the receipt transaction.
+          // Do not publish it to the shared activity feed or echo task history.
+          if (assistantRequest) return {status: 200, body: {ok: true, replayed: res.replayed}};
           memoryPulseOutcome?.publish();
 
           if (!res.replayed) {
@@ -5743,6 +5776,7 @@ export class BotCampApiGateway {
             ? { leaseEpoch: parsedLeaseEpoch }
             : {}),
         });
+        if (assistantRequest) return {status: 200, body: {ok: true, replayed: res.replayed}};
         if (!res.replayed) {
           if (res.job.job_kind === "memory_pulse") {
             try {

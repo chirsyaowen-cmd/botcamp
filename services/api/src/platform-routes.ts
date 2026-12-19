@@ -1,9 +1,10 @@
 import { assertGroupWritable } from "./group-interactions.js";
+import type { AssistantConnectionView } from "./assistant-connections.js";
 import { AgentTimeline } from "./agent-timeline.js";
 import { planAgentTurn, timelineRequest } from "./agent-routing.js";
 import { specialistIntent, specialistService } from "./specialists.js";
 import type { TimingInference } from "./agent-timing.js";
-import { introductionCommand, isRecommendationFeedbackTurn, preferencePlan } from "@botcamp/contracts";
+import { assistantIntent, introductionCommand, isRecommendationFeedbackTurn, preferencePlan } from "@botcamp/contracts";
 import { recommendationFeedbackTurn } from "./botrank/feedback-turn.js";
 import { discussPost } from "./post-discussion.js";
 import { forwardArtifact } from "./forward-artifact.js";
@@ -181,7 +182,7 @@ export type RunnerControlDirective =
   | "emergency_stop"
   | "reprobe";
 
-export interface PlatformRunnerStatusView {
+export interface PlatformRunnerStatusView extends Partial<AssistantConnectionView> {
   readonly runner_online: boolean;
   readonly device_id: string | null;
   readonly paused: boolean;
@@ -253,6 +254,7 @@ export interface PlatformRouteContext {
   };
   readonly controlRunner: (params: {
     readonly action: RunnerControlDirective;
+    readonly deviceId?: string;
     readonly reason?: string;
     readonly actorHandle: string;
     readonly actorId: string;
@@ -4009,6 +4011,17 @@ export async function handlePlatformRoute(
       body:method==="POST"?ctx.store.notices.settings(me.actor_id,asObject(req.body)):ctx.store.notices.current(me.actor_id)};
   }
 
+  if (pathname === "/v1/platform/im/assistant-requests" && (method === "GET" || method === "POST")) {
+    const token = resolvePlatformSessionToken({method, headers, bearerToken, searchParams});
+    if (me.kind !== "human" || !token || ctx.store.resolveActorBySessionToken(token)?.actor_id !== me.actor_id ||
+        (method === "POST" && searchParams.size))
+      throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403, "请使用本人登录会话。");
+    const service = ctx.store.projectReviews.assistantRequests;
+    if (method === "POST") assertJsonContentTypeForAuth(headers, req.rawBody);
+    return {status:200, headers:{"cache-control":"private, no-store"}, body: method === "GET"
+      ? service.list(me.actor_id, searchParams) : service.decide(me.actor_id, asObject(req.body))};
+  }
+
   const consentPath = "/v1/platform/im/review-consent";
   if ((pathname === "/v1/platform/im/project-reviews" || pathname === consentPath) && (method === "GET" || method === "POST")) {
     const token = resolvePlatformSessionToken({method, headers, bearerToken, searchParams});
@@ -4228,6 +4241,16 @@ export async function handlePlatformRoute(
         if (!legacy && me.kind === "human" && !thread.is_agent_task && !replyToMessageId && !forwardedPostId &&
             !forwardedMessageId && !taskId && !payload["private_draft"] && !payload["draft_source"] &&
             (!payload["attachments"] || (Array.isArray(payload["attachments"]) && !payload["attachments"].length))) {
+          const assistant = !recommendationId && !payload["confirm_thread_id"] && assistantIntent(body);
+          if (assistant && clientMessageId) {
+            const token = resolvePlatformSessionToken({method, headers, bearerToken, searchParams});
+            if (searchParams.size || !token || ctx.store.resolveActorBySessionToken(token)?.actor_id !== me.actor_id)
+              throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403, "请使用本人登录会话。");
+            assertJsonContentTypeForAuth(headers, req.rawBody);
+            return {status:200, headers:{"cache-control":"private, no-store"},
+              body:ctx.store.projectReviews.assistantRequests.open(me.actor_id, current.actor_id, threadId,
+                clientMessageId, body, assistant, mainTurn ? payload : undefined)};
+          }
           const feedback = !!recommendationId || isRecommendationFeedbackTurn(body);
           const preferenceIntent=feedback ? null : preferencePlan(body,[]);
           const adjustMeeting=preferenceIntent?.status==="ignored" &&
@@ -8950,10 +8973,26 @@ export async function handlePlatformRoute(
 
   // ─── Step N4: Runner Control Center (`GET /runner/status` & `POST /runner/control`) ───
 
+  const assistantPath = "/v1/platform/runner/assistants";
+  if (pathname === assistantPath || (pathname === "/v1/platform/runner/control" &&
+      method === "POST" && "device_id" in asObject(req.body)) ||
+      (ctx.store.inbox.enabled && pathname.startsWith("/v1/platform/runner/"))) {
+    const token = resolvePlatformSessionToken({method, headers, bearerToken, searchParams});
+    if (me.kind !== "human" || !token || searchParams.size || ctx.store.resolveActorBySessionToken(token)?.actor_id !== me.actor_id)
+      throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403, "请使用本人会话管理电脑上的助手。");
+    if (method === "POST") assertJsonContentTypeForAuth(headers, req.rawBody);
+  }
+  if (pathname === assistantPath && (method === "GET" || method === "POST")) {
+    const service = ctx.store.assistantConnections;
+    const body = method === "POST" ? service.change(me.actor_id, asObject(req.body)) : service.view(me.actor_id);
+    return {status: 200, headers: {"cache-control":"private, no-store"}, body};
+  }
+
   if (method === "GET" && pathname === "/v1/platform/runner/status") {
     return {
       status: 200,
-      body: ctx.getRunnerStatus(me.actor_id),
+      headers: {"cache-control":"private, no-store"},
+      body: {...ctx.getRunnerStatus(me.actor_id), ...ctx.store.assistantConnections.view(me.actor_id)},
     };
   }
 
@@ -8973,13 +9012,26 @@ export async function handlePlatformRoute(
       );
     }
     const reason = asOptionalString(payload["reason"]);
+    let deviceId = asOptionalString(payload["device_id"]);
+    if ("device_id" in payload && (rawAction !== "reprobe" || !deviceId)) {
+      throw new BotCampApiError(API_ERROR_CODES.VALIDATION_FAILED, 400, "请选择需要重新检测的电脑。");
+    }
+    if (ctx.store.inbox.enabled && rawAction === "reprobe" && !deviceId) {
+      const devices = ctx.store.v55Execution.listDevices(me.actor_id);
+      if (devices.length > 1)
+        throw new BotCampApiError(API_ERROR_CODES.VALIDATION_FAILED, 400, "请选择需要重新检测的电脑。");
+      deviceId = devices[0]?.device_id;
+    }
     const result = ctx.controlRunner({
       action: rawAction,
+      ...(deviceId ? {deviceId} : {}),
       ...(reason !== undefined ? { reason } : {}),
       actorHandle: me.handle,
       actorId: me.actor_id,
     });
-    return { status: 200, body: result };
+    return { status: 200, body: {...result, runner_status: {
+      ...result.runner_status, ...ctx.store.assistantConnections.view(me.actor_id),
+    }} };
   }
 
   // ─── P0 (`Delta 1.1`): Zero-Copy Runner Pairing Intents ──────────────────
@@ -9003,6 +9055,13 @@ export async function handlePlatformRoute(
 
   const pairIntentStatusMatch =
     /^\/v1\/platform\/runner\/pair-intents\/([^/]+)$/.exec(pathname);
+  if (method === "DELETE" && pairIntentStatusMatch) {
+    const token = resolvePlatformSessionToken({method, headers, bearerToken, searchParams});
+    if (me.kind !== "human" || !token || searchParams.size || ctx.store.resolveActorBySessionToken(token)?.actor_id !== me.actor_id)
+      throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403, "请使用本人登录会话取消配对。");
+    return {status:200, headers:{"cache-control":"private, no-store"},
+      body:ctx.store.cancelRunnerPairIntentForOwner(decodeSegment(pairIntentStatusMatch[1]), me.actor_id)};
+  }
   if (method === "GET" && pairIntentStatusMatch) {
     const pairId = decodeSegment(pairIntentStatusMatch[1]);
     return {

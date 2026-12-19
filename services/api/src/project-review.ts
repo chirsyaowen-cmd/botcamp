@@ -1,3 +1,4 @@
+import { AssistantRequests, type ReviewBinding } from "./assistant-requests.js";
 import { reviewText } from "./draft-review.js";
 import { ReviewRecovery, digest, type DeferredReview } from "./review-recovery.js";
 import { ReviewConsents, type Source, type ReviewScope } from "./review-consent.js";
@@ -36,11 +37,13 @@ const denied = () => new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMA
 // ambient workspace. A new grant never revives work queued under an old one.
 export class ProjectReviews {
   readonly consents: ReviewConsents;
+  readonly assistantRequests: AssistantRequests;
   readonly recovery: ReviewRecovery;
   private readonly store: PlatformStore;
   constructor(store: PlatformStore) {
     this.store = store;
     this.recovery = new ReviewRecovery(store);
+    this.assistantRequests = new AssistantRequests(store);
     this.consents = new ReviewConsents(store, scope => !!this.allowed(scope));
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS im_review_scopes (
@@ -159,8 +162,10 @@ export class ProjectReviews {
   }
 
   // null means a legacy job. A missing or superseded scope must fail closed.
-  binding(job: RunnerBotJobView) {
+  binding(job: RunnerBotJobView): ReviewBinding | null {
     if (!job.review_id) return null;
+    const single = this.assistantRequests.binding(job);
+    if (single) return single;
     const row = this.db.prepare(`SELECT j.deadline,j.message_id,j.excerpt_id,s.* FROM im_review_jobs j
       LEFT JOIN im_review_scopes s ON s.grant_id=j.grant_id WHERE j.job_id=?`)
       .get(job.job_id) as unknown as (Scope & {deadline: string; message_id: string; excerpt_id: string | null}) | undefined;

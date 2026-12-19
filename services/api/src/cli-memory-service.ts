@@ -2296,7 +2296,9 @@ export class CliMemoryService {
     readonly ownerActorId: string;
     readonly inspections: readonly ConnectionInspection[];
   }): { readonly autoAdoptedBots: readonly PublicActorView[] } {
-    const autoAdoptedBots = this.autoAdoptReadyClisForOwner({
+    // In the inbox flow, discovery and explicit assistant selection are separate.
+    // Keep the legacy workstation's automatic adoption policy unchanged.
+    const autoAdoptedBots = this.store.inbox.enabled ? [] : this.autoAdoptReadyClisForOwner({
       ownerActorId: params.ownerActorId,
       inspections: params.inspections,
       skipOnboardingAdvance: true,
@@ -2532,7 +2534,9 @@ export class CliMemoryService {
     if (live.runnerOnline) {
       this.autoAdoptReadyClisForOwner({
         ownerActorId: params.ownerActorId,
-        inspections: live.inspections,
+        inspections: this.store.inbox.enabled && params.cliFamily
+          ? live.inspections.filter(item => parseOarFamilyFromConnectorId(item.connector_id) === params.cliFamily)
+          : live.inspections,
         skipOnboardingAdvance: true,
       });
     }

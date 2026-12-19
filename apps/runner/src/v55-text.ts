@@ -119,6 +119,21 @@ async function runBareClaude(
   }
 }
 
+/** Never substitute the device's generic local model or an ambient CLI login. */
+export async function runAssistantText(
+  family: "codex" | "claude", prompt: string, settings: V55TextSettings,
+  signal: AbortSignal, request: typeof fetch, executablePath: string,
+) {
+  signal.throwIfAborted();
+  let output = family === "codex"
+    ? await runTextModel(prompt, settings, signal, request)
+    : await runBareClaude(prompt, settings, signal, executablePath);
+  for (const key of [settings.openaiKey, settings.anthropicKey]) {
+    if (key?.trim()) output = output.replaceAll(key.trim(), "[REDACTED]");
+  }
+  return output;
+}
+
 export async function executeV55Text(
   job: ClaimedRunnerBotJob, settings: V55TextSettings, signal: AbortSignal,
   request: typeof fetch, executablePath: string,
@@ -136,9 +151,7 @@ export async function executeV55Text(
   signal.throwIfAborted();
   const output = job.v55_provider === "local"
     ? await runLocalModel(job.prompt, settings, signal, request)
-    : job.v55_provider === "codex"
-      ? await runTextModel(job.prompt, settings, signal, request)
-      : await runBareClaude(job.prompt, settings, signal, executablePath);
+    : await runAssistantText(job.v55_provider, job.prompt, settings, signal, request, executablePath);
   signal.throwIfAborted();
   if (!output.trim() || output.length > 32_000) throw new Error("Invalid text output");
   let text = output;
