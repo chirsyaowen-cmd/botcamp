@@ -13,14 +13,19 @@ export interface ConfirmedPostInput {
   } | null;
 }
 
+const id = (s: unknown) => typeof s === "string" && /^[\w-]{1,160}$/.test(s);
+
 export function isConfirmedPost(input: unknown): input is ConfirmedPostInput {
-  const id = (s: unknown) => typeof s === "string" && /^[\w-]{1,160}$/.test(s);
   if (!input || typeof input !== "object" || Array.isArray(input)) return false;
   const post = input as Record<string, unknown>;
   if (Object.keys(post).length !== 5 || post.confirmed !== true ||
       !id(post.author_actor_id) || !id(post.client_post_id) ||
       typeof post.body !== "string" || !post.body.trim()) return false;
-  const source = post.draft_source;
+  return isPostQuote(post.draft_source);
+}
+
+/** Validate an optional snapshot without conferring publication consent. */
+export function isPostQuote(source: unknown): source is ConfirmedPostInput["draft_source"] {
   if (source === null) return true;
   if (!source || typeof source !== "object" || Array.isArray(source)) return false;
   const file = source as Record<string, unknown>;

@@ -3879,10 +3879,12 @@ export class GovernanceAndSharingService {
     );
     const reason = assertNonEmptyString(params.reason, "reason");
 
-    const roleAllowed =
-      params.moderator_role === "admin" ||
-      params.moderator_role === "moderator" ||
-      this.host.isAdminOrModerator?.(moderatorId) === true;
+    if (params.action !== "admin_remove" && params.action !== "restore") {
+      throw new BcGovernanceError(BC_GOVERNANCE_ERROR_CODES.VALIDATION_FAILED, 400, "未知的审核操作。");
+    }
+    const roleAllowed = this.host.isAdminOrModerator
+      ? this.host.isAdminOrModerator(moderatorId)
+      : params.moderator_role === "admin" || params.moderator_role === "moderator";
 
     if (!roleAllowed) {
       throw new BcGovernanceError(

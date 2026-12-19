@@ -33,6 +33,7 @@ export interface PlatformRealtimeEvent<T = unknown> {
 
 export interface PlatformEventAccessChecks {
   readonly quietGroupMessage?: (room: string, viewer: string, sender: string, event: PlatformRealtimeEvent, blocked: boolean) => unknown | null;
+  readonly canReadPost?: (postId:string, viewer:string) => boolean;
   readonly isBlockedBetween?: (actorA: string, actorB: string) => boolean;
   readonly resolveActorIdByHandle?: (handle: string) => string | null;
   readonly canAccessThread?: (threadId: string, actorId: string) => boolean;
@@ -240,6 +241,7 @@ export class PlatformEventHub {
     null;
   private canAccessThread: ((threadId: string, actorId: string) => boolean) | null =
     null;
+  private canReadPost?: PlatformEventAccessChecks["canReadPost"];
   private droppedSlowTotal = 0;
   private closed = false;
 
@@ -295,6 +297,7 @@ export class PlatformEventHub {
 
   configureAccessChecks(checks: PlatformEventAccessChecks): void {
     if (checks.quietGroupMessage !== undefined) this.quietGroupMessage=checks.quietGroupMessage;
+    if (checks.canReadPost) this.canReadPost = checks.canReadPost;
     if (checks.isBlockedBetween !== undefined) {
       this.isBlockedBetween = checks.isBlockedBetween;
     }
@@ -450,32 +453,27 @@ export class PlatformEventHub {
 
     let quietPayload: unknown;
     const blockChecker = checks?.isBlockedBetween ?? this.isBlockedBetween;
-    if (blockChecker) {
-      const senderId =
-        stored.senderActorId ??
-        this.resolveSenderActorId(undefined, stored.event.actor_handle, checks);
-      if (senderId && senderId !== actorId) {
-        try {
-          const blocked = blockChecker(actorId, senderId);
-          if (stored.threadId && (blocked || stored.event.type === "im.message.created" || stored.event.type === "im.message.updated")) {
-            quietPayload = this.quietGroupMessage?.(stored.threadId, actorId, senderId, stored.event, blocked);
-          }
-          if (quietPayload === null || (blocked && !quietPayload)) return null;
-        } catch {
-          return null;
-        }
-      }
-    }
-
     const threadChecker = checks?.canAccessThread ?? this.canAccessThread;
-    if (threadChecker && stored.threadId !== null) {
-      try {
-        if (!threadChecker(stored.threadId, actorId)) {
-          return null;
+    const { threadId, event } = stored;
+    try {
+      if (threadId && threadChecker && !threadChecker(threadId, actorId)) return null;
+      const sender = stored.senderActorId ?? this.resolveSenderActorId(undefined, event.actor_handle, checks);
+      if (sender && sender !== actorId && blockChecker) {
+        const blocked = blockChecker(actorId, sender);
+        if (threadId && (blocked || event.type === "im.message.created" || event.type === "im.message.updated")) {
+          const project = checks?.quietGroupMessage ?? this.quietGroupMessage;
+          quietPayload = project?.(threadId, actorId, sender, event, blocked);
         }
-      } catch {
-        // Ignore access-check failure on torn-down store
+        if (quietPayload === null || (blocked && !quietPayload)) return null;
       }
+      const canReadPost=checks?.canReadPost ?? this.canReadPost;
+      if (sender !== actorId && event.type.startsWith("social.") && canReadPost) {
+        const data=event.payload as {post?:{post_id?:string};post_id?:string;update_kind?:string}|null;
+        const id=data?.post?.post_id ?? data?.post_id;
+        if (id && data?.update_kind!=="deleted" && data?.update_kind!=="removed" && !canReadPost(id,actorId)) return null;
+      }
+    } catch {
+      return null;
     }
 
     if (quietPayload || stored.transformForSubscriber) {

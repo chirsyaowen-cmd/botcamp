@@ -6,7 +6,7 @@ import { visibleDiscovery } from "./peer-discovery.js";
 import { peerFirst } from "./prechat-grant.js";
 import { matchDrafts } from "../circle-rules.js";
 import { rankContext } from "../storage/pg-runtime.js";
-import { effectiveFacts, evaluatePair } from "./constraints.js";
+import { effectiveFacts, evaluatePair, fieldLabel } from "./constraints.js";
 import { contactAllowed, contactToken } from "./contact-policy.js";
 import { comparePlans } from "./market.js";
 import { rankPair } from "./ranking.js";
@@ -71,6 +71,16 @@ export function resolveMatch(db:DatabaseSync,owner:string,g:Access,id:string) {
   if(right.profileIdentity)peer.alias=currentIdentity(db,peer.owner).name;
   return {mine,peer,decision};
 }
+// A matching role, place or date alone does not establish the subject.
+// A contact policy can separately attest a mutually agreed topic.
+const subjects = ["skill","activity","product","industry","capability"].map(fieldLabel);
+export function sharedSubject({mine,peer,decision}:ReturnType<typeof resolveMatch>, topic=false) {
+  const a=decode(mine), b=decode(peer);
+  if (!!a.profileIdentity!==!!b.profileIdentity || a.domain!==b.domain || !decision.satisfied.includes(fieldLabel("role"))) return false;
+  return topic || subjects.some(label=>decision.satisfied.includes(label)) ||
+    a.needs.some(need=>b.offers.includes(need)) || b.needs.some(need=>a.offers.includes(need));
+}
+
 // Only evaluate the delivery predicate in the recipient's row-security
 // context. An authorized, active peer listing supplies both actor and scope.
 // The sender's recommendation and response do not reveal that decision.

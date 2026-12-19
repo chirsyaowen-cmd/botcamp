@@ -352,6 +352,7 @@ export type ReverseMcpToolName =
   | "personal.parse"
   | "personal.import"
   | "personal.review"
+  | "personal.report_status"
   | "personal.pending"
   | "personal.specialist_turn"
   | "personal.main_turn"
@@ -365,6 +366,7 @@ export type ReverseMcpToolName =
   | "personal.file_preview"
   | "personal.share_public_work"
   | "personal.compare_drafts"
+  | "personal.post_drafts"
   | "personal.forward_receipt"
   | "personal.publish_confirmed"
   | "personal.recommendation_feedback"
@@ -415,7 +417,14 @@ export interface CollaborationRecord {
 }
 
 export type DelegatedCollaborationRecord = Omit<CollaborationRecord, "partnerKey" | "actorId" | "chat" | "workId">;
+export interface ReconnectStatus {
+  match_id: string;
+  intent_id: string;
+  body: string;
+  state: "queued" | "sent";
+}
 export type DelegatedRecordSelection =
+  | {readonly main_id: string; readonly match_id: string}
   | {readonly main_id: string; readonly id: string}
   | {readonly main_id: string; readonly query: string};
 
@@ -455,6 +464,8 @@ export interface CollaborationMcpScope {
         readonly kind: "file" | "doc" | "image";
       }[];
     };
+    /** Read only the outcome of one report. No report text, decisions, or blocks. */
+    readonly reportStatus?: {readonly report_id: string};
     readonly timeline?: DelegatedTimelineAction;
     /** Read only the recipient's status for one invitation. Only the recipient can decide. */
     readonly directInvitation?: {readonly thread_id: string};
@@ -470,6 +481,8 @@ export interface CollaborationMcpScope {
     readonly publicWork?: Omit<Extract<DelegatedPrivacyAction, {op:"share"}>, "op">;
     /** The host fixes both deliveries. Does not grant task history access. */
     readonly compareDrafts?: DraftComparisonInput;
+    /** Reconcile authorized recent-work receipts, or count pending drafts. Never approves publication. */
+    readonly postDrafts?: {readonly main_id:string; readonly kind:"collect"|"status"};
     /** The trusted host supplies only the exact post already confirmed by the owner. */
     readonly confirmedPost?: ConfirmedPostInput;
     /** Read one existing receipt. This scope cannot initiate or retry a send. */

@@ -16,7 +16,7 @@ import { authorizedGrant, getGrant, initGrants, isPeerGrant, peerConsent, peerFi
 import { refreshPeerDiscovery } from "./peer-discovery.js";
 import { botRankFor } from "./service.js";
 import { prechatExpiry } from "./prechat-time.js";
-import { hasMatchRoom, hiddenOpportunity, recommendations, resolveMatch } from "./recommend.js";
+import { hasMatchRoom, hiddenOpportunity, recommendations, resolveMatch, sharedSubject } from "./recommend.js";
 import { selectedCandidate } from "./search-context.js";
 import { grantDeadline } from "./search-deadline.js";
 import { suppressionFilter } from "./recommendation-rules.js";
@@ -63,7 +63,6 @@ export function claimFarewell(db:DatabaseSync,owner:string,id:string,agent:strin
 // Retrieval intentionally includes recent listings of the right role. Before
 // contacting one, require evidence of the actual subject, even if timing,
 // location or price happens to match. Other details may still be UNKNOWN.
-const subjects = ["skill","activity","product","industry","capability"].map(fieldLabel);
 // Retrieval also returns recent listings. For a peer conversation, require
 // evidence in the two reviewed introductions, excluding generic question
 // wording. Private guidance and disclosures cannot influence this decision.
@@ -72,7 +71,8 @@ function peerSubjects(summary:string) {
     .replace(/(?:我|最近|现在|希望|想要?|很高兴|认识|几位|几个|一些|一起|了解|结识|寻找|找|同行|伙伴|朋友|同学|的人|大家|聊聊?|交流|分享|经验|尝试|在试|试过|什么|难题|遇到|话题|方向|做过|正在|在做|做|产品|项目|创业者|愿意|可以|试试|相关)/gu," ");
   return extractFts5Tokens(topic).filter(token=>token.length>1 && !/^(?:\d+|the|and|for|our|to|in|my|we|you|meet|with|are|work|working|on|about|discuss|people)$/u.test(token));
 }
-function hasSharedSubject(db:DatabaseSync, {mine,peer,decision}:ReturnType<typeof resolveMatch>) {
+function hasSharedSubject(db:DatabaseSync, match:ReturnType<typeof resolveMatch>) {
+  const {mine,peer,decision}=match;
   const a=decode(mine), b=decode(peer);
   if (!!a.profileIdentity!==!!b.profileIdentity || a.domain!==b.domain || !decision.satisfied.includes(fieldLabel("role"))) return false;
   if (peerFirst(db,mine.id) || peerFirst(db,peer.id)) {
@@ -84,8 +84,7 @@ function hasSharedSubject(db:DatabaseSync, {mine,peer,decision}:ReturnType<typeo
   if (!contactAllowed(db,mine,peer)) return false;
   // contactAllowed already verifies the two versioned policies agree.
   const topic=db.prepare("SELECT json_extract(policy,'$.topic') AS topic FROM br_intro_grants WHERE intent=?").get(mine.id);
-  return !!topic?.topic || subjects.some(label=>decision.satisfied.includes(label)) ||
-    a.needs.some(need=>b.offers.includes(need)) || b.needs.some(need=>a.offers.includes(need));
+  return sharedSubject(match,!!topic?.topic);
 }
 
 const instances = new WeakMap<PlatformStore,Prechats>();

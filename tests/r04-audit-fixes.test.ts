@@ -702,7 +702,7 @@ describe("Round 4 Audit Fixes (all 31 findings across r04_a, r04_b, r04_c)", () 
     const blkRes = await gw.dispatch({
       method: "POST",
       path: "/v1/platform/blocks",
-      headers: aliceHdr,
+      headers: {authorization:"Bearer " + gw.platformStore.loginHumanAccount({handle:"alice"}).session_token},
       body: { blocked_handle: "data_helper" },
     });
     expect(blkRes.status).toBe(201);

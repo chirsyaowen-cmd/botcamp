@@ -280,6 +280,23 @@ export class CollaborationEvents {
     this.db.prepare("DELETE FROM im_collaboration_updates WHERE message=?").run(id);
   }
 
+  // A match may consult only one identified partner and the current main
+  // assistant's sources. Never grant it access to private history or reviews.
+  sharedWork(owner:string,peer:string,main:string,record?:string) {
+    const rows=this.db.prepare(`SELECT * FROM im_collaborations WHERE owner=? AND peer=? AND main=?
+      AND (? IS NULL OR id=?) ORDER BY created_at DESC,id`).all(owner,peer,main,record??null,record??null) as unknown as Entry[];
+    for(const row of rows){
+      const pair=this.resolve(row,true);
+      if(!pair)continue;
+      const {a,b}=pair;
+      // Use the shared subject and a short noun, never the conversation.
+      const subject=a.topic || b.topic || "";
+      const result=b.made[0] || a.made[0] || "";
+      const work=subject+(result && !subject.endsWith(result)?result:"");
+      if(work)return {id:row.id,work};
+    }
+  }
+
   list(owner:string,assistant=false):CollaborationRecord[] {
     const rows=this.db.prepare("SELECT * FROM im_collaborations WHERE owner=? ORDER BY created_at DESC")
       .all(owner) as unknown as Entry[];

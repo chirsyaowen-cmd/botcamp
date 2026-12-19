@@ -1,3 +1,4 @@
+import { readOnlyGroups } from "./group-interactions.js";
 import { timingPrompt, timingAdvice, type TimingInference } from "./agent-timing.js";
 import {checkDraftAccess, locateDraft, isDraftQuestion, commitDraftReply, type SelectedQuote} from "./draft-excerpt.js";
 import { isEditingRequest, isWritingRequest, asksAboutDraft, explainDraft, startDraft, type DraftRecord } from "./draft-activity.js";
@@ -5925,7 +5926,8 @@ export class BotOrchestrator {
         ? params.collabExecutionMode
         : "single";
     // Hard loop guard: NEVER trigger bot orchestration from another bot or system notice
-    if (message.sender.kind !== "human" || message.message_kind === "system") {
+    if (message.sender.kind !== "human" || message.message_kind === "system" ||
+        readOnlyGroups(this.store.getDatabaseHandle(), [threadId]).length) {
       return;
     }
 
@@ -9586,6 +9588,22 @@ export class BotOrchestrator {
     };
     this.registerActiveCloudStream(streamEntry);
 
+    // A group may be blocked and unblocked while a provider is working.
+    // The invalidated placeholder, rather than current membership alone,
+    // prevents the old turn from updating the group after that transition.
+    const revoked = () => {
+      if (thread.thread_kind !== "group") return false;
+      const db = this.store.getDatabaseHandle();
+      if (!db.prepare("SELECT 1 FROM im_messages WHERE message_id=? AND streaming_state='error'")
+        .get(placeholder.message.message_id) && !readOnlyGroups(db, [thread.thread_id]).length) return false;
+      if (!streamEntry.finalized) {
+        streamEntry.finalized = true;
+        streamController.abort();
+        this.pendingDualMentionReviewByTask.delete(task.task_id);
+      }
+      return true;
+    };
+
     if (!params.draftReply) this.events.publish({
       type: "im.message.created",
       actorHandle: bot.handle,
@@ -9612,7 +9630,7 @@ export class BotOrchestrator {
         messages: chatMessages,
         signal: streamController.signal,
         onDelta: ({ fullText }) => {
-          if (streamEntry.finalized || streamController.signal.aborted) {
+          if (streamEntry.finalized || streamController.signal.aborted || revoked()) {
             return;
           }
           streamEntry.latestFullText = fullText;
@@ -9636,6 +9654,7 @@ export class BotOrchestrator {
         },
       });
 
+      if (revoked()) return;
       if (streamEntry.finalized || streamController.signal.aborted) {
         this.finalizeStoppedCloudStream(streamEntry);
         return;
@@ -9715,6 +9734,7 @@ export class BotOrchestrator {
         delegationDepth: 0,
       });
     } catch (error) {
+      if (revoked()) return;
       if (
         error instanceof CloudLlmAbortedError ||
         streamController.signal.aborted ||

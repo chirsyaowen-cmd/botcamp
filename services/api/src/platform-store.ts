@@ -1,11 +1,14 @@
+import { PostReports } from "./post-reports.js";
 import { assertGroupWritable, blockSharedGroups, freezeGroup, migrateBlockedGroups, readOnlyGroups, silenceGroupDelivery, visibleSender } from "./group-interactions.js";
 import { ManagedSchedules } from "./managed-schedules.js";
 import type { TimingInference } from "./agent-timing.js";
 import { PrivateNotices, type PrivateNotice } from "./private-notices.js";
 import {checkDraftAccess, locateDraft} from "./draft-excerpt.js";
-import { isConfirmedPost, type ReviewConsent } from "@botcamp/contracts";
+import { initPostDrafts } from "./post-drafts.js";
+import { isConfirmedPost, type ConfirmedPostInput, type ReviewConsent } from "@botcamp/contracts";
 import { draftByline, draftSelection, draftReviewIntent, type DraftActivity } from "@botcamp/contracts";
 import { draftView, endDraft, startDraft, isWritingRequest, isEditingRequest, asksAboutDraft, explainDraft, type DraftRecord } from "./draft-activity.js";
+import { cancelPendingContact, identityOnly, messageSummary, visiblePostSummary, visibleThread } from "./contact-visibility.js";
 import { rotateVisitorAccess } from "./visitor-target.js";
 import { SocialInbox } from "./social-inbox.js";
 import { CollaborationEvents } from "./collaboration-events.js";
@@ -5486,6 +5489,7 @@ export class PlatformStore {
   readonly telemetry: BotCampTelemetryLedger;
   readonly capabilities: ConnectorCapabilityRegistry;
   readonly governance: GovernanceAndSharingService;
+  readonly postReports: PostReports;
   readonly billing: BillingAndEntitlementsSandbox;
   private readonly circles: CircleHub;
   readonly distribution: DistributionService;
@@ -5589,6 +5593,7 @@ export class PlatformStore {
       PRAGMA temp_store = MEMORY;
     `);
     this.initSchema();
+    initPostDrafts(this.db);
     if (options?.regionConfig) this.admission = new RegionalAdmission(this.db, options.regionConfig);
     this.v55Execution = new V55Execution(this);
     this.inbox = new SocialInbox(this,this.db);
@@ -5623,6 +5628,7 @@ export class PlatformStore {
       host: {
         onBlock: (owner, peer) => {
           stopBlockedPrechats(this, owner, peer);
+          cancelPendingContact(this.db, owner, peer);
           this.collaborationEvents.blocked(owner, peer);
           this.notices.blocked(owner, peer);
           blockSharedGroups(this, owner, peer);
@@ -5631,6 +5637,7 @@ export class PlatformStore {
         },
         isSpaceMember: (spaceId, actorId) =>
           this.getMemberRow(spaceId, actorId) !== null,
+        isAdminOrModerator: id => this.getActorById(id)?.kind === "human" && this.isServerAdminActor(id),
         onModerationAction: ({ target_kind, target_id, action }) => {
           if (target_kind === "comment") {
             if (action === "admin_remove") {
@@ -5675,6 +5682,7 @@ export class PlatformStore {
         ? { webhookSecret: options.billingWebhookSecret }
         : {}),
     });
+    this.postReports = new PostReports(this, this.db, fn => this.runInTransaction(fn));
     this.distribution = new DistributionService({
       db: this.db,
       runInTransaction: (fn) => this.runInTransaction(fn),
@@ -7337,10 +7345,19 @@ export class PlatformStore {
     if (actorAId === actorBId) {
       return false;
     }
-    return (
-      this.governance.isActorBlockedBy(actorAId, actorBId) ||
-      this.governance.isActorBlockedBy(actorBId, actorAId)
-    );
+    // An owned assistant cannot offer another route to a blocked person.
+    // Built-ins have no owner and never confer one user's blocks on another.
+    return !!this.prepareStmt(`SELECT 1 FROM bc_actor_blocks b
+      JOIN platform_actors a ON a.actor_id=?
+      JOIN platform_actors p ON p.actor_id=?
+      WHERE (b.blocker_actor_id IN (a.actor_id,a.owner_actor_id) AND b.blocked_actor_id IN (p.actor_id,p.owner_actor_id))
+         OR (b.blocker_actor_id IN (p.actor_id,p.owner_actor_id) AND b.blocked_actor_id IN (a.actor_id,a.owner_actor_id))
+      LIMIT 1`).get(actorAId, actorBId);
+  }
+
+  private blockedThread(thread:ThreadRow, actorId:string) {
+    if (thread.thread_kind !== "direct" && !thread.is_screening_thread) return false;
+    return this.getThreadMemberActorIds(thread.thread_id).some(peer => this.isBlockedEitherDirection(actorId, peer));
   }
 
   private assertNotBlockedEitherDirection(
@@ -7379,14 +7396,7 @@ export class PlatformStore {
   }
 
   canActorAccessThreadForSse(threadId: string, actorId: string): boolean {
-    const thread = this.getThreadRow(threadId);
-    if (!thread) {
-      return false;
-    }
-    if (thread.thread_kind === "channel" && thread.is_public === 1) {
-      return true;
-    }
-    return this.getMemberRow(threadId, actorId) !== null;
+    return this.canReadThread(threadId, actorId, true);
   }
 
   requireCanViewThread(threadId: string, actorId: string): void {
@@ -7420,7 +7430,7 @@ export class PlatformStore {
           avatar_hue: r.avatar_hue,
           reason: r.reason,
           created_at: r.blocked_at,
-          actor: this.mapActorRow(r),
+          actor: identityOnly(this.mapActorRow(r)),
         }),
       ),
     );
@@ -10333,6 +10343,9 @@ export class PlatformStore {
         `You are not a member of thread "${threadId}".`,
       );
     }
+    if (this.blockedThread(thread, actorId)) {
+      throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403, "会话不可用。");
+    }
     return { thread, member };
   }
 
@@ -11327,8 +11340,8 @@ export class PlatformStore {
       whereParts.push(
         `NOT EXISTS (
           SELECT 1 FROM bc_actor_blocks blk
-          WHERE (blk.blocker_actor_id = ? AND blk.blocked_actor_id = platform_actors.actor_id)
-             OR (blk.blocker_actor_id = platform_actors.actor_id AND blk.blocked_actor_id = ?)
+          WHERE (blk.blocker_actor_id = ? AND blk.blocked_actor_id IN (platform_actors.actor_id, platform_actors.owner_actor_id))
+             OR (blk.blocker_actor_id IN (platform_actors.actor_id, platform_actors.owner_actor_id) AND blk.blocked_actor_id = ?)
         )`,
       );
       args.push(params.viewerActorId, params.viewerActorId);
@@ -11438,18 +11451,13 @@ export class PlatformStore {
     ) => BotRuntimeStatusView | null;
   }): SocialProfileDetailView {
     const target = this.requireActorRowByHandle(params.handle);
+    this.assertNotBlockedEitherDirection(params.viewerActorId, target.actor_id);
     const publicActor = this.mapActorRow(target);
     const isSelf = target.actor_id === params.viewerActorId;
-    const blockedByMe =
-      !isSelf &&
-      this.governance.isActorBlockedBy(params.viewerActorId, target.actor_id);
-    const blockedEitherWay =
-      !isSelf &&
-      this.isBlockedEitherDirection(params.viewerActorId, target.actor_id);
     const stats = this.getFollowStats(target.actor_id, params.viewerActorId);
 
     let directThreadId: string | null = null;
-    if (!isSelf && !blockedEitherWay) {
+    if (!isSelf) {
       const pairKey = buildDirectPairKey(params.viewerActorId, target.actor_id);
       const dm = this.prepareStmt(
         "SELECT thread_id FROM im_threads WHERE direct_pair_key = ?",
@@ -11457,9 +11465,7 @@ export class PlatformStore {
       directThreadId = dm?.thread_id ?? null;
     }
 
-    const recentPosts: PlatformSocialPostView[] = blockedEitherWay
-      ? []
-      : (
+    const recentPosts: PlatformSocialPostView[] = (
           this.prepareStmt(
             `SELECT p.* FROM social_posts p
              LEFT JOIN im_threads ch ON ch.thread_id = p.channel_thread_id
@@ -11486,7 +11492,7 @@ export class PlatformStore {
         ).map((row) => this.hydratePostRow(row, params.viewerActorId));
 
     const botRuntimeStatus =
-      !blockedEitherWay && publicActor.kind === "bot"
+      publicActor.kind === "bot"
         ? (params.botRuntimeStatusResolver?.(publicActor) ??
           Object.freeze({
             engine: publicActor.bot_engine ?? "builtin",
@@ -11503,34 +11509,18 @@ export class PlatformStore {
           }))
         : null;
 
-    const visibleActor: PublicActorView = blockedEitherWay
-      ? Object.freeze({
-          ...publicActor,
-          gatekeeper: null,
-        })
-      : publicActor;
-
     return Object.freeze({
-      actor: visibleActor,
+      actor: publicActor,
       ...stats,
-      ...(blockedEitherWay
-        ? {
-            posts_count: 0,
-            is_following: false,
-            is_followed_by: false,
-          }
-        : {}),
       direct_thread_id: directThreadId,
-      blocked_by_me: blockedByMe,
-      is_blocked_by_me: blockedByMe,
-      blocked_by_viewer: blockedByMe,
-      blocked_either_way: blockedEitherWay,
-      gatekeeper: blockedEitherWay ? null : publicActor.gatekeeper,
+      blocked_by_me: false,
+      is_blocked_by_me: false,
+      blocked_by_viewer: false,
+      blocked_either_way: false,
+      gatekeeper: publicActor.gatekeeper,
       recent_posts: Object.freeze(recentPosts),
       bot_runtime_status: botRuntimeStatus,
-      verified_commercial_proof: blockedEitherWay
-        ? null
-        : this.getVerifiedCommercialProofForActor(target.actor_id),
+      verified_commercial_proof: this.getVerifiedCommercialProofForActor(target.actor_id),
     });
   }
 
@@ -11633,6 +11623,7 @@ export class PlatformStore {
       readonly joined_at: string;
       readonly _gatekeeper_bot_handle: string | null;
       readonly _owner_handle: string | null;
+      readonly _blocked: number;
     };
 
     const CHUNK_SIZE = 400;
@@ -11685,7 +11676,10 @@ export class PlatformStore {
           `SELECT m.thread_id, m.role, m.pinned, m.muted, m.last_read_seq, m.joined_at,
                   a.*,
                   gk.handle AS _gatekeeper_bot_handle,
-                  ow.handle AS _owner_handle
+                  ow.handle AS _owner_handle,
+                  EXISTS (SELECT 1 FROM bc_actor_blocks b
+                    WHERE (b.blocker_actor_id=? AND b.blocked_actor_id IN (a.actor_id,a.owner_actor_id))
+                       OR (b.blocked_actor_id=? AND b.blocker_actor_id IN (a.actor_id,a.owner_actor_id))) AS _blocked
            FROM im_members m
            JOIN platform_actors a ON a.actor_id = m.actor_id
            LEFT JOIN platform_actors gk ON gk.actor_id = a.gatekeeper_bot_actor_id AND gk.kind = 'bot'
@@ -11701,7 +11695,7 @@ export class PlatformStore {
              END,
              m.joined_at ASC`,
         )
-        .all(...chunkIds) as unknown as BatchMemberRow[];
+        .all(viewerActorId,viewerActorId,...chunkIds) as unknown as BatchMemberRow[];
 
       for (const mr of memberRows) {
         let list = membersByThread.get(mr.thread_id);
@@ -11779,7 +11773,7 @@ export class PlatformStore {
       // Q5: Batched latest message per thread via covering (thread_id, seq) MAX index join
       const lastRows = this.db
         .prepare(
-          `SELECT m.thread_id, m.message_id, m.seq, m.message_kind, m.body,
+          `SELECT m.thread_id, m.message_id, m.seq, m.message_kind, ${messageSummary},
                   m.retracted_at, m.created_at, m.sender_snapshot_json,
                   a.handle AS sender_handle, a.display_name AS sender_display_name,
                   a.kind AS sender_kind
@@ -11793,7 +11787,7 @@ export class PlatformStore {
            JOIN im_messages m ON m.thread_id = lm.thread_id AND m.seq = lm.max_seq
            JOIN platform_actors a ON a.actor_id = m.sender_actor_id`,
         )
-        .all(...chunkIds, viewerActorId, viewerActorId) as {
+        .all(viewerActorId, ...chunkIds, viewerActorId, viewerActorId) as {
         readonly thread_id: string;
         readonly message_id: string;
         readonly seq: number;
@@ -11835,7 +11829,7 @@ export class PlatformStore {
         const pinnedPh = pinnedIds.map(() => "?").join(", ");
         const pinnedRows = this.db
           .prepare(
-            `SELECT m.thread_id, m.message_id, m.seq, m.body, m.sender_snapshot_json,
+            `SELECT m.thread_id, m.message_id, m.seq, ${messageSummary}, m.sender_snapshot_json,
                     a.handle AS sender_handle, a.display_name AS sender_display_name
              FROM im_messages m
              JOIN platform_actors a ON a.actor_id = m.sender_actor_id
@@ -11843,7 +11837,7 @@ export class PlatformStore {
                AND m.retracted_at IS NULL
                AND ${visibleSender("m")}`,
           )
-          .all(...pinnedIds, viewerActorId, viewerActorId) as {
+          .all(viewerActorId, ...pinnedIds, viewerActorId, viewerActorId) as {
           readonly thread_id: string;
           readonly message_id: string;
           readonly seq: number;
@@ -12056,18 +12050,15 @@ export class PlatformStore {
     const out: PlatformThreadSummary[] = [];
     for (const thread of threads) {
       const memberRows = membersByThread.get(thread.thread_id) ?? [];
-      const members: PlatformThreadMemberView[] = memberRows.map((mr) =>
-        Object.freeze({
-          ...mapActorRowToPublic(
-            mr,
-            mr._gatekeeper_bot_handle ?? null,
-            mr._owner_handle ?? null,
-          ),
+      const members: PlatformThreadMemberView[] = memberRows.map((mr) => {
+        const actor = mapActorRowToPublic(mr, mr._gatekeeper_bot_handle ?? null, mr._owner_handle ?? null);
+        return Object.freeze({
+          ...(mr._blocked ? identityOnly(actor) : actor),
           role: mr.role,
           last_read_seq: mr.last_read_seq,
           joined_at: mr.joined_at,
-        }),
-      );
+        });
+      });
 
       const myMembership = memberRows.find((m) => m.actor_id === viewerActorId);
       const myPinned = thread.my_pinned ?? myMembership?.pinned ?? 0;
@@ -12613,7 +12604,7 @@ export class PlatformStore {
               m.last_read_seq AS my_last_read_seq
        FROM im_threads t
        JOIN im_members m ON m.thread_id = t.thread_id
-       WHERE m.actor_id = ?
+       WHERE m.actor_id = ? AND ${visibleThread}
        ORDER BY m.pinned DESC, t.last_message_at DESC, t.thread_id ASC`,
     ).all(actorId) as unknown as (ThreadRow & {
       readonly my_role: PlatformThreadMemberRole;
@@ -13002,6 +12993,12 @@ export class PlatformStore {
     readonly systemMessage: PlatformMessageView | null;
     readonly memberActorIds: readonly string[];
   } {
+    // A CLI callback contains the owner's private notebook. Never expose its
+    // existing attachments through the legacy group-member endpoint.
+    if (this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='platform_cli_memory_state'").get() &&
+        this.db.prepare("SELECT 1 FROM platform_cli_memory_state WHERE memory_thread_id=?").get(params.threadId)) {
+      throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,403,"不能向私人整理会话添加成员。");
+    }
     if (this.inbox.managed(params.threadId) && params.consent !== this.inbox) {
       throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,403,"请通过邀请加入群聊。");
     }
@@ -13150,6 +13147,7 @@ export class PlatformStore {
       throw new BotCampApiError(API_ERROR_CODES.POLICY_VIOLATION,403,"助手随本人加入或退出。");
     }
     const isSelfLeave = targetRow.actor_id === params.actorId;
+    if (!isSelfLeave) assertGroupWritable(this.db,thread.thread_id);
     const isAdminOrOwner =
       callerMember?.role === "owner" || callerMember?.role === "admin";
     if (!isSelfLeave && !isAdminOrOwner) {
@@ -13881,12 +13879,12 @@ export class PlatformStore {
     if (row.reply_to_message_id) {
       const parent = this.db
         .prepare(
-          `SELECT m.message_id, m.seq, m.sender_actor_id, m.sender_snapshot_json, m.body, m.retracted_at, a.handle AS sender_handle, a.display_name AS sender_display_name
+          `SELECT m.message_id, m.seq, m.sender_actor_id, m.sender_snapshot_json, ${messageSummary}, m.retracted_at, a.handle AS sender_handle, a.display_name AS sender_display_name
            FROM im_messages m
            JOIN platform_actors a ON a.actor_id = m.sender_actor_id
            WHERE m.message_id = ?`,
         )
-        .get(row.reply_to_message_id) as
+        .get(viewerActorId, row.reply_to_message_id) as
         | {
             readonly message_id: string;
             readonly seq: number;
@@ -13997,13 +13995,11 @@ export class PlatformStore {
             ),
             reusable_template: reusableTemplate,
           });
-        } else if (
-          !row.retracted_at &&
-          row.body ===
-            `转发动态：${post.title || truncatePreview(post.body, 60)}`
-        ) {
-          displayBody = "转发了一条动态";
         }
+      }
+      if (!forwardedPost && !row.retracted_at &&
+        (row.body.startsWith("转发动态：") || row.body.startsWith("⭐ 收藏动态："))) {
+        displayBody = "转发了一条动态";
       }
     } else if (
       row.message_kind === "forward" &&
@@ -14018,7 +14014,7 @@ export class PlatformStore {
     if (row.forwarded_message_id) {
       const srcMsg = this.db
         .prepare(
-          `SELECT m.message_id, m.thread_id, m.sender_actor_id, m.sender_snapshot_json, m.body, m.retracted_at,
+          `SELECT m.message_id, m.thread_id, m.sender_actor_id, m.sender_snapshot_json, ${messageSummary}, m.retracted_at,
                   a.handle AS sender_handle, a.display_name AS sender_display_name,
                   t.title AS thread_title, t.thread_kind, t.is_public
            FROM im_messages m
@@ -14026,7 +14022,7 @@ export class PlatformStore {
            JOIN im_threads t ON t.thread_id = m.thread_id
            WHERE m.message_id = ?`,
         )
-        .get(row.forwarded_message_id) as
+        .get(viewerActorId, row.forwarded_message_id) as
         | {
             readonly message_id: string;
             readonly thread_id: string;
@@ -14110,6 +14106,11 @@ export class PlatformStore {
       ? this.projectReviews.consents.forMessage(viewerActorId, row.message_id) : undefined;
     const recovery = viewerActorId === row.sender_actor_id && !row.retracted_at
       ? this.projectReviews.recovery.result(viewerActorId, row.message_id) : undefined;
+    const blockedSender = viewerActorId && this.isBlockedEitherDirection(viewerActorId, sender.actor_id);
+    const mentions = safeJsonParse<string[]>(row.mentions_json, []);
+    const silentHandle = viewerActorId && mentions.length && (blockedSender ||
+      this.prepareStmt("SELECT 1 FROM im_group_quiet WHERE message=? AND viewer=?")
+        .get(row.message_id, viewerActorId)) ? this.getActorRowById(viewerActorId)?.handle : null;
     return Object.freeze({
       ...recovery,
       ...(viewerActorId && row.reply_to_message_id && row.message_kind === "bot_stream"
@@ -14128,12 +14129,12 @@ export class PlatformStore {
       ...(reviewTarget ? {review_target: reviewTarget} : {}),
       ...(visibleDraft ? {draft_activity: visibleDraft} : {}),
       streaming_state: row.streaming_state,
-      sender,
+      sender: blockedSender ? identityOnly(sender) : sender,
       reply_to: replyTo,
       forwarded_post: forwardedPost,
       ...(forwardedPostDeleted ? { forwarded_post_deleted: true } : {}),
       forwarded_message: forwardedMessage,
-      mentions: Object.freeze(safeJsonParse<string[]>(row.mentions_json, [])),
+      mentions: Object.freeze(silentHandle ? mentions.filter(handle => handle !== silentHandle) : mentions),
       commands: Object.freeze(
         safeJsonParse<ParsedSlashCommand[]>(row.commands_json, []),
       ),
@@ -14536,7 +14537,8 @@ export class PlatformStore {
     }
     this.assertNotBlockedEitherDirection(ownerId, botId);
     const message = this.getMessageByIdForViewer(sourceId, ownerId);
-    if (!message || message.thread_id !== sourceThreadId || message.is_retracted ||
+    if (!message || this.isBlockedEitherDirection(ownerId,message.sender.actor_id) ||
+        message.thread_id !== sourceThreadId || message.is_retracted ||
         message.streaming_state !== "final" || message.message_kind === "system" ||
         message.updated_at !== params.sourceUpdatedAt || !message.body.trim()) {
       throw new BotCampApiError(API_ERROR_CODES.NOT_FOUND, 404, "原消息已变更或不可用，请重新选择。");
@@ -14608,6 +14610,7 @@ export class PlatformStore {
       params.senderActorId,
       false,
     );
+    assertGroupWritable(this.db, params.threadId);
     if (
       thread.thread_kind === "channel" &&
       (!member || (member.role !== "owner" && member.role !== "admin"))
@@ -15711,7 +15714,7 @@ export class PlatformStore {
     }
     const member = this.getMemberRow(threadId, actorId);
     if (member) {
-      return true;
+      return !this.blockedThread(thread,actorId);
     }
     return (
       allowPublicChannelRead &&
@@ -15905,6 +15908,9 @@ export class PlatformStore {
         nowIso,
         row.message_id,
       );
+    if (mentions.length && this.isGroupHistory(row.thread_id,row.sender_actor_id)) {
+      silenceGroupDelivery(this.db,row.message_id,row.thread_id,row.sender_actor_id);
+    }
 
     this.syncMessageFtsIndex({
       messageId: row.message_id,
@@ -16216,7 +16222,7 @@ export class PlatformStore {
       const srcRow = this.db
         .prepare("SELECT * FROM im_messages WHERE message_id = ?")
         .get(messageId) as MessageRow | undefined;
-      if (!srcRow) {
+      if (!srcRow || (srcRow.forwarded_post_id && !this.getSocialPostById(srcRow.forwarded_post_id, actor.actor_id))) {
         throw new BotCampApiError(
           API_ERROR_CODES.NOT_FOUND,
           404,
@@ -16263,9 +16269,7 @@ export class PlatformStore {
     }
 
     // Collect a Social Plaza post
-    const postRow = this.db
-      .prepare("SELECT * FROM social_posts WHERE post_id = ?")
-      .get(postId as string) as PostRow | undefined;
+    const postRow = postId && this.getSocialPostById(postId, actor.actor_id);
     if (!postRow) {
       throw new BotCampApiError(
         API_ERROR_CODES.NOT_FOUND,
@@ -16273,9 +16277,9 @@ export class PlatformStore {
         `Post "${String(postId)}" not found.`,
       );
     }
-    if (postRow.channel_thread_id !== null) {
+    if (postRow.channel) {
       this.requireThreadMembership(
-        postRow.channel_thread_id,
+        postRow.channel.thread_id,
         actor.actor_id,
         true,
       );
@@ -16359,7 +16363,7 @@ export class PlatformStore {
       `SELECT DISTINCT t.thread_id
        FROM im_threads t
        LEFT JOIN im_members m ON m.thread_id = t.thread_id AND m.actor_id = ?
-       WHERE m.actor_id IS NOT NULL
+       WHERE (m.actor_id IS NOT NULL AND ${visibleThread})
           OR (t.thread_kind = 'channel' AND t.is_public = 1)`,
     ).all(params.viewerActorId) as { readonly thread_id: string }[];
     const authorizedThreadSet = new Set(
@@ -16547,10 +16551,13 @@ export class PlatformStore {
       const messageAcl = [
         "m.retracted_at IS NULL",
         visibleSender("m"),
+        visiblePostSummary,
         `(m.attachments_json = '[]' OR NOT EXISTS (
-          SELECT 1 FROM bc_actor_blocks b
-          WHERE (b.blocker_actor_id = ? AND b.blocked_actor_id = m.sender_actor_id)
-             OR (b.blocker_actor_id = m.sender_actor_id AND b.blocked_actor_id = ?)
+          SELECT 1 FROM bc_actor_blocks b JOIN platform_actors reader ON reader.actor_id = ?
+          WHERE (b.blocker_actor_id IN (reader.actor_id,reader.owner_actor_id)
+             AND b.blocked_actor_id IN (a.actor_id,a.owner_actor_id))
+             OR (b.blocker_actor_id IN (a.actor_id,a.owner_actor_id)
+             AND b.blocked_actor_id IN (reader.actor_id,reader.owner_actor_id))
         ) OR (${bodyMatch}))`,
       ];
       const messageAclArgs: SQLInputValue[] = [
@@ -16578,11 +16585,8 @@ export class PlatformStore {
           extraWhereClauses.push("m.thread_id = ?");
           extraArgs.push(params.threadId.trim());
         } else {
-          extraWhereClauses.push(`(
-            EXISTS (SELECT 1 FROM im_members mem WHERE mem.thread_id = m.thread_id AND mem.actor_id = ?)
-            OR EXISTS (SELECT 1 FROM im_threads thr WHERE thr.thread_id = m.thread_id AND thr.thread_kind = 'channel' AND thr.is_public = 1)
-          )`);
-          extraArgs.push(params.viewerActorId);
+          extraWhereClauses.push("m.thread_id IN (SELECT value FROM json_each(?))");
+          extraArgs.push(JSON.stringify(scopedThreadIds));
         }
 
         if (needsExactVerify) {
@@ -16631,11 +16635,8 @@ export class PlatformStore {
           aclClauses.push(`m.thread_id IN (${placeholders})`);
           aclArgs.push(...scopedThreadIds);
         } else {
-          aclClauses.push(`(
-            EXISTS (SELECT 1 FROM im_members mem WHERE mem.thread_id = m.thread_id AND mem.actor_id = ?)
-            OR EXISTS (SELECT 1 FROM im_threads thr WHERE thr.thread_id = m.thread_id AND thr.thread_kind = 'channel' AND thr.is_public = 1)
-          )`);
-          aclArgs.push(params.viewerActorId);
+          aclClauses.push("m.thread_id IN (SELECT value FROM json_each(?))");
+          aclArgs.push(JSON.stringify(scopedThreadIds));
         }
         const msgTokenPredicates: string[] = [];
         const msgTokenArgs: SQLInputValue[] = [];
@@ -17185,8 +17186,8 @@ export class PlatformStore {
                WHERE actors_fts MATCH ?
                  AND NOT EXISTS (
                    SELECT 1 FROM bc_actor_blocks blk
-                   WHERE (blk.blocker_actor_id = ? AND blk.blocked_actor_id = a.actor_id)
-                      OR (blk.blocker_actor_id = a.actor_id AND blk.blocked_actor_id = ?)
+                   WHERE (blk.blocker_actor_id = ? AND blk.blocked_actor_id IN (a.actor_id, a.owner_actor_id))
+                      OR (blk.blocker_actor_id IN (a.actor_id, a.owner_actor_id) AND blk.blocked_actor_id = ?)
                  )
                  ${verifySql}
                ORDER BY a.kind DESC, a.is_demo_account DESC, a.created_at ASC, a.actor_id ASC
@@ -17223,8 +17224,8 @@ export class PlatformStore {
              FROM platform_actors
              WHERE NOT EXISTS (
                SELECT 1 FROM bc_actor_blocks blk
-               WHERE (blk.blocker_actor_id = ? AND blk.blocked_actor_id = platform_actors.actor_id)
-                  OR (blk.blocker_actor_id = platform_actors.actor_id AND blk.blocked_actor_id = ?)
+               WHERE (blk.blocker_actor_id = ? AND blk.blocked_actor_id IN (platform_actors.actor_id, platform_actors.owner_actor_id))
+                  OR (blk.blocker_actor_id IN (platform_actors.actor_id, platform_actors.owner_actor_id) AND blk.blocked_actor_id = ?)
              )
                AND ${actorTokenPredicates.join(" AND ")}
              ORDER BY kind DESC, is_demo_account DESC, created_at ASC, actor_id ASC
@@ -18718,6 +18719,25 @@ export class PlatformStore {
     return this.getSocialPostEventTargetActorIds(row?.channel_thread_id ?? null);
   }
 
+  resolvePostQuote(actorId: string, source: ConfirmedPostInput["draft_source"]) {
+    if (!source) return null;
+    const task = this.assertCanReadWorkspaceTask(source.task_id, actorId);
+    this.assertCanManageWorkspaceTaskLifecycle(source.task_id, actorId, "引用该成果发帖");
+    if (task.thread_id && !this.getMemberRow(task.thread_id, actorId)) {
+      throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403, "已无权引用此任务。");
+    }
+    const matches = task.revision_history?.filter(v => v.revision === source.revision)
+      .flatMap(v => v.artifacts).filter(file => file.task_id === task.task_id &&
+        file.revision === source.revision && file.artifact_id === source.artifact_id);
+    const file = matches?.[0];
+    if (!file || matches?.length !== 1 || file.content_base64 != null ||
+        file.content !== source.content || !this.getHydratedArtifactsForRevision(task.task_id, source.revision)
+          .some(a => a.artifact_id === file.artifact_id && a.content === file.content)) {
+      throw new BotCampApiError(API_ERROR_CODES.POLICY_VIOLATION, 409, "稿件已变化或版本不存在，请重新选择。");
+    }
+    return {title: "引用正文", filename: "quote.txt", content: file.content};
+  }
+
   // A snapshot is an ordinary post, never a publication of the task itself.
   // Do not attach task IDs, private filenames, notes, patches or template rights.
   async createConfirmedPost(actorId: string, input: unknown) {
@@ -18727,25 +18747,7 @@ export class PlatformStore {
     if (input.author_actor_id !== actorId || this.requireActorRowById(actorId).kind !== "human") {
       throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403, "仅本人可以确认发布。");
     }
-    const source = input.draft_source;
-    const readQuote = () => {
-      if (!source) return null;
-      const task = this.assertCanReadWorkspaceTask(source.task_id, actorId);
-      this.assertCanManageWorkspaceTaskLifecycle(source.task_id, actorId, "引用该成果发帖");
-      if (task.thread_id && !this.getMemberRow(task.thread_id, actorId)) {
-        throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403, "已无权引用此任务。");
-      }
-      const matches = task.revision_history?.filter(v => v.revision === source.revision)
-        .flatMap(v => v.artifacts).filter(file => file.task_id === task.task_id &&
-          file.revision === source.revision && file.artifact_id === source.artifact_id);
-      const file = matches?.[0];
-      if (!file || matches?.length !== 1 || file.content_base64 != null ||
-          file.content !== source.content || !this.getHydratedArtifactsForRevision(task.task_id, source.revision)
-            .some(a => a.artifact_id === file.artifact_id && a.content === file.content)) {
-        throw new BotCampApiError(API_ERROR_CODES.POLICY_VIOLATION, 409, "稿件已变化或版本不存在，请重新选择。");
-      }
-      return {title: "引用正文", filename: "quote.txt", content: file.content};
-    };
+    const readQuote = () => this.resolvePostQuote(actorId, input.draft_source);
     const path = "/v1/platform/social/posts";
     const receipt = await this.ledger.executeIdempotent({
       actorId, routeKey: "POST:" + path, method: "POST", path,
@@ -24528,8 +24530,8 @@ export class PlatformStore {
              WHERE kind = 'bot'
                AND NOT EXISTS (
                  SELECT 1 FROM bc_actor_blocks blk
-                 WHERE (blk.blocker_actor_id = ? AND blk.blocked_actor_id = platform_actors.actor_id)
-                    OR (blk.blocker_actor_id = platform_actors.actor_id AND blk.blocked_actor_id = ?)
+                 WHERE (blk.blocker_actor_id = ? AND blk.blocked_actor_id IN (platform_actors.actor_id, platform_actors.owner_actor_id))
+                    OR (blk.blocker_actor_id IN (platform_actors.actor_id, platform_actors.owner_actor_id) AND blk.blocked_actor_id = ?)
                )
              ORDER BY created_at ASC`,
           )
@@ -26041,6 +26043,9 @@ export class PlatformStore {
         nowIso,
         params.messageId,
       );
+    if (mentions.length && this.getThreadRow(existing.thread_id)?.thread_kind === "group") {
+      silenceGroupDelivery(this.db,existing.message_id,existing.thread_id,existing.sender_actor_id);
+    }
 
     this.db
       .prepare(
@@ -35691,6 +35696,17 @@ export class PlatformStore {
          WHERE device_id = ?`,
       )
       .run(nowIso, deviceId);
+
+    // Only invalidate reviews claimed by this device. A newly paired runner
+    // must return a fresh authorized result before saved edits can be reused.
+    if (row) {
+      this.db.prepare(
+        `UPDATE post_draft_reviews SET revoked=1
+         WHERE owner=? AND revoked=0 AND job_id IN (
+           SELECT job_id FROM runner_bot_jobs WHERE owner_actor_id=? AND claimed_by_device_id=?
+         )`,
+      ).run(row.owner_actor_id, row.owner_actor_id, deviceId);
+    }
 
     this.db
       .prepare(

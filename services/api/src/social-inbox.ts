@@ -170,12 +170,8 @@ export class SocialInbox {
   // Only the two participants' actual messages count, including legacy history.
   // Reading, reacting, retracting or receiving an automated event does not change consent.
   private directState(room:string, first:string, second:string) {
+    if (this.store.isBlockedEitherDirection(first,second)) return {status:"blocked"} as const;
     const closed = this.db.prepare("SELECT sender,recipient FROM im_direct_declines WHERE room=?").get(room);
-    // Blocking removes contact permissions, but cannot turn a closed invitation
-    // into a recent conversation when the sender can still see their own text.
-    if (this.store.isBlockedEitherDirection(first,second)) {
-      return {status:"blocked", declinedSender:closed?.sender} as const;
-    }
     if (closed) return {status:"declined",sender:String(closed.sender),recipient:String(closed.recipient)} as const;
     if (this.friends(first,second)) return {status:"open"} as const;
     const row = this.db.prepare(`SELECT MIN(sender_actor_id) AS sender, COUNT(DISTINCT sender_actor_id) AS participants
@@ -373,13 +369,17 @@ export class SocialInbox {
     const stars=this.visibleStars(me).map(row=>row.message);
     const pending:Record<string,string>={};
     const declined:Record<string,string>={};
+    // The visible thread list excludes blocked direct chats. Retain just the
+    // closing marker for the original participants, even on a stale client.
+    const closed=this.db.prepare(`SELECT d.room,d.sender FROM im_members m
+      JOIN im_direct_declines d ON d.room=m.thread_id
+      WHERE m.actor_id=? AND m.actor_id IN (d.sender,d.recipient)`).all(me);
+    for(const d of closed) declined[String(d.room)]=String(d.sender);
     for(const t of threads) {
       const peer=t.peer_actor;
-      if(t.thread_kind!=="direct" || peer?.kind!=="human") continue;
+      if(t.thread_kind!=="direct" || peer?.kind!=="human" || declined[t.thread_id]) continue;
       const state=this.directState(t.thread_id,me,peer.actor_id);
       if(state.status==="pending") pending[t.thread_id]=state.sender;
-      if(state.status==="declined") declined[t.thread_id]=state.sender;
-      if(state.status==="blocked" && typeof state.declinedSender==="string") declined[t.thread_id]=state.declinedSender;
     }
     return {contacts,invites,settings,stars,pending,declined,unread_new_matches:fresh.unread};
   }
@@ -467,6 +467,7 @@ export class SocialInbox {
       const message=this.store.getMessageByIdForViewer(msg,me);
       if(!message || message.thread_id!==room || message.is_retracted)denied();
       if(action==="star"){
+        if(this.store.isBlockedEitherDirection(me,message.sender.actor_id))denied();
         this.db.prepare("INSERT INTO im_stars(actor,room,message,star_id) VALUES(?,?,?,?) ON CONFLICT(actor,message) DO NOTHING")
           .run(me,room,msg,randomUUID());
         return {ok:true};

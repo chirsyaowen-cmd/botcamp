@@ -146,6 +146,7 @@ function groupProgress(store:PlatformStore,owner:string,plan:SchedulePlan,start:
     const m=store.getMessageByIdForViewer(String(row["message_id"]),owner);
     if(!m || !main || m.is_retracted || m.forwarded_message || m.forwarded_post || m.forwarded_post_deleted
       || m.commands.length || m.attachments.length || m.task_card || !m.body.trim() ||
+      store.isBlockedEitherDirection(owner,m.sender.actor_id) ||
       store.isBlockedEitherDirection(main.actor_id,m.sender.actor_id) ||
       store.isBlockedEitherDirection(bot.actor_id,m.sender.actor_id))continue;
     const done=m.sender.actor_id===owner && /已经找到|已找到|项目已结束|任务已完成|已达成目标/u.test(m.body);

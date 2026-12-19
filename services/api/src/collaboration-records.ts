@@ -31,7 +31,15 @@ function assistantView(record: CollaborationRecord, detail: boolean) {
 export function collaborationRecords(
   store: PlatformStore, owner: string, input: Record<string, unknown>, assistant = false,
 ) {
-  const { id, query, main_id: mainId } = input;
+  const { id, query, main_id: mainId, match_id: matchId } = input;
+  if (matchId !== undefined) {
+    if (Object.keys(input).some(key => key !== "match_id" && !(assistant && key === "main_id")) ||
+        typeof matchId !== "string" || !/^brm_[\w-]{1,124}$/u.test(matchId)) invalid();
+    if (assistant && (!mainId || store.projectReviews.main(owner)?.actor_id !== mainId)) denied();
+    const reconnect = store.notices.reconnectStatus(owner, matchId);
+    if (!reconnect) denied();
+    return {reconnect};
+  }
   if (Object.keys(input).some(key => key !== "query" && key !== "id" && !(assistant && key === "main_id")) ||
       (id !== undefined && (query !== undefined || typeof id !== "string" || !id.trim() || id.length > 256)) ||
       (query !== undefined && (typeof query !== "string" || query.length > 200))) invalid();

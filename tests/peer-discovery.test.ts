@@ -221,3 +221,52 @@ it("drops pending suggestions when a participant asks to stop the exchange",asyn
   await tick(hour);
   expect(a.notices()).toEqual([]);
 });
+
+it.each([false,true])("keeps collaboration history private until a relevant peer reply, urgent=%s",async urgent=>{
+  const {a,b,c,tick,restart,store}=setup();
+  const {room}=store().inboxAction(a.owner,{action:"create",title:"Studio",members:[b.owner,c.owner],
+    client_thread_id:randomUUID()}) as {room:string};
+  for(const u of [b,c])store().inboxAction(u.owner,{action:"agree",thread_id:room});
+  const send=(senderActorId:string,body:string)=>store().sendMessage({threadId:room,senderActorId,body});
+  send(c.owner,"建议把演示放在片头。");
+  send(a.owner,"我整理好了宣传片的演示流程。");
+  send(b.owner,"我按你的演示流程排好了宣传片分镜，第一镜是登录。");
+  expect(store().collaborationEvents.list(a.owner)).toMatchObject([{actorId:b.owner}]);
+  await a.publish("",urgent);
+  const listing=await b.publish(trial);
+  const {matchId}=await a.chat();
+  const status=()=>store().notices.reconnectStatus(a.owner,matchId);
+  await tick(10_000);
+  expect(status()).toBeUndefined();
+  expect(a.notices()).toEqual([]);
+  expect(await a.list()).toEqual([]);
+  await tick(40_000);
+  const reply=(await a.chat()).messages.find(m=>!m.mine);
+  expect(reply?.text).toContain(trial);
+  if (!urgent) {
+    expect(a.notices()).toEqual([]);
+    await tick(hour);
+  }
+  expect(a.notices()).toHaveLength(1);
+  const message=a.notices()[0];
+  expect(message?.notice?.kind).toBe(urgent?"match":"brief");
+  const visible=urgent?message?.body:message?.notice?.links[0]?.label;
+  expect(visible).toContain(trial);
+  expect(visible).toContain("宣传片分镜");
+  expect(status()?.state).toBe("sent");
+  expect(JSON.stringify(await a.list())).not.toContain("宣传片分镜");
+  expect(JSON.stringify((await b.chat()).messages)).not.toContain("宣传片分镜");
+  expect(store().notices.reconnectStatus(c.owner,matchId)).toBeUndefined();
+  restart();
+  await tick(urgent?90_000:hour+90_000);
+  expect(a.notices()).toHaveLength(1);
+  if (urgent) {
+    await b.send({kind:"prechatGrant",version:1,intentId:listing,confirmed:true,autonomy:"none"});
+  } else {
+    await b.send({kind:"prechat",op:"retract",matchId,messageId:reply?.messageId,
+      clientId:randomUUID(),confirmed:true,version:(await b.chat()).version});
+  }
+  expect(status()).toBeUndefined();
+  expect(a.notices()[0]?.notice).toBeUndefined();
+  expect(JSON.stringify(a.notices())).not.toMatch(/宣传片分镜|标记常走的路线/);
+});

@@ -1,8 +1,9 @@
 import { activeItem, timingDefaults, reminderPlan, briefingMinute, hhmm, observeStart, reminderAt, timingDetails, timingTurn, newTiming, type Timing } from "@botcamp/contracts";
 import { timingAdvice, timingPrompt, type TimingInference, readTiming,saveTiming,applySettings } from "./agent-timing.js";
 import { randomUUID } from "node:crypto";
-import { API_ERROR_CODES, BotCampApiError, type RankView } from "@botcamp/contracts";
+import { API_ERROR_CODES, BotCampApiError, type RankView, type ReconnectStatus } from "@botcamp/contracts";
 import { assertAllowed, hasMatchRoom, hiddenFeedback, opportunityKey, resolveMatch } from "./botrank/recommend.js";
+import { reconnect } from "./botrank/reconnect.js";
 import { visibleDiscovery } from "./botrank/peer-discovery.js";
 import { searchLink, searchPrompts, stillLooking, type SearchLink } from "./botrank/search-notices.js";
 import { closingTime, coreFit, explainPriority, upcomingBrief, type Priority } from "./botrank/opportunity-notice.js";
@@ -14,7 +15,7 @@ import { isValidIanaTimeZone, type PlatformMessageView, type PlatformStore } fro
 type Settings = typeof noticeDefaults;
 type Item = {
   owner:string; source:string; room:string; main:string; version:string;
-  kind:"meeting"|"promise"|"deadline"|"progress"|"match"|"task"|"search"|"change";
+  kind:"meeting"|"promise"|"deadline"|"progress"|"match"|"task"|"search"|"change"|"reconnect";
   due:number|null; state:string; created:number;
 };
 type Link = Partial<SearchLink> & {label:string; thread_id?:string; message_id?:string; match_id?:string; intent_id?:string; task_thread_id?:string};
@@ -221,7 +222,7 @@ export class PrivateNotices {
         WHERE owner=? AND state='open' AND kind='progress'
         AND source IN (SELECT message_id FROM im_messages WHERE sender_actor_id=?)`).run(owner,peer);
       if(table(this.db,"br_matches"))this.db.prepare(`UPDATE im_notice_items SET state='unavailable'
-        WHERE owner=? AND state='open' AND kind='match' AND COALESCE(NULLIF(room,''),substr(source,7)) IN
+        WHERE owner=? AND state='open' AND kind IN ('match','reconnect') AND COALESCE(NULLIF(room,''),substr(source,7)) IN
         (SELECT m.id FROM br_matches m JOIN br_intents i ON i.id IN (m.a,m.b) WHERE i.owner=?)`).run(owner,peer);
     }
   }
@@ -232,7 +233,7 @@ export class PrivateNotices {
     const listing=this.db.prepare("SELECT owner FROM br_intents WHERE id=? AND scope='members' AND status='active'").get(id);
     if(!listing)return;
     matchedImWrite(this.db,[String(listing.owner)],()=>{
-      this.db.prepare(`UPDATE im_notice_items SET state='unavailable' WHERE state='open' AND kind='match'
+      this.db.prepare(`UPDATE im_notice_items SET state='unavailable' WHERE state='open' AND kind IN ('match','reconnect')
         AND COALESCE(NULLIF(room,''),substr(source,7)) IN
         (SELECT id FROM br_matches WHERE a=? OR b=?)`).run(id,id);
       return undefined;
@@ -257,13 +258,24 @@ export class PrivateNotices {
       const prior=this.db.prepare("SELECT created,state FROM im_notice_items WHERE owner=? AND source=?").get(owner,source);
       if(prior?.state==="sent")continue;
       const created=Number(prior?.created??now);
-      if(!this.opportunity(owner,{source,room:c.matchId,version:view.intentId,created}))continue;
+      const current=this.opportunity(owner,{source,room:c.matchId,version:view.intentId,created});
+      if(!current)continue;
       // Request-scoped PostgreSQL permits the owner to read this queue but
       // only the server can append. Keep the visibility checks above in the
       // recipient's context and scope the IM write to this one resolved pair.
       const intentId=view.intentId;
       const write=()=>{
         record.run(owner,source,c.matchId,main.actor_id,intentId,now);
+        // The discovery worker passes only a match id. Resolve exactly the
+        // authorized partner, never an unverified card or display name.
+        if(!this.db.prepare(`SELECT 1 FROM im_collaborations WHERE owner=? AND main=? AND peer=? LIMIT 1`)
+          .get(owner,main.actor_id,current.peer.owner))return undefined;
+        if(!this.db.prepare("SELECT 1 FROM im_notice_items WHERE owner=? AND source=? AND room=? AND state='open'")
+          .get(owner,source,c.matchId))return undefined;
+        const partner=reconnect(this.store,owner,main.actor_id,c.matchId);
+        if(partner && partner.link.intent_id===intentId){
+          this.add(owner,main.actor_id,"reconnect",partner.source,c.matchId,partner.record,now);
+        }
         return undefined;
       };
       if(this.db.isTransaction)matchedImWrite(this.db,[owner],write);
@@ -416,11 +428,33 @@ export class PrivateNotices {
     const {owner,main,room,source}=i;
     if(this.store.projectReviews.main(owner)?.actor_id!==main)return;
     if(i.kind==="search")return searchLink(this.store,i);
+    if(i.kind==="reconnect"){
+      // This is an owner-only projection, never a direct invitation or a
+      // grant to contact the peer. Hide pending items once a room exists.
+      if(i.state!=="sent" && hasMatchRoom(this.db,room))return;
+      const link=reconnect(this.store,owner,main,room,i.version,i.state==="sent"?undefined:Number(i.created))?.link;
+      if(!link || i.state!=="sent")return link;
+      const priority=this.db.prepare("SELECT closing,next_brief,valuable FROM im_notice_priority WHERE owner=? AND source=?")
+        .get(owner,source) as Priority|undefined;
+      if(!priority)return link;
+      const current=this.opportunity(owner,{...i,version:link.intent_id});
+      if(!current)return;
+      const why=explainPriority(priority,this.settings(owner).timezone,closingTime(this.store,current),coreFit(this.store,current));
+      return {...link,label:link.label+why};
+    }
     if(i.kind==="change")return resolveChange(this.store,owner,room,i.version,
       i.state==="sent"?undefined:Number(i.created));
     if(i.kind==="match"){
       const match=this.matchForNotice(owner,i,i.state==="sent");
       if(!match)return;
+      // An introduction and an earlier collaboration share one receipt.
+      // Never copy the finding into the queue, IM text or public match.
+      if(i.state==="sent"){
+        const related=this.db.prepare(`SELECT * FROM im_notice_items WHERE owner=? AND room=? AND main=?
+          AND kind='reconnect' AND state='sent'`).get(owner,match.id,main) as Item|undefined;
+        const partner=related && this.resolve(related);
+        if(partner)return partner;
+      }
       return {match_id:match.id,intent_id:match.intentId,label:match.alias+" · "+short(match.summary)+"。"+match.reason};
     }
     if(!this.members(room,owner,main))return;
@@ -453,6 +487,11 @@ export class PrivateNotices {
     const at=wallTime(Date.parse(created),zone);
     const timed=!!d["due"];
     const {item,link}=first;
+    if(item.kind==="reconnect"){
+      const notice:PrivateNotice={kind:item.kind,date:at.day,time:at.time,actionable:false,
+        links:[{...link,label:"查看智能匹配"}]};
+      return {body:link.label,notice};
+    }
     if(item.kind==="match" && d["slot"]===item.source){
       const priority=this.db.prepare("SELECT closing,next_brief,valuable FROM im_notice_priority WHERE owner=? AND source=?")
         .get(owner,item.source) as Priority|undefined;
@@ -481,6 +520,17 @@ export class PrivateNotices {
     return {body,notice};
   }
 
+  // A selected match does not grant a DM listing, access to raw history,
+  // or the ability to trigger a delivery.
+  reconnectStatus(owner:string,matchId:string):ReconnectStatus|undefined{
+    const item=this.db.prepare(`SELECT * FROM im_notice_items WHERE owner=? AND room=?
+      AND kind='reconnect' AND state IN ('open','sent')`).get(owner,matchId) as Item|undefined;
+    if(!item)return;
+    const link=this.resolve(item);
+    if(!link?.intent_id)return;
+    return {match_id:matchId,intent_id:link.intent_id,body:link.label,state:item.state==="sent"?"sent":"queued"};
+  }
+
   private collect(owner:string,main:string,since:number,until:number){
     const end=new Date(until).toISOString();
     const start=new Date(since).toISOString();
@@ -504,10 +554,16 @@ export class PrivateNotices {
     const at=wallTime(now,timezone);
     const brief_time=hhmm(briefingMinute(policy,at.day));
     const exists=(slot:string)=>this.db.prepare("SELECT 1 FROM im_notice_delivery WHERE owner=? AND slot=?").get(owner,slot);
+    const linked=new Map<string,Item>();
     const deliver=(slot:string,items:Item[],due:number|null)=>{
       const id="msg_notice_"+randomUUID().replaceAll("-","");
       this.db.prepare("INSERT INTO im_notice_delivery VALUES(?,?,?,?,?)")
         .run(owner,slot,id,JSON.stringify(items.map(i=>i.source)),due);
+      for(const item of items){
+        const partner=item.kind==="match" && linked.get(item.room);
+        if(partner)this.db.prepare("UPDATE im_notice_items SET state='sent' WHERE owner=? AND source=?")
+          .run(owner,partner.source);
+      }
       send(main,id,slot.startsWith("brief:")?briefLabel:reminderLabel,now);
       sent.push(id);
     };
@@ -542,6 +598,11 @@ export class PrivateNotices {
     const matches=this.db.prepare(`SELECT * FROM im_notice_items WHERE owner=? AND main=? AND state='open'
       AND kind='match' ORDER BY created,source`).all(owner,main) as unknown as Item[];
     const finish=this.db.prepare("UPDATE im_notice_items SET state=? WHERE owner=? AND source=?");
+    // An identified collaborator is another reason for one delivery, not
+    // a second chance to send a withheld or previously delivered match.
+    const partners=this.db.prepare(`SELECT * FROM im_notice_items WHERE owner=? AND main=? AND state='open'
+      AND kind='reconnect'`).all(owner,main) as unknown as Item[];
+    const byMatch=new Map(partners.map(p=>[p.room,p]));
     let next:number|undefined;
     for(const item of matches){
       const current=this.opportunity(owner,item);
@@ -549,21 +610,37 @@ export class PrivateNotices {
         finish.run("unavailable",owner,item.source);
         continue;
       }
+      const partner=byMatch.get(current.id);
+      let selected=item;
+      if(partner && this.resolve(partner)){
+        if(current.discovery){
+          // A prior collaboration cannot promote a conversation-first
+          // finding. Keep its normal priority or daily briefing schedule.
+          linked.set(current.id,partner);
+          byMatch.delete(current.id);
+        }else selected=partner;
+      }
       const closing=closingTime(this.store,current);
       const fit=coreFit(this.store,current);
-      if(!fit && closing===undefined)continue;
+      if(!fit && closing===undefined && selected===item)continue;
       const planned=briefing && item.created<=cutoff ? now :
         next??=upcomingBrief(policy,now,date=>!!exists("brief:"+date));
-      if(planned===undefined)continue;
-      const urgent=closing!==undefined && closing<=planned;
-      if(!urgent && !fit)continue;
-      if(!exists(item.source)){
-        this.db.prepare("INSERT INTO im_notice_priority VALUES(?,?,?,?,?)")
-          .run(owner,item.source,urgent?closing:null,planned,Number(!!fit));
-        deliver(item.source,[item],null);
+      const urgent=closing!==undefined && planned!==undefined && closing<=planned;
+      if(selected===item && (planned===undefined || (!urgent && !fit)))continue;
+      if(!exists(item.source) && !exists(selected.source)){
+        if(planned!==undefined && (urgent || fit)){
+          this.db.prepare("INSERT INTO im_notice_priority VALUES(?,?,?,?,?)")
+            .run(owner,selected.source,urgent?closing:null,planned,Number(!!fit));
+        }
+        deliver(selected.source,[selected],null);
       }
       finish.run("sent",owner,item.source);
+      if(selected!==item){
+        finish.run("sent",owner,selected.source);
+        byMatch.delete(current.id);
+      }
     }
+    for(const item of byMatch.values())finish.run("unavailable",owner,item.source);
     for(const q of searchPrompts(this.store,owner,main,now,policy,briefing?cutoff:undefined)){
       if(exists(q.source))continue;
       const item:Item={...q,owner,main,kind:"search",state:"open",due:null};
@@ -577,7 +654,7 @@ export class PrivateNotices {
     if(briefing){
       this.collect(owner,main,since-1,cutoff);
       const rows=this.db.prepare(`SELECT * FROM im_notice_items WHERE owner=? AND main=? AND state='open'
-        AND due IS NULL AND kind<>'change' AND created<=? ORDER BY created`).all(owner,main,cutoff) as unknown as Item[];
+        AND due IS NULL AND kind NOT IN ('change','reconnect') AND created<=? ORDER BY created`).all(owner,main,cutoff) as unknown as Item[];
       const items:Item[]=[];
       for(const row of rows){
         if(this.resolve(row))items.push(row);

@@ -125,7 +125,7 @@ export function messageMemory(store:PlatformStore,index:BotRankIndex,owner:strin
     if(store.getActorById(owner)?.kind!=="human" ||
        store.getThreadSummaryForActor(threadId,owner).thread_kind!=="group") denied();
     const message=store.getMessageByIdForViewer(messageId,owner);
-    if(!message || message.thread_id!==threadId || message.is_retracted || message.message_kind==="system" ||
+    if(!message || store.isBlockedEitherDirection(owner,message.sender.actor_id) || message.thread_id!==threadId || message.is_retracted || message.message_kind==="system" ||
        message.streaming_state!=="final" || !message.body.trim() || message.updated_at!==updatedAt)
       stale("原消息已变更或不可用，请重新选择。");
     // Keep the binding opaque to other readers of the archive. Repeated

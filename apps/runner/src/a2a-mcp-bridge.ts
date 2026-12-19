@@ -18,6 +18,7 @@ import type {
   DelegatedPrivacyAction,
   DelegatedCollaborationRecord,
   DelegatedRecordSelection,
+  ReconnectStatus,
   ForwardArtifactInput,
   DelegatedTimelineAction,
   DelegatedVisitorQuestions,
@@ -208,6 +209,8 @@ const personalTools: readonly ReverseMcpToolDescriptor[] = Object.freeze([
   {name:"personal.review",description:"Compare a draft to an optional supplied excerpt locally. Returns evidence and questions for the owner. Never grants consent.",
     inputSchema:{type:"object",additionalProperties:false,required:["draft"],
       properties:{draft:{type:"string",maxLength:800},original:{type:"string",maxLength:8000}}}},
+  {name:"personal.post_drafts",description:"Check or prepare private drafts from approved work summaries. Returns the pending count only.",
+    inputSchema:{type:"object",additionalProperties:false,properties:{}}},
   {name:"personal.forward_receipt",description:"Check the receipt of one owner-sent delivery. Cannot send, confirm or read the artifact.",
     inputSchema:{type:"object",additionalProperties:false,properties:{}}},
   {name:"personal.publish_confirmed",description:"Submit the single square post already approved by the owner. Cannot select or change content.",
@@ -236,7 +239,9 @@ const personalTools: readonly ReverseMcpToolDescriptor[] = Object.freeze([
     inputSchema:{type:"object",additionalProperties:false,properties:{offset:{type:"integer",minimum:0}}}},
   {name:"personal.direct_status",description:"Check one selected incoming invitation. Only the recipient may reply or decline.",
     inputSchema:{type:"object",additionalProperties:false,properties:{}}},
-  {name:"personal.collaboration_records",description:"Read only the private collaboration or search selected by the owner for their main assistant.",
+  {name:"personal.collaboration_records",description:"Read one selected collaboration, search or private match reminder for the current main assistant.",
+    inputSchema:{type:"object",additionalProperties:false,properties:{}}},
+  {name:"personal.report_status",description:"Read the outcome of the one report selected by the owner.",
     inputSchema:{type:"object",additionalProperties:false,properties:{}}},
   {name:"personal.pending",description:"Get only the owner's pending project count.",
     inputSchema:{type:"object",additionalProperties:false,properties:{}}},
@@ -852,6 +857,9 @@ function recordSelection(selection?: DelegatedRecordSelection): DelegatedRecordS
   if (!selection || typeof selection.main_id !== "string" || !selection.main_id.trim() ||
       Object.keys(selection).length !== 2) return;
   const {main_id} = selection;
+  if ("match_id" in selection && typeof selection.match_id === "string" && /^brm_[\w-]{1,124}$/u.test(selection.match_id)) {
+    return {main_id, match_id: selection.match_id};
+  }
   if ("id" in selection && typeof selection.id === "string" && selection.id.trim()) {
     return {main_id, id: selection.id};
   }
@@ -893,7 +901,9 @@ class CollaborationTools {
 
   constructor(options: BridgeOptions, scope: CollaborationMcpScope, token: string) {
     const feedback = structuredClone(scope.personal?.recommendationFeedback);
+    const reportId = scope.personal?.reportStatus?.report_id;
     const selection = recordSelection(scope.personal?.collaborationRecords);
+    const posts=scope.personal?.postDrafts;
     const receipt = scope.personal?.forwardReceipt;
     const questions = questionSelection(scope.personal?.visitorQuestions);
     const invitation = scope.personal?.directInvitation?.thread_id;
@@ -902,6 +912,8 @@ class CollaborationTools {
       personal: {
         ...(feedback && ["feedbackList", "feedbackSet", "feedbackRestore"].includes(feedback.kind)
           ? {recommendationFeedback: feedback} : {}),
+        ...(posts && (posts.kind==="collect" || posts.kind==="status") && typeof posts.main_id==="string" &&
+          posts.main_id.trim() && Object.keys(posts).length===2 ? {postDrafts:{kind:posts.kind,main_id:posts.main_id}} : {}),
         ...(receipt && typeof receipt.main_id === "string" && receipt.main_id && isForwardArtifact(receipt.delivery)
           ? {forwardReceipt: {main_id: receipt.main_id, delivery: structuredClone(receipt.delivery)}} : {}),
         ...(isConfirmedPost(scope.personal?.confirmedPost) ? {confirmedPost: structuredClone(scope.personal.confirmedPost)} : {}),
@@ -916,6 +928,7 @@ class CollaborationTools {
         ...(scope.personal?.publicWork ? {publicWork: {...scope.personal.publicWork}} : {}),
         ...(scope.personal?.mainTurn ? {mainTurn: structuredClone(scope.personal.mainTurn)} : {}),
         ...(scope.personal?.timeline ? {timeline: {...scope.personal.timeline}} : {}),
+        ...(typeof reportId === "string" && /^rpt_[a-z0-9_-]+$/i.test(reportId) ? {reportStatus:{report_id:reportId}} : {}),
         ...(typeof invitation === "string" && invitation && invitation.trim() === invitation
           ? {directInvitation: {thread_id: invitation}} : {}),
         ...(selection ? {collaborationRecords: selection} : {}),
@@ -945,7 +958,7 @@ class CollaborationTools {
   }
 
   // Resolve the session on every request. Never forward caller-supplied action objects.
-  async #request(path: string, message?: {action:"delegated";id:string;client_id:string;text:string} | ConfirmedPostInput | {kind:"status"} | NonNullable<CollaborationMcpScope["personal"]>["mainTurn"] | Extract<V55Action, { kind: "message" }> | RegionAction | RankAction |
+  async #request(path: string, message?: {action:"delegated";id:string;client_id:string;text:string} | ConfirmedPostInput | NonNullable<CollaborationMcpScope["personal"]>["postDrafts"] | {kind:"status"} | NonNullable<CollaborationMcpScope["personal"]>["mainTurn"] | Extract<V55Action, { kind: "message" }> | RegionAction | RankAction |
     (ForwardArtifactInput & {main_id:string}) |
     {action:"direct_status";thread_id:string} |
     DelegatedPrivacyAction | DelegatedTimelineAction | DelegatedRecordSelection |
@@ -996,6 +1009,7 @@ class CollaborationTools {
       t.name === "personal.collaboration_records" ? !!personal?.collaborationRecords :
       t.name === "personal.recommendation_feedback" ? !!personal?.recommendationFeedback :
       t.name === "personal.specialist_turn" ? !!personal?.specialistTurn :
+      t.name === "personal.post_drafts" ? !!personal?.postDrafts :
       t.name === "personal.forward_receipt" ? !!personal?.forwardReceipt :
       t.name === "personal.publish_confirmed" ? !!personal?.confirmedPost :
       t.name === "personal.read_message" ? !!personal?.selectedMessage :
@@ -1004,6 +1018,7 @@ class CollaborationTools {
       t.name === "personal.file_preview" ? !!personal?.filePreview :
       t.name === "personal.share_public_work" ? !!personal?.publicWork :
       t.name === "personal.compare_drafts" ? !!personal?.compareDrafts :
+      t.name === "personal.report_status" ? !!personal?.reportStatus :
       t.name === "personal.pending" ? personal?.pendingCount :
       t.name === "personal.sync" ? !!personal?.syncWriteKey : personal?.drafts));
     const rank=this.#scope.botrank;
@@ -1207,6 +1222,14 @@ class CollaborationTools {
         } else throw humanOnly();
         return done(await this.#request("/v1/platform/privacy/assistant", action) as Record<string, unknown>);
       }
+      if (tool_name === "personal.post_drafts") {
+        const selection=this.#scope.personal?.postDrafts;
+        if (!selection || Object.keys(args).length) throw humanOnly();
+        const result=await this.#request("/v1/platform/post-drafts/assistant",selection) as {pending?:number};
+        if (!Number.isSafeInteger(result?.pending) || Number(result.pending)<0)
+          throw new ReverseMcpError("Invalid draft status.",502,"INVALID_UPSTREAM_RESPONSE");
+        return done({pending:result.pending});
+      }
       if (tool_name === "personal.forward_receipt") {
         const receipt = this.#scope.personal?.forwardReceipt;
         if (!receipt) throw humanOnly();
@@ -1262,6 +1285,15 @@ class CollaborationTools {
           return done({feedbackReceipt:view.feedbackReceipt});
         throw new ReverseMcpError("Check recommendation rules before retrying.", 502, "OUTCOME_UNKNOWN_RECONCILE_REQUIRED");
       }
+      if (tool_name === "personal.report_status") {
+        const id = this.#scope.personal?.reportStatus?.report_id;
+        if (!id) throw humanOnly();
+        const result = await this.#request("/v1/platform/moderation/reports/" + id) as
+          {report_id:string; status:string; reason:string|null};
+        if (result?.report_id !== id || !["open","dismissed","actioned_removed"].includes(result.status) ||
+            (result.reason !== null && typeof result.reason !== "string")) throw humanOnly();
+        return done({report_id:id, status:result.status, reason:result.reason});
+      }
       if (tool_name === "personal.visitor_questions") {
         const grant = this.#scope.personal?.visitorQuestions;
         if (!grant) throw humanOnly();
@@ -1275,7 +1307,15 @@ class CollaborationTools {
         const selection = this.#scope.personal?.collaborationRecords;
         if (!selection) throw humanOnly();
         const result = await this.#request("/v1/platform/collaboration-records/assistant", selection) as
-          {records?: DelegatedCollaborationRecord[]};
+          {records?: DelegatedCollaborationRecord[]; reconnect?: ReconnectStatus};
+        if ("match_id" in selection) {
+          const item = result?.reconnect;
+          if (!item || item.match_id !== selection.match_id || typeof item.body !== "string" ||
+              typeof item.intent_id !== "string" || !["queued", "sent"].includes(item.state))
+            throw new ReverseMcpError("Reminder unavailable.", 403, "FORBIDDEN_RESOURCE_DOMAIN");
+          const {match_id, intent_id, body, state} = item;
+          return done({reconnect:{match_id, intent_id, body, state}});
+        }
         if (!Array.isArray(result?.records))
           throw new ReverseMcpError("Invalid collaboration response.", 502, "INVALID_UPSTREAM_RESPONSE");
         // Even a gateway that ignores a filter must not expose other records or private links.

@@ -524,6 +524,18 @@ async function collabCommand(args: readonly string[], stdinFd: number) {
     decisions: "Use confirmed:true only after personal review. Suggestions are drafts and never publish.",
     model: "For an optional local model draft, personally confirm useModel:true and confirmed:true on suggest. Check suggestion.method and warnings for fallback.",
   };
+  if (args[0] === "post-drafts" && ["--help","-h"].includes(args[1] ?? "")) return {
+    usage: "collab post-drafts --api-url URL [--json -] (BOTCAMP_SESSION_TOKEN)",
+    list: "Omit input for pending drafts. Supply private JSON on stdin.",
+    review: "Use kind=review, family=codex or claude and confirmed=true to collect recent work. Revoke with kind=revoke, confirmed=true.",
+    edit: "Include id and version for save (body and quote or null), preview or discard (confirmed=true).",
+    publish: "Review the exact preview. Only the owner can submit kind=publish with id, version, token and confirmed=true. Retry unchanged.",
+  };
+  if (args[0] === "moderation" && ["--help","-h"].includes(args[1] ?? "")) return {
+    usage: "collab moderation --api-url URL [--json -] (BOTCAMP_SESSION_TOKEN)",
+    reads: "op: reports (default), queue (human operator) or blocks.",
+    writes: "op: report, block or unblock (blocked_actor_id), or decide (report_id, target_kind, target_id, version, action, feedback_code and private reason). Use queue for permitted choices. Restores require removal_id.",
+  };
   if (args[0] === "read-message" && ["--help","-h"].includes(args[1] ?? "")) return {
     usage: "collab read-message --api-url URL --json - (BOTCAMP_SESSION_TOKEN)",
     selection: "Supply thread_id, message_id, seq and updated_at from one group text or private recommendation notice.",
@@ -544,6 +556,7 @@ async function collabCommand(args: readonly string[], stdinFd: number) {
     list: "Omit the input to read your own collaboration records.",
     search: {query: "…"},
     detail: {id: "…"},
+    reminder: {match_id: "brm_…"},
   };
   if (args[0] === "direct-invitation" && ["--help","-h"].includes(args[1] ?? "")) return {
     usage: "collab direct-invitation --api-url URL --json - (BOTCAMP_SESSION_TOKEN)",
@@ -577,7 +590,7 @@ async function collabCommand(args: readonly string[], stdinFd: number) {
     compare: 'collab compare-drafts --api-url URL --json \'{"task_id":"…","from_artifact_id":"…","to_artifact_id":"…"}\'',
     forward: "collab forward-artifact --api-url URL --json - (review sender_actor_id, thread_id, task_id, revision, artifact_id, client_message_id and confirm with confirmed:true. Retry unchanged.)",
     publish: "collab publish-confirmed --api-url URL --json - (human-approved author_actor_id, client_post_id, body, confirmed:true and draft_source:null or {task_id,artifact_id,revision,content}; retry unchanged)",
-    actions: ["home", "review-consent", "main", "timeline", "direct-invitation", "records", "read-message","questions", "specialists","schedules","privacy", "compare-drafts", "forward-artifact", "publish-confirmed", ...collabActions, "shelf","botrank","personal","mobile-notify"],
+    actions: ["home", "review-consent", "main", "timeline", "direct-invitation", "records", "moderation", "read-message","questions", "specialists","schedules","privacy", "compare-drafts", "forward-artifact", "post-drafts", "publish-confirmed", ...collabActions, "shelf","botrank","personal","mobile-notify"],
     directInvitation: "collab direct-invitation --help",
     records: "collab records --help",
     questions: "collab questions --help",
@@ -605,7 +618,7 @@ async function collabCommand(args: readonly string[], stdinFd: number) {
   const apiUrl = values["api-url"]?.trim().replace(/\/+$/, "");
   const file = values["shelf-file"]?.trim();
   const token = (values.token ?? process.env["BOTCAMP_SESSION_TOKEN"])?.trim();
-  if (!action || !(regional ? [...regionalReads,...regionActions] : ["home","main","timeline","direct-invitation","records","read-message","questions","specialists","schedules","privacy","compare-drafts","forward-artifact","publish-confirmed","review-consent","shelf","circle","botrank","personal","mobile-notify",...collabActions]).includes(action)) invalidCli("Unknown action. See collab --help.");
+  if (!action || !(regional ? [...regionalReads,...regionActions] : ["home","main","timeline","direct-invitation","records","moderation", "read-message","questions","specialists","schedules","privacy","compare-drafts","forward-artifact","post-drafts","publish-confirmed","review-consent","shelf","circle","botrank","personal","mobile-notify",...collabActions]).includes(action)) invalidCli("Unknown action. See collab --help.");
   if ([apiUrl, dbPath, values.postgres].filter(Boolean).length !== 1)
     invalidCli("Choose exactly one of --api-url, --db-path and --postgres.");
   const pg=values.postgres ? postgresFromEnv(process.env) : undefined;
@@ -613,7 +626,7 @@ async function collabCommand(args: readonly string[], stdinFd: number) {
   if (regional && !apiUrl) invalidCli("Regional commands require the home gateway --api-url.");
   if (apiUrl) {
     const url = new URL(apiUrl);
-    if ((regional || ["main","timeline","direct-invitation","records","read-message","questions","specialists","schedules","privacy","compare-drafts","forward-artifact","publish-confirmed","review-consent","botrank","personal","mobile-notify","submit-step"].includes(action)) && url.protocol !== "https:" && !["localhost","127.0.0.1","[::1]"].includes(url.hostname)) {
+    if ((regional || ["main","timeline","direct-invitation","records","moderation", "read-message","questions","specialists","schedules","privacy","compare-drafts","forward-artifact","post-drafts","publish-confirmed","review-consent","botrank","personal","mobile-notify","submit-step"].includes(action)) && url.protocol !== "https:" && !["localhost","127.0.0.1","[::1]"].includes(url.hostname)) {
       invalidCli("Regional commands require HTTPS outside loopback.");
     }
     if (!["https:", "http:"].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
@@ -629,7 +642,7 @@ async function collabCommand(args: readonly string[], stdinFd: number) {
   const selection = exporting ? memorySelection(input) : undefined;
   const sync = syncing ? syncPayload(values.json === undefined ? {kind:"list"} : input) : undefined;
   if (action === "personal" && !selection && !sync && values.json !== undefined) checkPersonalPayload(input);
-  if (action !== "shelf" && action !== "circle" && action !== "botrank" && action!=="personal" && action!=="mobile-notify" && "kind" in input && input.kind !== action) invalidCli("Mismatched action kind.");
+  if (action !== "post-drafts" && action !== "shelf" && action !== "circle" && action !== "botrank" && action!=="personal" && action!=="mobile-notify" && "kind" in input && input.kind !== action) invalidCli("Mismatched action kind.");
   if (action === "home" && input.cursor !== undefined && typeof input.cursor !== "string") invalidCli("Invalid cursor.");
   const cursor = action === "home" && typeof input.cursor === "string" ? input.cursor : undefined;
   const body = ["home", "shelf", "circle","botrank","personal","mobile-notify"].includes(action) ? undefined : { ...input, kind: action };
@@ -715,6 +728,10 @@ async function collabCommand(args: readonly string[], stdinFd: number) {
       return request(path, data, "PATCH");
     invalidCli("Check the action and owner confirmation. See collab schedules --help.");
   }
+  if (action === "post-drafts") {
+    if (!apiUrl) invalidCli("Post drafts require --api-url.");
+    return request("/v1/platform/post-drafts", values.json===undefined ? undefined : input);
+  }
   if (action === "forward-artifact") {
     if (!apiUrl || !isForwardArtifact(input)) invalidCli("Specify --api-url and the exact delivery and recipient confirmed by the sender.");
     return request("/v1/platform/im/forward-artifact", input);
@@ -736,6 +753,20 @@ async function collabCommand(args: readonly string[], stdinFd: number) {
   if (action === "specialists") {
     if (!apiUrl) invalidCli("Specialist operations require --api-url.");
     return request("/v1/platform/specialists", input);
+  }
+  if (action === "moderation") {
+    if (!apiUrl) invalidCli("Moderation requires --api-url and a human session.");
+    const {op = "reports", ...data} = input;
+    const base = "/v1/platform/moderation/";
+    if (op === "reports" || op === "queue") return request(base + op);
+    if (op === "report") return request(base + op, data);
+    if (op === "blocks") return request("/v1/platform/blocks");
+    if (op === "block") return request("/v1/platform/blocks", data);
+    if (op === "decide") return request(base + "admin-action", data);
+    const id = data.blocked_actor_id;
+    if (op === "unblock" && typeof id === "string" && /^[\w-]+$/.test(id))
+      return request("/v1/platform/blocks/" + id, undefined, "DELETE");
+    invalidCli("Unknown moderation operation. See collab moderation --help.");
   }
   if (action === "questions") {
     if (!apiUrl) invalidCli("Visitor questions require --api-url.");

@@ -2072,6 +2072,7 @@ export class BotCampApiGateway {
         })
       : undefined;
     this.platformEvents.configureAccessChecks({
+      canReadPost: (id,viewer) => this.platformStore.getSocialPostById(id,viewer)!==null,
       quietGroupMessage: (room, viewer, sender, event, blocked) => {
         const data = event.payload as {reason?:string; message?:{message_id?:string}; update_kind?:string};
         const id = data?.message?.message_id;

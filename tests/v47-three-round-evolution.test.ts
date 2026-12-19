@@ -515,8 +515,8 @@ describe("v1.2 -> v1.4 Three-Round 20-Subagent Evolution & Scale Acceptance", ()
     }>(server, "GET", "/v1/platform/profiles/editor_mo", {
       token: reader.token,
     });
-    expect(readerViewsCreatorProfile.status).toBe(200);
-    expect(readerViewsCreatorProfile.body.recent_posts).toEqual([]);
+    expect(readerViewsCreatorProfile.status).toBe(403);
+    expect(readerViewsCreatorProfile.body).not.toHaveProperty("actor");
   });
 
   it("3) verifies IANA timezone schedules + export, admin-only hardlink DB+blob backup, principal-scoped ETag/304, /metrics, /sw.js, and multi-node EventBus", async () => {

@@ -1,3 +1,4 @@
+import { assertGroupWritable } from "./group-interactions.js";
 import { AgentTimeline } from "./agent-timeline.js";
 import { planAgentTurn, timelineRequest } from "./agent-routing.js";
 import { specialistIntent, specialistService } from "./specialists.js";
@@ -12,6 +13,7 @@ import { mobileNotifyFor } from "./mobile-notify.js";
 import { visitorQuestions } from "./visitor-questions.js";
 import { questionPortfolio } from "./visitor-target.js";
 import { memberProfile } from "./member-profile.js";
+import { postDraftRequest } from "./post-drafts.js";
 import { collaborationRecords } from "./collaboration-records.js";
 import { privacyRequest } from "./privacy.js";
 import { botRankFor } from "./botrank/service.js";
@@ -137,7 +139,6 @@ import {
   type HandoffBudgetCap,
   type HandoffPermissionProfile,
   type HandoffTriggerSource,
-  type ModerationActionKind,
   type ModerationTargetKind,
   type ModeratorRole,
   type OarRuntimeFamily,
@@ -1689,6 +1690,11 @@ function deriveRequestApiBaseUrl(
     }
   }
   return null;
+}
+
+function moderationTarget(value: unknown): ModerationTargetKind {
+  if (value === "post" || value === "share" || value === "template" || value === "comment") return value;
+  throw new BotCampApiError(API_ERROR_CODES.VALIDATION_FAILED,400,"未知的审核对象。");
 }
 
 function resolvePlatformSessionToken(params: {
@@ -3883,6 +3889,27 @@ export async function handlePlatformRoute(
     };
   }
 
+  const draftPath = "/v1/platform/post-drafts";
+  if ((method === "GET" && pathname === draftPath) ||
+      (method === "POST" && (pathname === draftPath || pathname === draftPath + "/assistant"))) {
+    const token = resolvePlatformSessionToken({method,headers,bearerToken,searchParams});
+    if (!token || me.kind !== "human" || searchParams.size ||
+        ctx.store.resolveActorBySessionToken(token)?.actor_id !== me.actor_id)
+      throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,403,"请使用本人登录会话。");
+    if (method === "POST") assertJsonContentTypeForAuth(headers,req.rawBody);
+    const body = postDraftRequest(ctx.store,me.actor_id,method === "GET" ? {kind:"list"} : asObject(req.body),
+      ctx.cliMemoryService,pathname !== draftPath);
+    if ("post" in body && !body.replayed) {
+      ctx.events.publish({
+        type:"social.post.created", actorHandle:me.handle,
+        targetActorIds:ctx.store.distribution.isPostStewardFiltered(body.post.post_id) ? [me.actor_id] :
+          ctx.store.getSocialPostEventTargetActorIdsByPostId(body.post.post_id),
+        payload:{post:body.post},
+      });
+    }
+    return {status:200,headers:{"cache-control":"private, no-store"},body};
+  }
+
   const questionPath = "/v1/platform/visitor-questions";
   if (method === "POST" && (pathname === questionPath || pathname === questionPath + "/assistant")) {
     const token = resolvePlatformSessionToken({method, headers, bearerToken, searchParams});
@@ -4165,6 +4192,7 @@ export async function handlePlatformRoute(
     }
 
     if (method === "POST") {
+      assertGroupWritable(ctx.store.getDatabaseHandle(),threadId);
       const payload = asObject(req.body);
       const body = asOptionalString(payload["body"]) ?? "";
       let replyToMessageId =
@@ -4340,6 +4368,7 @@ export async function handlePlatformRoute(
               res.message.forwarded_post ||
               res.message.forwarded_message ||
               res.message.reply_to ||
+              res.message.mentions.length > 0 ||
               res.message.task_card,
           );
           ctx.events.publish({
@@ -4830,6 +4859,7 @@ export async function handlePlatformRoute(
       res.message.reply_to ||
         res.message.forwarded_post ||
         res.message.forwarded_message ||
+        res.message.mentions.length > 0 ||
         res.message.reactions.length > 0,
     );
     ctx.events.publish({
@@ -5330,6 +5360,18 @@ export async function handlePlatformRoute(
 
   if (method === "POST" && pathname === "/v1/platform/social/posts") {
     const payload = asObject(req.body);
+    // The integrated square never accepts the legacy implicit-publication path.
+    if (ctx.store.inbox.enabled || "confirmed" in payload || "draft_source" in payload || "client_post_id" in payload) {
+      const token = resolvePlatformSessionToken({method,headers,bearerToken,searchParams});
+      if (!token || me.kind !== "human" || searchParams.size ||
+          ctx.store.resolveActorBySessionToken(token)?.actor_id !== me.actor_id)
+        throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,403,"请使用本人登录会话。");
+      assertJsonContentTypeForAuth(headers,req.rawBody);
+    }
+    if ("draft_id" in payload || "draftId" in payload || "preview_token" in payload || "token" in payload ||
+        (ctx.store.inbox.enabled && payload["confirmed"] !== true)) {
+      throw new BotCampApiError(API_ERROR_CODES.VALIDATION_FAILED,400,"请预览并逐条确认发布。");
+    }
     const confirmed = "client_post_id" in payload || "draft_source" in payload || "confirmed" in payload;
     const title = asStrictOptionalNullableString(payload["title"], "title");
     const body = asStrictOptionalString(payload["body"], "body") ?? "";
@@ -8821,6 +8863,10 @@ export async function handlePlatformRoute(
       };
     }
 
+    // The integrated editor publishes the selected snapshot, never the full task.
+    if (ctx.store.inbox.enabled) {
+      throw new BotCampApiError(API_ERROR_CODES.POLICY_VIOLATION,403,"请在广场选择引用版本并确认发布。");
+    }
     // publish-to-feed
     const payload = asObject(req.body);
     const title = asOptionalString(payload["title"]);
@@ -12972,16 +13018,31 @@ export async function handlePlatformRoute(
     return { status: 201, body: Object.freeze({ template }) };
   }
 
+  if (pathname.startsWith("/v1/platform/moderation/") || /^\/v1\/platform\/blocks(?:\/|$)/.test(pathname)) {
+    const token = resolvePlatformSessionToken({method, headers, bearerToken});
+    if (me.kind !== "human" || searchParams.size || !token ||
+        ctx.store.resolveActorBySessionToken(token)?.actor_id !== me.actor_id) {
+      throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,403,"请使用本人登录会话。");
+    }
+    if (method === "POST") assertJsonContentTypeForAuth(headers, req.rawBody);
+    if (method === "GET") {
+      const privateHeaders = {"cache-control":"private, no-store"};
+      if (pathname === "/v1/platform/moderation/reports") {
+        return {status:200, headers:privateHeaders, body:ctx.store.postReports.mine(me.actor_id)};
+      }
+      if (pathname === "/v1/platform/moderation/queue") {
+        return {status:200, headers:privateHeaders, body:ctx.store.postReports.queue(me.actor_id)};
+      }
+      const receipt = /^\/v1\/platform\/moderation\/reports\/(rpt_[\w-]+)$/.exec(pathname);
+      if (receipt?.[1]) {
+        return {status:200, headers:privateHeaders, body:ctx.store.postReports.status(me.actor_id,receipt[1])};
+      }
+    }
+  }
+
   if (method === "POST" && pathname === "/v1/platform/moderation/report") {
     const payload = asObject(req.body);
-    const rawTargetKind = asOptionalString(payload["target_kind"])?.trim();
-    const targetKind: ModerationTargetKind =
-      rawTargetKind === "share" ||
-      rawTargetKind === "post" ||
-      rawTargetKind === "template" ||
-      rawTargetKind === "comment"
-        ? rawTargetKind
-        : "post";
+    const targetKind = moderationTarget(payload["target_kind"]);
     const rawCategory = asOptionalString(payload["reason_category"])?.trim();
     const reasonCategory: ContentReportReasonCategory =
       rawCategory === "spam" ||
@@ -12991,6 +13052,11 @@ export async function handlePlatformRoute(
       rawCategory === "other"
         ? rawCategory
         : "other";
+    if (targetKind === "post") {
+      const report = ctx.store.postReports.submit(me.actor_id, asOptionalString(payload["target_id"])?.trim() ?? "",
+        reasonCategory, asOptionalString(payload["details"])?.trim() ?? "");
+      return {status:201, headers:{"cache-control":"private, no-store"}, body:{report}};
+    }
     const report = ctx.store.governance.reportPublicContent({
       target_kind: targetKind,
       target_id: asOptionalString(payload["target_id"]) ?? "",
@@ -13033,6 +13099,9 @@ export async function handlePlatformRoute(
       }
       blockedActorId = target.actor_id;
     }
+    if (!ctx.store.getActorById(blockedActorId)) {
+      throw new BotCampApiError(API_ERROR_CODES.NOT_FOUND,404,"未找到该账号。");
+    }
     const block = ctx.store.governance.blockActor({
       blocker_actor_id: me.actor_id,
       blocked_actor_id: blockedActorId,
@@ -13045,8 +13114,8 @@ export async function handlePlatformRoute(
     /^\/v1\/platform\/(?:moderation\/block|blocks)\/([^/]+)$/.exec(pathname);
   if (method === "DELETE" && moderationUnblockMatch) {
     const ref = decodeSegment(moderationUnblockMatch[1]);
-    const target = ctx.store.resolveActorByHandle(ref);
-    const blockedActorId = target ? target.actor_id : ref;
+    const target = ctx.store.getActorById(ref) ?? ctx.store.resolveActorByHandle(ref);
+    const blockedActorId = target?.actor_id ?? ref;
     const res = ctx.store.governance.unblockActor({
       blocker_actor_id: me.actor_id,
       blocked_actor_id: blockedActorId,
@@ -13187,17 +13256,15 @@ export async function handlePlatformRoute(
 
   if (method === "POST" && pathname === "/v1/platform/moderation/admin-action") {
     const payload = asObject(req.body);
-    const rawTargetKind = asOptionalString(payload["target_kind"])?.trim();
-    const targetKind: ModerationTargetKind =
-      rawTargetKind === "share" ||
-      rawTargetKind === "post" ||
-      rawTargetKind === "template" ||
-      rawTargetKind === "comment"
-        ? rawTargetKind
-        : "post";
-    const rawAction = asOptionalString(payload["action"])?.trim();
-    const action: ModerationActionKind =
-      rawAction === "restore" ? "restore" : "admin_remove";
+    const targetKind = moderationTarget(payload["target_kind"]);
+    if (targetKind === "post") {
+      const moderation_action = ctx.store.postReports.decide(me.actor_id, payload);
+      return {status:200, headers:{"cache-control":"private, no-store"}, body:{moderation_action}};
+    }
+    const action = payload["action"];
+    if (action !== "admin_remove" && action !== "restore") {
+      throw new BotCampApiError(API_ERROR_CODES.VALIDATION_FAILED,400,"未知的审核操作。");
+    }
     // Security invariant: derive role strictly from server-side actor record; ignore client moderator_role!
     const moderatorRole: ModeratorRole = ctx.store.isServerAdminActor(
       me.actor_id,
