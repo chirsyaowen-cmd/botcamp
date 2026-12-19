@@ -1,6 +1,9 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import type { BotRankIntent, BotRankPlan, BotRankWeights, RankCard, RankListing, RankView } from "@botcamp/contracts";
+import type { PlatformStore } from "../platform-store.js";
+import { visibleDiscovery } from "./peer-discovery.js";
+import { peerFirst } from "./prechat-grant.js";
 import { matchDrafts } from "../circle-rules.js";
 import { rankContext } from "../storage/pg-runtime.js";
 import { effectiveFacts, evaluatePair } from "./constraints.js";
@@ -386,8 +389,16 @@ export function candidateSlate(db:DatabaseSync,index:BotRankIndex,me:IntentRow,g
   }).slice(0,24);
 }
 
-export function recommendations(db:DatabaseSync,index:BotRankIndex,owner:string,g:Access,
-  selected?:string,weights?:BotRankWeights,filter?:(row:IntentRow)=>boolean):RankView {
+// A hidden candidate is usable only by the authenticated discovery worker.
+// Keep it out of serialized views, recommendation history and impression logs.
+const outreach = new WeakMap<RankView,RankView>();
+export function discoverySlate(view:RankView) {
+  return outreach.get(view)??view;
+}
+
+export function recommendations(store:PlatformStore,index:BotRankIndex,owner:string,g:Access,
+  selected?:string,weights?:BotRankWeights,filter?:(row:IntentRow)=>boolean,delegated=false):RankView {
+  const db=store.getDatabaseHandle();
   // A filtered slate is an internal grant recheck at introduction/resumption,
   // never a user impression. Contact still requires the caller's own recheck.
   if(filter && selected){
@@ -405,7 +416,23 @@ export function recommendations(db:DatabaseSync,index:BotRankIndex,owner:string,
   const me=active(db,owner,g,id);
   const mine=decode(me);
   out.intentId=id;
-  const slate=candidateSlate(db,index,me,g,now,undefined,out);
+  let slate=candidateSlate(db,index,me,g,now,undefined,out);
+  if(scope==="members" && peerFirst(db,id)){
+    const local=slate.filter(({card})=>!card.external);
+    savePairs(db,id,scope,local);
+    if(!delegated)outreach.set(out,{intentId:id,intents:[],cards:local.map(c=>c.card)});
+    delete out.history;
+    slate=local.filter(({row,card})=>{
+      const discovery=visibleDiscovery(store,me,row,card.matchId,delegated);
+      if(!discovery)return false;
+      // The impression log is not revocable. Resolve words only on evidence
+      // reads, never copy them into the learning ledger.
+      card.reasons=["双方已实际交流"];
+      card.missing=discovery.pending;
+      card.next="查看这次预聊的发现";
+      return true;
+    });
+  }
   const ordered=ledger.explore(owner,scope,requestId,slate,r=>r.score,r=>r.status);
   saveMatches(db,owner,id,scope,ordered.map(item=>item.row));
   const references=ledger.recordRecommendations(ordered.map(({row:item,propensity},position)=>{

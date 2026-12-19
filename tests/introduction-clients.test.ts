@@ -8,6 +8,7 @@ import { LocalReverseMcpBridge } from "../apps/runner/src/a2a-mcp-bridge.js";
 import {
   collaborationTurn, introductionCommand, type CollaborationSuggestion, type RankView,
 } from "../packages/contracts/src/index.js";
+import { prechats } from "../services/api/src/botrank/prechat.js";
 import { runCollabCli } from "../services/api/src/cli.js";
 import { BotCampApiGateway } from "../services/api/src/index.js";
 import { isPostgres } from "../services/api/src/storage/postgres.js";
@@ -44,9 +45,10 @@ async function network() {
     const cli=(body:object,local=false,command="botrank")=>runCollabCli([
       command,...(local ? localArgs : ["--api-url",apiUrl]),"--token",token,"--json",JSON.stringify(body),
     ]);
-    const mcp=(introductions=true)=>{
+    const mcp=(introductions=true,matchId?:string)=>{
       const client=new LocalReverseMcpBridge({apiUrl,collaboration:{
-        sessionToken:token,projectIds:[],botrank:{members:true,introductions,clarify:true},personal:{mainTurn:turn("暂停认识新人")},
+        sessionToken:token,projectIds:[],botrank:{members:true,introductions,clarify:true,
+          ...(matchId?{prechatMatchIds:[matchId],evidence:{matchId}}:{})},personal:{mainTurn:turn("暂停认识新人")},
       }});
       return (args:object,name="botrank.introductions")=>client.handleMcpJsonRpcMessage({
         jsonrpc:"2.0",id:1,method:"tools/call",params:{name,arguments:args},
@@ -69,6 +71,7 @@ it("distinguishes social introductions from commands and ignores hypothetical or
     who:"做过社区冷启动的创业者",goal:"交流经验",alias:"交流伙伴",requirements:"",
   });
   expect(collaborationTurn("我想认识有海外社区运营经验的人")?.fields?.who).toBe("有海外社区运营经验的人");
+  expect(collaborationTurn("我想认识几个做社区运营的同行")?.fields?.who).toBe("做社区运营的同行");
   for (const message of [text,"可以继续介绍了吗？","如果这周先别介绍","她说：暂停认识新人","「可以继续介绍了」"])
     expect(introductionCommand(message)).toBeUndefined();
 });
@@ -221,4 +224,69 @@ it("keeps candidate discovery active but rejects queued MCP questions across a p
   expect((await b.post({kind:"list"})).cards[0]?.questions).toEqual([]);
   expect(await ask(current)).toHaveProperty("result");
   expect((await b.post({kind:"list"})).cards[0]?.questions).toContain("定制包装");
+});
+
+it("shares an owner-reviewed exchange across private chat, CLI and scoped MCP, including revocation",async()=>{
+  vi.useFakeTimers({toFake:["Date"]});
+  const {store,account}=await network();
+  const a=account("peer_host"),b=account("peer_guest"),c=account("peer_outside");
+  const intro="想认识做读书社区的同行，交流第一批读者的留存";
+  const fact="把整本书改成一天一小节后，坚持到第七天的人从三位增加到九位。";
+  const privacy={chat:true,group:false,project:"",ceiling:"",notes:"internal note"};
+  const chat={privacy,autonomy:"clarify",prechat:{topics:["experiments","discussion"],facts:{}}};
+  const draft=async(who:typeof a)=>{
+    const {suggestion:s}=await who.post<{suggestion:CollaborationSuggestion}>(
+      who.turn("最近想认识几个做读书社区的人。私人内容。"),"im/main-agent/turn");
+    expect(s.status).toBe("pending");
+    return {kind:"suggestion",id:s.id,fields:{...s,peerSummary:intro},decision:"confirm",confirmed:true};
+  };
+  const start=await draft(a);
+  await a.post({...start,...chat},"botrank/assistant",403);
+  await a.post({...start,...chat,confirmed:false},"botrank",403);
+  await c.post({...start,...chat},"botrank",403);
+  expect((await a.post({kind:"list"})).intents).toEqual([]);
+  const only=await a.post({...start,privacy:{...privacy,chat:false}});
+  expect(only.intents[0]).toMatchObject({summary:intro,autonomy:"none"});
+  expect(JSON.stringify(only)).not.toMatch(/私人内容|internal note/);
+  const other=await draft(b);
+  expect(await b.cli({...other,...chat,prechat:{...chat.prechat,facts:{experiments:fact}}}))
+    .toMatchObject({ok:true,data:{cards:[]}});
+  const listChats={kind:"prechat",op:"list"};
+  expect((await a.post(listChats)).preChats).toEqual([]);
+  expect((await a.post({kind:"list"})).cards).toHaveLength(1);
+  const grant={kind:"prechatGrant",intentId:only.intentId,version:0,previousRevision:1,confirmed:true,...chat};
+  await a.post(grant,"botrank/assistant",403);
+  expect(await a.cli(grant)).toMatchObject({ok:true,data:{cards:[]}});
+  expect(await a.cli(grant)).toMatchObject({ok:false});
+  const matchId=(await a.post(listChats)).preChats?.[0]?.matchId;
+  if(!matchId)throw Error("No authorized exchange");
+  const tool=a.mcp(true,matchId);
+  expect(await tool({},"botrank.list")).toMatchObject({result:{structuredContent:{cards:[]}}});
+  expect(await a.mcp()({matchId},"botrank.prechat_status")).toHaveProperty("error");
+  expect(await c.mcp(true,matchId)({matchId},"botrank.prechat_status")).toHaveProperty("error");
+  expect(await tool({matchId},"botrank.prechat_status")).toMatchObject({result:{structuredContent:{
+    prechatStatus:{state:"open",matchId},
+  }}});
+  for(let i=0;i<2;i++){
+    vi.setSystemTime(Date.now()+30_000);
+    await prechats(store).tick();
+  }
+  const evidence={kind:"evidence",matchId};
+  const current=await a.post(evidence);
+  const sourceId=current.evidence?.sources.find(s=>s.condition==="discovery")?.sourceId;
+  expect(sourceId).toBeTruthy();
+  const detail=await a.post({...evidence,sourceId});
+  expect(detail.evidence?.source?.text).toContain(fact);
+  expect(await a.cli({...evidence,sourceId},true)).toEqual({ok:true,data:detail});
+  expect(await tool({sourceId},"botrank.evidence")).toMatchObject({result:{structuredContent:detail}});
+  expect(await c.mcp(true,matchId)({sourceId},"botrank.evidence")).toHaveProperty("error");
+  const stop={kind:"prechatGrant",intentId:only.intentId,confirmed:true,autonomy:"none",version:1};
+  expect(await tool(stop,"botrank.prechatGrant")).toHaveProperty("error");
+  expect(await c.cli(stop)).toMatchObject({ok:false});
+  expect(await a.cli(stop,true)).toMatchObject({ok:true});
+  expect(await tool({matchId},"botrank.prechat_status")).toHaveProperty("error");
+  expect(await tool({sourceId},"botrank.evidence")).toHaveProperty("error");
+  expect(await a.cli(evidence)).toMatchObject({ok:false});
+  expect(await a.post({kind:"list"})).toMatchObject({cards:[],intents:[{intentId:only.intentId,autonomy:"none"}]});
+  expect(JSON.stringify(await a.post(listChats))).not.toContain(fact);
 });

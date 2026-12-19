@@ -71,6 +71,7 @@ export interface SearchStatus {
   endReason?: SearchEnd;
 }
 export interface RankListing {
+  peerFirst?: boolean;
   revision?: number;
   longTerm?: boolean;
   endReason?: SearchEnd;

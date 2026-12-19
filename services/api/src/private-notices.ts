@@ -3,9 +3,10 @@ import { timingAdvice, timingPrompt, type TimingInference, readTiming,saveTiming
 import { randomUUID } from "node:crypto";
 import { API_ERROR_CODES, BotCampApiError, type RankView } from "@botcamp/contracts";
 import { assertAllowed, hasMatchRoom, hiddenFeedback, opportunityKey, resolveMatch } from "./botrank/recommend.js";
+import { visibleDiscovery } from "./botrank/peer-discovery.js";
 import { searchLink, searchPrompts, stillLooking, type SearchLink } from "./botrank/search-notices.js";
 import { closingTime, coreFit, explainPriority, upcomingBrief, type Priority } from "./botrank/opportunity-notice.js";
-import { access, digest, table } from "./botrank/store.js";
+import { access, digest, matchedImWrite, table } from "./botrank/store.js";
 import { migrateWatches, resolveChange } from "./botrank/watch.js";
 import { classify, deadline, noticeDefaults, wallTime } from "./notice-time.js";
 import { isValidIanaTimeZone, type PlatformMessageView, type PlatformStore } from "./platform-store.js";
@@ -226,14 +227,23 @@ export class PrivateNotices {
   }
 
   pauseSearch(id:string){
-    this.db.prepare(`UPDATE im_notice_items SET state='unavailable' WHERE state='open' AND kind='match'
-      AND COALESCE(NULLIF(room,''),substr(source,7)) IN
-      (SELECT id FROM br_matches WHERE a=? OR b=?)`).run(id,id);
+    // Pausing one active search invalidates both participants' pending
+    // deliveries. A request-scoped UPDATE alone would silently affect no rows.
+    const listing=this.db.prepare("SELECT owner FROM br_intents WHERE id=? AND scope='members' AND status='active'").get(id);
+    if(!listing)return;
+    matchedImWrite(this.db,[String(listing.owner)],()=>{
+      this.db.prepare(`UPDATE im_notice_items SET state='unavailable' WHERE state='open' AND kind='match'
+        AND COALESCE(NULLIF(room,''),substr(source,7)) IN
+        (SELECT id FROM br_matches WHERE a=? OR b=?)`).run(id,id);
+      return undefined;
+    });
   }
 
   // Visible results and background discovery share a stable per-pair key.
   // Never use a per-display recommendation id as a notification key.
-  matches(owner:string,view:RankView,now=Date.now()){
+  matches(owner:string,view:Pick<RankView,"intentId"|"intents"> & {
+    cards:Pick<RankView["cards"][number],"external"|"negotiationId"|"matchId">[]
+  },now=Date.now()){
     if(!view.intentId || !view.cards.length || !this.db.prepare("SELECT 1 FROM im_notice_settings WHERE owner=?").get(owner))return;
     const main=this.store.projectReviews.main(owner);
     if(!main)return;
@@ -248,7 +258,16 @@ export class PrivateNotices {
       if(prior?.state==="sent")continue;
       const created=Number(prior?.created??now);
       if(!this.opportunity(owner,{source,room:c.matchId,version:view.intentId,created}))continue;
-      record.run(owner,source,c.matchId,main.actor_id,view.intentId,now);
+      // Request-scoped PostgreSQL permits the owner to read this queue but
+      // only the server can append. Keep the visibility checks above in the
+      // recipient's context and scope the IM write to this one resolved pair.
+      const intentId=view.intentId;
+      const write=()=>{
+        record.run(owner,source,c.matchId,main.actor_id,intentId,now);
+        return undefined;
+      };
+      if(this.db.isTransaction)matchedImWrite(this.db,[owner],write);
+      else write();
     }
   }
 
@@ -376,17 +395,21 @@ export class PrivateNotices {
         if(hasMatchRoom(this.db,id))return;
       }
       if(hiddenFeedback(this.db,mine,peer,id))return;
-      return {id,mine,peer,decision};
+      const discovery=visibleDiscovery(this.store,mine,peer,id);
+      if(discovery===null)return;
+      if(discovery && history)assertAllowed(this.db,mine,peer,Number(item.created));
+      return {id,mine,peer,decision,discovery};
     }catch(error){if(error instanceof BotCampApiError)return;throw error;}
   }
 
   matchForNotice(owner:string,item:Pick<Item,"source"|"room"|"version"|"created">,history=false) {
     const result=this.opportunity(owner,item,history);
     if(!result)return;
-    const {id,mine,peer,decision}=result;
+    const {id,mine,peer,decision,discovery}=result;
     const reason=decision.satisfied.filter(k=>k!=="供需角色").join("、");
     return {id,intentId:mine.id,alias:peer.alias,summary:peer.summary,
-      reason:reason?reason+"相符":"与你的「"+short(mine.summary)+"」方向相符"};
+      reason:discovery?discovery.reason+discovery.pending.join("、")+"。":
+        reason?reason+"相符":"与你的「"+short(mine.summary)+"」方向相符"};
   }
 
   private resolve(i:Item):Link|undefined {
@@ -438,7 +461,7 @@ export class PrivateNotices {
       const why=explainPriority(priority,zone,closingTime(this.store,current),coreFit(this.store,current));
       const notice:PrivateNotice={kind:"match",date:at.day,time:at.time,actionable:false,
         links:[{...link,label:"查看原推荐 · "+current.peer.alias}]};
-      return {body:current.peer.alias+" · "+short(current.peer.summary)+"。"+why,notice};
+      return {body:(current.discovery?link.label:current.peer.alias+" · "+short(current.peer.summary)+"。")+why,notice};
     }
     if(item.kind==="change"){
       const notice:PrivateNotice={kind:"change",date:at.day,time:at.time,actionable:false,

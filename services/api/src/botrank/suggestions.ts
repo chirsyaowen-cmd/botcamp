@@ -7,6 +7,7 @@ import type { PlatformStore } from "../platform-store.js";
 import { clean, invalid } from "../circle-rules.js";
 import { searchState } from "./search.js";
 import type { IntentRow } from "./store.js";
+import { getGrant, isPeerGrant, peerConsent, peerFirst } from "./prechat-grant.js";
 import { currentIdentity } from "./privacy-policy.js";
 import { denied, digest, stale, table } from "./store.js";
 
@@ -61,7 +62,13 @@ export function suggestionFor(store: PlatformStore, owner: string, id: string): 
   const times={revision,longTerm,...(longTerm?{}:{expiresAt:deadline})};
   if (endReason || Number(listing.expires) <= Date.now())
     return {...fields,id,intentId,...times,status:"ended",endReason:endReason??"expired"};
-  return {...fields, id, intentId,...times, summary:String(listing.summary), alias:listing.managed?currentIdentity(db,owner).name:String(listing.alias),
+  const meeting=listing.managed && fields.goal==="交流经验";
+  const first=!!meeting && peerFirst(db,intentId);
+  const matchOnly=meeting && !first && db.prepare(`SELECT 1 FROM br_privacy p WHERE p.intent=? AND p.chat=0
+    AND p.auto_group=0 AND NOT EXISTS (SELECT 1 FROM br_intro_grants g WHERE g.intent=p.intent)`).get(intentId);
+  const receipt=first || matchOnly ? {peerSearch:true,peerFirst:first,
+    peerChat:peerConsent(db,intentId),grantVersion:getGrant(db,intentId)?.version??0} : {};
+  return {...fields, id, intentId,...times,...receipt, summary:String(listing.summary), alias:listing.managed?currentIdentity(db,owner).name:String(listing.alias),
     status:listing.status === "active" ? "matching" : "paused"};
 }
 
@@ -85,8 +92,15 @@ export function decideSuggestion(store: PlatformStore, owner: string,
     requirements:clean(action.fields.requirements,56,"具体要求",true),
     alias:action.privacy===undefined?clean(action.fields.alias,32,"化名"):currentIdentity(db,owner).name,
   };
+  if (action.fields.peerSummary!==undefined || isPeerGrant(action.prechat)) {
+    const chat=isPeerGrant(action.prechat);
+    if (item.goal!=="交流经验" || fields.goal!==item.goal || !action.privacy ||
+        action.privacy.chat!==chat || action.privacy.group || (!chat && (action.prechat || action.introduction)))
+      denied("请分别确认本条意图的匹配和同行预聊。");
+  }
   const key = fingerprint(fields);
-  const summary = collaborationSummary(fields);
+  const summary = action.fields.peerSummary===undefined ? collaborationSummary(fields)
+    : clean(action.fields.peerSummary,160,"对外介绍");
   if (summary.length > 160) invalid("请将匹配摘要缩短到 160 字以内。");
   // Claim once inside the same transaction as publication, including after edits.
   const claim = db.prepare(`UPDATE im_match_suggestions SET revised=?

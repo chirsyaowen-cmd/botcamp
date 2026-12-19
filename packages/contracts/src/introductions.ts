@@ -14,13 +14,23 @@ export interface IntroductionRecord {
   intentId:string;
   peer:{id:string;name:string};
   reason:string;
+  /** Resolved from the still-authorized exchange. A member's own disclosure
+   * can support a one-time group decision, never a claim about the peer. */
+  peerDiscovery?:{
+    messageId:string;
+    text:string;
+    reason:string;
+    speaker:"agent"|"human";
+    mine:boolean;
+    delivered:boolean;
+  };
   expiresAt?:number;
   state:"ask"|"agreed"|"declined"|"withdrawn"|"expired"|"grouped";
   revision:number;
   room?:string;
   /** Only for an existing room, relative to the requesting owner. */
   newMatch?:boolean;
-  messages:{mine:boolean;agent:boolean;body:string;at:string}[];
+  messages:{mine:boolean;agent:boolean;body:string;at:string;messageId?:string}[];
 }
 export interface IntroductionView {
   paused:boolean;

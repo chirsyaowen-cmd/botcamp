@@ -1,8 +1,8 @@
-import type { BotRankTerms, PrechatGrant, PrechatMessage, PrechatTopic } from "@botcamp/contracts";
+import { peerLabels, peerTopics, type BotRankTerms, type PrechatGrant, type PrechatMessage, type PrechatTopic } from "@botcamp/contracts";
 import type { CloudLlmDriver } from "../cloud-llm-driver.js";
 import type { PlatformStore } from "../platform-store.js";
 import { selectApprovedReply } from "../agent-choice.js";
-import { safePrechatText } from "./prechat-grant.js";
+import { isPeerGrant, safePrechatText } from "./prechat-grant.js";
 import { delegatedCounteroffer } from "./negotiation-policy.js";
 
 export interface PrechatInput {
@@ -21,16 +21,22 @@ export interface PrechatDecision {
 }
 
 const order: PrechatTopic[] = ["schedule", "budget", "scope"];
-const names = { schedule: "档期与交期", budget: "预算与报价", scope: "工作范围" };
+const names = { schedule: "档期与交期", budget: "预算与报价", scope: "工作范围", ...peerLabels };
 const cues = {
   schedule: /档期|交期|交付时间|时间|有空|周[一二三四五六日天]|哪天|什么时候|初稿/u,
   budget: /预算|报价|稿费|剪辑费|酬金|酬劳|费用|价格|价钱|多少钱|成本|金额|底价|[0-9]元/u,
   scope: /范围|要求|内容|工作量|字幕|包含|包括|几条/u,
+  experiments: /尝试|测试|实验|试过|做过|试了|结果/u,
+  challenges: /难题|困难|挑战|阻碍|卡在|麻烦|问题/u,
+  discussion: /话题|方向|想聊|愿聊|交流|讨论/u,
 };
 const questions = {
   schedule: "能先核对一下档期和交付时间吗？",
   budget: "方便核对一下预算或报价吗？",
   scope: "想了解一下具体的工作范围，有哪些要求？",
+  experiments: "最近试过什么",
+  challenges: "遇到了哪些难题",
+  discussion: "愿意聊聊什么话题",
 };
 const draft = "初步方案，待双方本人确认";
 const normal = (text: string) => text.normalize("NFKC").toLowerCase().replace(/[\s。!?！？，,]/gu, "");
@@ -97,15 +103,16 @@ export function prechatReport(history: PrechatMessage[]): string {
 // disclosure, supply a fact, authorize a proposal or change the speaker.
 function priorities(input: PrechatInput) {
   const {guidance, grant} = input;
+  const subjects: readonly PrechatTopic[]=isPeerGrant(grant)?peerTopics:order;
   const denied = new Set<PrechatTopic>();
   for (const line of guidance) {
     for (const part of line.normalize("NFKC").replace(/[\s\p{Cf}]/gu,"").split(/[,。;!]/u)) {
       if (/别|暂缓|不(?:想|要|能|许|必|再|可以|方便|用|说|讲|谈|提|问|告诉|透露|披露|公开|发|报|让)|禁止|保密/u.test(part)) {
-        for (const t of order) if (cues[t].test(part)) denied.add(t);
+        for (const t of subjects) if (cues[t].test(part)) denied.add(t);
       }
     }
   }
-  const available = order.filter(t => grant.topics.includes(t) && !denied.has(t));
+  const available = subjects.filter(t => grant.topics.includes(t) && !denied.has(t));
   const latest = guidance.at(-1) ?? "";
   const last = input.history.at(-1)?.text ?? "";
   const position = (t:PrechatTopic) => {
@@ -141,6 +148,21 @@ function choicesFor(input: PrechatInput): Choice[] {
   const last = history.at(-1);
   if (last?.source === "human" && /联系方式|电话|微信|隐私|底价|接受合作|付款|转账|签约|下单|发帖|建群|拉群|别再联系|不要联系|不考虑|拒绝合作|停止预聊/u.test(last.text)) return options;
   if (contactStopped(history,guidance)) return options;
+
+  if (isPeerGrant(grant)) {
+    // One opening question only. Notes, public profiles and the other side's
+    // statements are never inputs to a disclosure. A blank grant stays silent
+    // on receipt, even if the other party asks again.
+    const topic=topics[0];
+    if (!topic || own.length || history.some(m=>m.retracted)) return [];
+    if (last?.source==="human" && /预算|报价|酬金|费用|档期|交期|工作范围|签约/u.test(last.text)) return [];
+    const lines=topics.flatMap(t=>{
+      const fact=grant.facts[t];
+      return fact && safe(fact)?[names[t]+"："+fact]:[];
+    });
+    if (!history.length) lines.push("想请教一下，"+topics.map(t=>questions[t]).join("、")+"？");
+    return lines.length?[{topic,action:history.length?"clarify":"ask",text:lines.join("\n")}]:[];
+  }
 
   // An already-sent topic can have a new owner-approved value. Never let
   // a trial alternative masquerade as a change to the primary scope.
@@ -213,14 +235,17 @@ export async function planPrechat(store:PlatformStore, input:PrechatInput, drive
   const {history} = input;
   if (history.at(-1)?.mine || !input.allowed()) return {};
   const choices = choicesFor(input);
+  const conversational=isPeerGrant(input.grant);
   if (!choices.length) {
+    if(conversational)return {};
     const {pending, mine, peer} = progress(history);
     const disagreement = pending.some(t => mine[t] && peer[t]);
     return {state:disagreement ? "stalled" : "review",report:prechatReport(history)};
   }
   try {
-    const text = await selectApprovedReply(store,input,prompt,selectionChoices(history,choices),driver);
+    const instruction=conversational?"只在许可内询问同行或回复已核对的内容。选择编号，不确定时选 0。":prompt;
+    const text = await selectApprovedReply(store,input,instruction,selectionChoices(history,choices),driver);
     if (text && input.allowed()) return {text};
   } catch { /* A partial result, stale authorization or provider failure cannot authorize a send. */ }
-  return {state:"review", report:prechatReport(history)};
+  return conversational?{}:{state:"review", report:prechatReport(history)};
 }

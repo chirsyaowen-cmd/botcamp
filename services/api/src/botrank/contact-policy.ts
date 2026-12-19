@@ -34,10 +34,13 @@ export function grantedPrechat(db:DatabaseSync, intent:IntentRow):boolean|undefi
   return grant && permitted(grant);
 }
 
-export function contactAllowed(db:DatabaseSync, mine:IntentRow, peer:IntentRow):boolean {
+export function contactAllowed(db:DatabaseSync, mine:IntentRow, peer:IntentRow, channel:"standard"|"peer-prechat"="standard"):boolean {
   if(isPaused(db,mine.owner) || isPaused(db,peer.owner))return false;
   if(Math.min(grantDeadline(db,mine.id),grantDeadline(db,peer.id))<=Date.now())return false;
   const a=grantFor(db,mine),b=grantFor(db,peer);
+  // Only the scoped prechat worker can request this channel. Availability
+  // for a live meeting is independent from permission to ask asynchronously.
+  if (channel==="peer-prechat") return !!(a?.prechat && b?.prechat && a.willing && b.willing && !a.autoGroup && !b.autoGroup);
   if(!a && !b)return true;
   return !!(a && b && a.topic===b.topic && permitted(a) && permitted(b));
 }

@@ -1,6 +1,7 @@
 import { BotCampApiError } from "@botcamp/contracts";
 import type { PlatformStore } from "../platform-store.js";
-import { hiddenOpportunity, resolveMatch } from "./recommend.js";
+import { visibleDiscovery } from "./peer-discovery.js";
+import { hasMatchRoom, hiddenOpportunity, resolveMatch } from "./recommend.js";
 import { access, digest, table, unavailable } from "./store.js";
 
 // Only a real, currently readable member match identifies the selected person.
@@ -8,7 +9,8 @@ import { access, digest, table, unavailable } from "./store.js";
 export function selectedCandidate(store: PlatformStore, owner: string, intentId: string, matchId: string) {
   const db=store.getDatabaseHandle();
   const {mine,peer}=resolveMatch(db,owner,access(db,owner),matchId);
-  if (mine.id!==intentId || hiddenOpportunity(db,mine,peer,matchId)) unavailable();
+  if (mine.id!==intentId || hiddenOpportunity(db,mine,peer,matchId) ||
+    (!hasMatchRoom(db,matchId) && visibleDiscovery(store,mine,peer,matchId)===null)) unavailable();
   return peer;
 }
 

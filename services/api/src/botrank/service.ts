@@ -1,14 +1,15 @@
 import { beginSearch, changePause, checkRevision, clearExpiredGrants, decideSearch, expireSearches,
   projectSearches, searchHistory, searchStatus, searchWindow } from "./search.js";
 import { sweepSearches } from "./search-sweep.js";
-import { Introductions } from "./introductions.js";
+import { Introductions, peerIntroduction } from "./introductions.js";
 import { contactAllowed, contactToken, grantedPrechat, initContactPolicy, isPaused, takenOver } from "./contact-policy.js";
 import { recommendationEvidence } from "./evidence.js";
 import { observeMatch, prepareWatchReplacement, replaceWatchIntent, watchState } from "./watch.js";
 import { decideSuggestion } from "./suggestions.js";
 import { currentIdentity, savePrivacy, validatePrivacy } from "./privacy-policy.js";
 import { prechats } from "./prechat.js";
-import { clearGrant, projectGrants, saveGrant } from "./prechat-grant.js";
+import { visibleDiscovery } from "./peer-discovery.js";
+import { clearGrant, isPeerGrant, projectGrants, saveGrant } from "./prechat-grant.js";
 import { keys } from "./market-validation.js";
 import { parseIntent } from "./intent.js";
 import {preferenceTurn} from "./private-preference.js";
@@ -36,7 +37,7 @@ import { solveMarket } from "./market.js";
 import { BotRankNegotiations } from "./negotiation.js";
 import { checkedCapability, draftIntent, optionsFor } from "./preview.js";
 import { applyFeedback, directionFor, migrateFeedback } from "./recommendation-rules.js";
-import { assertAllowed, project, active, recommendations, clarifyPublished, questions, resolveMatch, subjectFor, taskFor, organizationName } from "./recommend.js";
+import { assertAllowed, project, active, discoverySlate, recommendations, clarifyPublished, questions, resolveMatch, subjectFor, taskFor, organizationName } from "./recommend.js";
 import { BotRankIndex } from "./retrieval.js";
 import { stopUnsigned, access, atomic, blocked, decode, denied, digest, enforcePolicy, indexDocument, learning,
   migrate, onWithdrawal, publicFacts, stale, table, unavailable, withdraw, type Access, type IntentRow } from "./store.js";
@@ -255,14 +256,14 @@ export class BotRankService {
               const listings=[...view.intents,...view.paused??[]];
               projectSearches(this.db,listings);
               projectGrants(this.db,owner,listings);
-              if(view.cards.length && ["list","publish","suggestion","prechatGrant","resume"].includes(a.kind))
-                prechats(this.store).discover(owner,view,undefined,Date.now(),a.kind==="list" && a.readOnly===true);
+              if(["list","publish","suggestion","prechatGrant","resume"].includes(a.kind))
+                prechats(this.store).discover(owner,discoverySlate(view),undefined,Date.now(),a.kind==="list" && a.readOnly===true);
             }
             return view;
           });
         };
         const introducing=a.kind==="introductions" ||
-          ((a.kind==="publish" || a.kind==="suggestion") && a.introduction!==undefined);
+          ((a.kind==="publish" || a.kind==="suggestion") && (a.introduction!==undefined || isPeerGrant(a.prechat)));
         if(introducing && g.circle)denied();
         result=a.kind==="search" || introducing || a.kind==="prechat" || a.kind==="prechatGrant"
           ? this.store.runAtomicTransaction(work) : atomic(this.db,work);
@@ -305,7 +306,7 @@ export class BotRankService {
     const source=sourceFor(db,owner,row.id);
     const sourceExpiry=source?matchingSource(db,owner,source,g.circle,true).expiresAt:undefined;
     if(row.status==="draft" && row.fingerprint)stale("请通过恢复操作继续匹配。");
-    if(row.status==="active")return recommendations(db,this.index,owner,g,row.id);
+    if(row.status==="active")return recommendations(this.store,this.index,owner,g,row.id);
     const restart=db.prepare("SELECT original FROM br_search_restarts WHERE draft=? AND owner=?").get(row.id,owner);
     let i=decode(row);
     const summary=clean(a.summary,180,"公开简介");
@@ -371,12 +372,12 @@ export class BotRankService {
     // A replacement starts a new grant scope even if only private text changed.
     if(duplicate && !i.profileIdentity && a.prechat!==undefined)stale("已有相同的需求，请在原意图修改预聊授权。");
     if(duplicate && !i.profileIdentity && (!row.previous || row.previous===duplicate.id))
-      return recommendations(db,this.index,owner,g,String(duplicate.id));
+      return recommendations(this.store,this.index,owner,g,String(duplicate.id));
     if(duplicate && row.previous!==duplicate.id)stale("已有相同的需求。");
     if(row.previous){
       const previous=active(db,owner,g,row.previous);
       if(!g.circle)checkRevision(db,previous,a.previousSearchRevision);
-      if(!g.circle && (a.introduction?.autoGroup || a.introduction?.prechat)){
+      if(!g.circle && (a.introduction?.autoGroup || a.introduction?.prechat || isPeerGrant(a.prechat))){
         const grant=isPostgres(db)
           ? pgNative(db,"SELECT revision FROM br_intro_grants WHERE intent=$1 FOR UPDATE",[previous.id]).rows[0]
           : db.prepare("SELECT revision FROM br_intro_grants WHERE intent=?").get(previous.id);
@@ -406,9 +407,10 @@ export class BotRankService {
       .run(row.id,owner,row.previous);
     this.index.put(indexDocument(row));
     if(row.previous)replaceWatchIntent(this.store,row.previous,row.id);
-    if(a.introduction!==undefined)this.introductions.start(owner,row.id,a.introduction);
-    const view=recommendations(db,this.index,owner,g,row.id);
-    if(a.introduction===undefined && i.autonomy!=="none")clarifyPublished(db,owner,g,view.cards);
+    const introduction=a.introduction??(isPeerGrant(a.prechat)?peerIntroduction:undefined);
+    if(introduction!==undefined)this.introductions.start(owner,row.id,introduction);
+    const view=recommendations(this.store,this.index,owner,g,row.id);
+    if(introduction===undefined && i.autonomy!=="none")clarifyPublished(db,owner,g,view.cards);
     return view;
   }
 
@@ -434,7 +436,10 @@ export class BotRankService {
       active(db,owner,g,intentId);
       if(!db.prepare("SELECT issuer,id FROM br_exchange WHERE scope=? AND owner=? AND expires>? AND revoked=0")
         .all(scope,owner,Date.now()).some(r=>"intro_"+digest(String(r.issuer),String(r.id))===candidateId))unavailable();
-    }else resolveMatch(db,owner,g,matchId);
+    }else{
+      const {mine,peer}=resolveMatch(db,owner,g,matchId);
+      if(visibleDiscovery(this.store,mine,peer,matchId)===null)unavailable();
+    }
   }
 
   private execute(owner:string,g:Access,a:Exclude<RankAction,{kind:"preview"}>,delegated:boolean):RankView {
@@ -465,7 +470,7 @@ export class BotRankService {
     }
     if(a.kind==="evidence" || a.kind==="favorite")
       return {...empty(),evidence:recommendationEvidence(this.store,owner,g,a,delegated)};
-    if(a.kind==="list")return recommendations(db,this.index,owner,g,a.intentId===undefined?undefined:clean(a.intentId,128,"意图"),a.weights);
+    if(a.kind==="list")return recommendations(this.store,this.index,owner,g,a.intentId===undefined?undefined:clean(a.intentId,128,"意图"),a.weights,undefined,delegated);
     if(a.kind==="sample"){
       if(delegated || (a.op!=="view" && a.confirmed!==true))denied();
       return {...empty(),sample:sampleProgress(db,owner,clean(a.matchId,128,"匹配"),a.op,scope)};
@@ -477,6 +482,7 @@ export class BotRankService {
       let intent="";
       for(const id of [...new Set(a.matchIds)].sort()){
         const {mine,peer,decision}=resolveMatch(db,owner,g,clean(id,128,"匹配"));
+        if(visibleDiscovery(this.store,mine,peer,id,delegated)===null)unavailable();
         assertAllowed(db,mine,peer);
         if(decision.status!=="SATISFIED" || (intent && intent!==mine.id))stale("只能预排同一需求下已经满足条件的对象。");
         intent=mine.id;
@@ -540,7 +546,7 @@ export class BotRankService {
       prechats(this.store).changed(id,a.autonomy==="none"?"revoked":"grant");
       this.introductions.prechatChanged(owner,id,a.autonomy!=="none");
       if(a.autonomy==="none")return {...empty(),notice:"已撤销自动预聊授权。"};
-      return recommendations(db,this.index,owner,g,id);
+      return recommendations(this.store,this.index,owner,g,id);
     }
     if(a.kind==="suggestion"){
       if(a.prechat===undefined && a.autonomy!==undefined && a.autonomy!=="none")invalid("请明确授权预聊范围。");
@@ -563,7 +569,7 @@ export class BotRankService {
       if(typeof a.enabled!=="boolean")invalid("请核对授权。");
       if(!a.enabled)forgetLearnedPreferences(db,owner,g.circle);
       ledger.setConsent(owner,scope,a.enabled);
-      return recommendations(db,this.index,owner,g);
+      return recommendations(this.store,this.index,owner,g);
     }
     // A paused listing is a private draft retaining its confirmed fingerprint.
     // All matching, lookup and export paths continue to require active status.
@@ -594,7 +600,7 @@ export class BotRankService {
         db.prepare("UPDATE br_intents SET status='active' WHERE id=? AND owner=?").run(id,owner);
         this.index.put(indexDocument(active(db,owner,g,id)));
       }
-      return recommendations(db,this.index,owner,g,a.kind==="resume"?id:undefined);
+      return recommendations(this.store,this.index,owner,g,a.kind==="resume"?id:undefined);
     }
     if(a.kind==="withdraw"){
       if(!g.circle)expireSearches(this.store,this.index,Date.now(),owner);
@@ -602,7 +608,7 @@ export class BotRankService {
       if(!row)unavailable();
       if(!g.circle && row.fingerprint)checkRevision(db,row as unknown as IntentRow,a.revision);
       withdraw(db,this.index,row as unknown as IntentRow);
-      return recommendations(db,this.index,owner,g);
+      return recommendations(this.store,this.index,owner,g);
     }
     if(a.kind==="export"||a.kind==="revokeExport"){
       const ident=identity(db,owner,scope);
@@ -627,7 +633,7 @@ export class BotRankService {
       db.prepare(`INSERT INTO br_exchange VALUES(?,?,?,?,?,?,?) ON CONFLICT(owner,scope,issuer,id)
         DO UPDATE SET revoked=1,doc='{}' WHERE excluded.revoked=1`)
         .run(owner,scope,doc.issuer,doc.id,JSON.stringify(doc),doc.expiresAt,Number(doc.revoked));
-      return {...recommendations(db,this.index,owner,g),notice:doc.revoked?"介绍信已撤销。":"仅本人可见，外部条件尚待确认。"};
+      return {...recommendations(this.store,this.index,owner,g),notice:doc.revoked?"介绍信已撤销。":"仅本人可见，外部条件尚待确认。"};
     }
     if(a.kind==="negotiate"||a.kind==="ask"){
       const matchId=clean(a.matchId,128,"匹配");

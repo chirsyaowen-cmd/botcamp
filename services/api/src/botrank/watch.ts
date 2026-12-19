@@ -8,6 +8,7 @@ import { evaluatePair } from "./constraints.js";
 import { contactAllowed, takenOver } from "./contact-policy.js";
 import { currentConditions, summaryConditions } from "./condition-sources.js";
 import { BotRankNegotiations } from "./negotiation.js";
+import { visibleDiscovery } from "./peer-discovery.js";
 import { prechats } from "./prechat.js";
 import { currentIdentity, profileConsent } from "./privacy-policy.js";
 import { active, assertAllowed, resolveMatch } from "./recommend.js";
@@ -93,6 +94,7 @@ function snapshot(store:PlatformStore,w:Watch,since?:number) {
     const conflict=evaluatePair(left,right).status==="VIOLATED";
     const paired=!conflict && !!db.prepare("SELECT 1 FROM br_matches WHERE id=? AND scope=?").get(w.match_id,w.scope);
     if(paired)resolveMatch(db,w.owner,g,w.match_id);
+    if(visibleDiscovery(store,mine,peer,w.match_id)===null)return;
     const facts=new Map<string,Fact>();
     for(const fact of summaryConditions(peer.summary))facts.set(fact.key,fact);
     const published=new Map(facts);

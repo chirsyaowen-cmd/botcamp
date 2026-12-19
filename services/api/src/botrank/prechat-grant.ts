@@ -1,12 +1,12 @@
 import type { DatabaseSync } from "node:sqlite";
-import { maskMemoryText, type PrechatGrant, type PrechatTopic, type RankListing } from "@botcamp/contracts";
+import { maskMemoryText, peerTopics, type PrechatGrant, type PrechatTopic, type RankListing } from "@botcamp/contracts";
 import type { PlatformStore } from "../platform-store.js";
 import { isPaused } from "./contact-policy.js";
 import { specialistEngine } from "../specialist-execution.js";
 import { invalid, keys, label } from "./market-validation.js";
 import { grantDeadline } from "./search-deadline.js";
 import { profileConsent } from "./privacy-policy.js";
-import { denied, publicFacts, stale, type IntentRow } from "./store.js";
+import { decode, denied, publicFacts, stale, type IntentRow } from "./store.js";
 
 interface Grant {
   version: number;
@@ -22,14 +22,34 @@ export function initGrants(db: DatabaseSync) {
     intent TEXT PRIMARY KEY REFERENCES br_intents(id) ON DELETE CASCADE,
     version INTEGER NOT NULL, agent TEXT NOT NULL,
     autonomy TEXT NOT NULL CHECK(autonomy IN ('none','clarify','propose')),
-    grant_json TEXT NOT NULL, engine TEXT NOT NULL DEFAULT '')`);
-  if (!db.prepare("PRAGMA table_info(br_prechat_grants)").all().some(col=>col.name==="engine")) {
+    grant_json TEXT NOT NULL, engine TEXT NOT NULL DEFAULT '', peer_first INTEGER NOT NULL DEFAULT 0)`);
+  const columns=db.prepare("PRAGMA table_info(br_prechat_grants)").all();
+  if (!columns.some(col=>col.name==="peer_first")) {
+    db.exec("ALTER TABLE br_prechat_grants ADD COLUMN peer_first INTEGER NOT NULL DEFAULT 0");
+  }
+  if (!columns.some(col=>col.name==="engine")) {
     db.exec("ALTER TABLE br_prechat_grants ADD COLUMN engine TEXT NOT NULL DEFAULT ''");
     db.exec("UPDATE br_prechat_grants SET engine='builtin' WHERE agent='act_bot_doc_writer' AND autonomy<>'none'");
   }
 }
 
-type GrantRow = { intent: string; version: number; agent: string; autonomy: Grant["autonomy"] | "none"; grant_json: string };
+type GrantRow = { intent: string; version: number; agent: string; autonomy: Grant["autonomy"] | "none"; grant_json: string; peer_first: number };
+
+export function isPeerGrant(grant?:PrechatGrant):boolean {
+  return !!grant && Array.isArray(grant.topics) && grant.topics.length>0 &&
+    grant.topics.every(t=>peerTopics.some(topic=>topic===t));
+}
+
+// Preserve the recommendation restriction even after purging a revoked grant.
+// This marker by itself never authorizes initiating contact or reading a quote.
+export function peerFirst(db:DatabaseSync,intentId:string) {
+  return !!db.prepare("SELECT 1 FROM br_prechat_grants WHERE intent=? AND peer_first=1").get(intentId);
+}
+
+export function peerConsent(db:DatabaseSync,intentId:string) {
+  return peerFirst(db,intentId) && grantDeadline(db,intentId)>Date.now() &&
+    isPeerGrant(getGrant(db,intentId)?.prechat);
+}
 
 export function getGrant(db: DatabaseSync, intentId: string): Grant | undefined {
   const row = db.prepare("SELECT * FROM br_prechat_grants WHERE intent=?").get(intentId) as GrantRow | undefined;
@@ -62,13 +82,14 @@ export function projectGrants(db: DatabaseSync, owner: string, items: RankListin
     const row = grants.get(item.intentId);
     item.grantVersion = row?.version ?? 0;
     if (row) {
+      if (row.peer_first) item.peerFirst=true;
       item.autonomy = grantDeadline(db,item.intentId)<=Date.now() ? "none" : row.autonomy;
       if (item.autonomy !== "none") item.prechat = JSON.parse(row.grant_json) as PrechatGrant;
     }
   }
 }
 
-const topics: PrechatTopic[] = ["schedule", "scope", "budget"];
+const topics: PrechatTopic[] = ["schedule", "scope", "budget", ...peerTopics];
 const money = /[¥$€£]|(?:预算|报价|稿费|剪辑费|制作费|服务费|报酬|酬金|单价|总价|底价|费用|价格|价钱|酬劳|成本|人民币|美元|CNY|RMB|USD|EUR|GBP|budget|price).{0,8}[\d零一二三四五六七八九十百千万两]|[\d零一二三四五六七八九十百千万两](?:元|块钱?|万|千|人民币|美元|美金|圆|CNY|RMB|USD|EUR|GBP)|^\d[\d,.]*$/iu;
 // "4K 剪辑" is a resolution. Explicit prices such as "稿费 4K" still
 // match the amount check, regardless of the text that follows them.
@@ -94,6 +115,17 @@ function reviewed(row: IntentRow, mode: Grant["autonomy"], raw: PrechatGrant): P
   const grant: PrechatGrant = { topics: [...raw.topics], facts: {} };
   for (const topic of grant.topics) {
     if (Object.hasOwn(raw.facts, topic)) grant.facts[topic] = label(raw.facts[topic], 100);
+  }
+  if (peerTopics.some(t=>grant.topics.includes(t))) {
+    const intent=decode(row);
+    if (!isPeerGrant(grant) || mode!=="clarify" || intent.role!=="buddy" || intent.domain!=="custom" ||
+        !intent.profileIdentity || raw.alternatives!==undefined)
+      invalid("同行交流只允许询问已选的同行话题，请单独核对合作需求。");
+    for (const text of [row.summary,...Object.values(grant.facts)]) {
+      if (/预算|报价|稿费|交付期限|档期|酬金|报酬|费用|底价|价钱|价格|合作协议|budget|quot(?:e|ation)|price/iu
+        .test(text.normalize("NFKC").replace(/[\s\p{Cf}]/gu,"")))
+        invalid("请移除报价、档期等合作条件。");
+    }
   }
   if (raw.alternatives !== undefined) {
     if (mode !== "propose" || !grant.topics.includes("scope") || !Array.isArray(raw.alternatives) ||
@@ -129,11 +161,19 @@ export function saveGrant(store: PlatformStore, row: IntentRow, version: number,
     json = JSON.stringify(reviewed(row, autonomy, raw));
   }
   const db = store.getDatabaseHandle();
+  const peer=isPeerGrant(raw);
+  if (peer) {
+    const policy=profileConsent(db,row);
+    if (!policy?.chat || policy.auto_group) denied("同行交流需允许预聊，建群需另行确认。");
+  } else if (autonomy!=="none" && peerFirst(db,row.id)) {
+    denied("本条意图只可授权同行交流。");
+  }
   const changed = version === 0
-    ? db.prepare("INSERT OR IGNORE INTO br_prechat_grants(intent,version,agent,autonomy,grant_json,engine) VALUES(?,1,?,?,?,?)")
-      .run(row.id, agent, autonomy, json, engine)
-    : db.prepare("UPDATE br_prechat_grants SET version=version+1,agent=?,autonomy=?,grant_json=?,engine=? WHERE intent=? AND version=?")
-      .run(agent, autonomy, json, engine, row.id, version);
+    ? db.prepare("INSERT OR IGNORE INTO br_prechat_grants(intent,version,agent,autonomy,grant_json,engine,peer_first) VALUES(?,1,?,?,?,?,?)")
+      .run(row.id, agent, autonomy, json, engine,Number(peer))
+    : db.prepare(`UPDATE br_prechat_grants SET version=version+1,agent=?,autonomy=?,grant_json=?,engine=?,
+        peer_first=CASE WHEN ?=1 THEN 1 ELSE peer_first END WHERE intent=? AND version=?`)
+      .run(agent, autonomy, json, engine,Number(peer),row.id,version);
   if (changed.changes !== 1) stale("授权已更新，请刷新后重新核对。");
 }
 

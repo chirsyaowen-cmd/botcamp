@@ -4,12 +4,18 @@ export interface CollaborationFields {
   goal: string;
   requirements: string;
   alias: string;
+  /** Complete reviewed public copy for a social request, never the original chat turn. */
+  peerSummary?: string;
 }
 
 export interface CollaborationSuggestion extends CollaborationFields {
   id: string;
   status: "pending" | "dismissed" | "matching" | "paused" | "ended";
   intentId?: string;
+  peerSearch?: boolean;
+  peerFirst?: boolean;
+  peerChat?: boolean;
+  grantVersion?: number;
   revision?: number;
   expiresAt?: number;
   longTerm?: boolean;
@@ -18,6 +24,7 @@ export interface CollaborationSuggestion extends CollaborationFields {
 }
 
 export function collaborationSummary(fields: CollaborationFields) {
+  if (fields.peerSummary && fields.goal==="交流经验") return fields.peerSummary.trim();
   if(!fields.requirements.trim()){
     if(fields.who.trim()==="摄影师" && /拍|摄/u.test(fields.goal))return "找一位"+fields.goal.trim()+"的摄影师";
     if(fields.who.trim()==="技术合伙人" && fields.goal.trim()==="长期技术合作")return "长期寻找技术合伙人";
@@ -56,9 +63,9 @@ export function collaborationTurn(input: string): {reply: string; fields?: Colla
   // Keep qualifications in the subject so distinct audiences do not collide.
   const meet = /^(?:我)?(?:最近|现在|目前|这周)?(?:我)?(?:想要?|希望|打算)认识(?:一下)?(?:一?[个位名]|几[个位名])?([^，,。；;！!\n]{1,32})(?=[，,。；;！!\n]|$)/u.exec(text);
   const who = meet?.[1]?.trim();
-  if (who && /(?:师|员|者|家|人|伙伴|搭档|同学|朋友|团队|顾问|专家|运营)$/u.test(who)) {
+  if (who && /(?:师|员|者|家|人|伙伴|搭档|同学|朋友|同行|团队|顾问|专家|运营)$/u.test(who)) {
     return {
-      reply:"要按这些条件帮你找人吗？预聊和自动拉群可以分别选择。",
+      reply:"先核对对外介绍。你可以只找人，也可以允许先聊。有新发现再告诉你。",
       fields:{who,goal:"交流经验",requirements:"",alias:"交流伙伴"},
     };
   }

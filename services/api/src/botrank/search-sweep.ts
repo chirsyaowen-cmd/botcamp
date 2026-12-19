@@ -5,6 +5,8 @@ import { noticeDefaults } from "../notice-time.js";
 import { access, atomic } from "./store.js";
 import { active, candidateSlate, savePairs } from "./recommend.js";
 import type { BotRankIndex } from "./retrieval.js";
+import { prechats } from "./prechat.js";
+import { peerConsent } from "./prechat-grant.js";
 import { expireSearches } from "./search.js";
 
 const generations = new WeakMap<DatabaseSync, number>();
@@ -71,7 +73,9 @@ export function sweepSearches(store: PlatformStore, index: BotRankIndex, now: nu
         const candidates = candidateSlate(db, index, me, grant, now)
           .filter(({ card }) => !card.external && !card.negotiationId);
         savePairs(db, id, grant.scope, candidates);
-        store.notices.matches(owner, { intentId:id, intents:[], cards:candidates.map(c=>c.card) }, now);
+        const view={intentId:id,intents:[],cards:candidates.map(c=>c.card)};
+        if(peerConsent(db,id))prechats(store).discover(owner,view,undefined,now);
+        store.notices.matches(owner,view,now);
       }
       db.prepare("UPDATE br_search_queue SET checked=? WHERE intent=?").run(today, id);
     }); } catch (error) {

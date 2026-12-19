@@ -1,5 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import { randomUUID } from "node:crypto";
+import { extractFts5Tokens } from "@botcamp/content";
 import { BotCampApiError, type PrechatAction, type PrechatMessage, type PrechatStatus, type PrechatView, type RankView } from "@botcamp/contracts";
 import type { CloudLlmDriver } from "../cloud-llm-driver.js";
 import type { PlatformStore } from "../platform-store.js";
@@ -11,7 +12,9 @@ import { observeMatch, watchState } from "./watch.js";
 import { invalid, keys, label } from "./market-validation.js";
 import { defaultCommunicationBudget, defaultRounds } from "./negotiation.js";
 import { contactStopped, planPrechat, prechatReport, type PrechatDecision, type PrechatInput } from "./prechat-agent.js";
-import { authorizedGrant, getGrant, initGrants } from "./prechat-grant.js";
+import { authorizedGrant, getGrant, initGrants, isPeerGrant, peerConsent, peerFirst } from "./prechat-grant.js";
+import { refreshPeerDiscovery } from "./peer-discovery.js";
+import { botRankFor } from "./service.js";
 import { prechatExpiry } from "./prechat-time.js";
 import { hasMatchRoom, hiddenOpportunity, recommendations, resolveMatch } from "./recommend.js";
 import { selectedCandidate } from "./search-context.js";
@@ -19,7 +22,7 @@ import { grantDeadline } from "./search-deadline.js";
 import { suppressionFilter } from "./recommendation-rules.js";
 import type { BotRankIndex } from "./retrieval.js";
 import { contactAllowed, isPaused } from "./contact-policy.js";
-import { access, blocked, decode, denied, digest, matchedImWrite, pairKey, stale, table, unavailable } from "./store.js";
+import { access, atomic, blocked, decode, denied, digest, matchedImWrite, pairKey, stale, table, unavailable } from "./store.js";
 
 type Side = 0 | 1;
 type Pair<T> = [T,T];
@@ -42,6 +45,7 @@ interface Session {
   due: number | null;
   queuedAt?: number;
   report?: string;
+  peerFirst?: true;
   // Present only for an account-wide hold, never a paused listing. Only
   // the fact a turn was due survives, not the lease or generated answer.
   held?: { awaitingTurn: boolean };
@@ -60,10 +64,24 @@ export function claimFarewell(db:DatabaseSync,owner:string,id:string,agent:strin
 // contacting one, require evidence of the actual subject, even if timing,
 // location or price happens to match. Other details may still be UNKNOWN.
 const subjects = ["skill","activity","product","industry","capability"].map(fieldLabel);
+// Retrieval also returns recent listings. For a peer conversation, require
+// evidence in the two reviewed introductions, excluding generic question
+// wording. Private guidance and disclosures cannot influence this decision.
+function peerSubjects(summary:string) {
+  const topic=summary.normalize("NFKC").toLowerCase()
+    .replace(/(?:我|最近|现在|希望|想要?|很高兴|认识|几位|几个|一些|一起|了解|结识|寻找|找|同行|伙伴|朋友|同学|的人|大家|聊聊?|交流|分享|经验|尝试|在试|试过|什么|难题|遇到|话题|方向|做过|正在|在做|做|产品|项目|创业者|愿意|可以|试试|相关)/gu," ");
+  return extractFts5Tokens(topic).filter(token=>token.length>1 && !/^(?:\d+|the|and|for|our|to|in|my|we|you|meet|with|are|work|working|on|about|discuss|people)$/u.test(token));
+}
 function hasSharedSubject(db:DatabaseSync, {mine,peer,decision}:ReturnType<typeof resolveMatch>) {
-  if (!contactAllowed(db,mine,peer)) return false;
   const a=decode(mine), b=decode(peer);
   if (!!a.profileIdentity!==!!b.profileIdentity || a.domain!==b.domain || !decision.satisfied.includes(fieldLabel("role"))) return false;
+  if (peerFirst(db,mine.id) || peerFirst(db,peer.id)) {
+    if (!a.profileIdentity || a.domain!=="custom" || a.role!=="buddy" || b.role!=="buddy" ||
+        !peerConsent(db,mine.id) || !peerConsent(db,peer.id) || !contactAllowed(db,mine,peer,"peer-prechat")) return false;
+    const words=new Set(peerSubjects(mine.summary));
+    return peerSubjects(peer.summary).some(token=>words.has(token));
+  }
+  if (!contactAllowed(db,mine,peer)) return false;
   // contactAllowed already verifies the two versioned policies agree.
   const topic=db.prepare("SELECT json_extract(policy,'$.topic') AS topic FROM br_intro_grants WHERE intent=?").get(mine.id);
   return !!topic?.topic || subjects.some(label=>decision.satisfied.includes(label)) ||
@@ -149,15 +167,21 @@ class Prechats {
   private withheld({mine,peer}:ReturnType<typeof resolveMatch>, now:number, since?:number) {
     const suppressed=(a:typeof mine,b:typeof mine)=>rankContext(this.db,a.owner,a.scope,
       ()=>suppressionFilter(this.db,a.owner,now,since)(b.owner,a,[a,b]));
-    return suppressed(mine,peer) || suppressed(peer,mine);
+    // An inbox history read can reach this check outside the rank transaction.
+    // Scope both private reads together, including on a read-only projection.
+    const check=()=>suppressed(mine,peer) || suppressed(peer,mine);
+    return this.db.isTransaction ? check() : atomic(this.db,check);
   }
 
-  private credentials(c: Session, automaticAt?:number) {
+  private credentials(c: Session, automaticAt?:number, transcript=false) {
     const [first,second] = c.parties;
     const match = resolveMatch(this.db,first.owner,access(this.db,first.owner,undefined,true),c.id);
-    if (hasMatchRoom(this.db,c.id) || !hasSharedSubject(this.db,match)) denied();
+    if ((!transcript && hasMatchRoom(this.db,c.id)) || !hasSharedSubject(this.db,match)) denied();
     const {mine,peer}=match;
     if (mine.id!==first.intent || peer.id!==second.intent || second.owner!==peer.owner) denied();
+    if (!!c.peerFirst!==peerFirst(this.db,mine.id)) denied();
+    if (c.peerFirst && automaticAt===undefined &&
+        (this.withheld(match,Date.now()) || hiddenOpportunity(this.db,mine,peer,c.id))) denied();
     if (automaticAt!==undefined && (this.withheld(match,automaticAt,c.queuedAt??(c.due??automaticAt)-nextTurn) ||
       hiddenOpportunity(this.db,mine,peer,c.id))) {
       // Cancel internal work without moving either inbox or invalidating
@@ -266,9 +290,15 @@ class Prechats {
         this.save(c);
         return true;
       }
-      const rows = decode(peer).role==="demand" ? [peer,mine] : [mine,peer];
+      const conversational=isPeerGrant(local.prechat);
+      // When only one party approved an answer, let the question-only
+      // participant open. Do not depend on publication or sweep order.
+      const peerOpens=conversational ? Object.keys(local.prechat.facts).length>0 &&
+        !Object.keys(remote.prechat.facts).length : decode(peer).role==="demand";
+      const rows = peerOpens ? [peer,mine] : [mine,peer];
       const parties = rows.map(r=>({intent:r.id,owner:r.owner,alias:r.alias,summary:r.summary,human:false})) as Pair<Party>;
       const c: Session={id,parties,version:1,expires,state:"open",turn:0,rounds:0,bytes:0,queuedAt:now,due:now+5_000};
+      if (conversational) c.peerFirst=true;
       this.db.prepare(`INSERT INTO br_prechats(id,first_intent,second_intent,first_owner,second_owner,
         version,due,expires,state,updated,session_json) VALUES(?,?,?,?,?,1,?,?,'open',?,?) ON CONFLICT(id) DO NOTHING`)
         .run(id,parties[0].intent,parties[1].intent,parties[0].owner,parties[1].owner,c.due,expires,now,JSON.stringify(c));
@@ -339,7 +369,7 @@ class Prechats {
       const intentId=String(row.id);
       if (!authorizedGrant(this.store,intentId,owner)) return [];
       // Filter before the recommender coalesces multiple listings by owner.
-      return recommendations(this.db,index,owner,scope,intentId,undefined,
+      return recommendations(this.store,index,owner,scope,intentId,undefined,
         peer=>(!chosen || pairKey(scope.scope,intentId,peer.id)===chosen) &&
           !!authorizedGrant(this.store,peer.id,peer.owner)).cards.map(card=>({intentId,card}));
     });
@@ -360,8 +390,12 @@ class Prechats {
     }
   }
 
-  private messages(c: Session, side: Side): PrechatMessage[] {
-    return this.db.prepare("SELECT * FROM br_prechat_messages WHERE session=? ORDER BY seq").all(c.id)
+  private messages(c: Session, side: Side, visibleOnly=false): PrechatMessage[] {
+    const rows=visibleOnly && c.peerFirst ? this.db.prepare(`SELECT m.* FROM br_prechat_messages m
+      LEFT JOIN br_prechat_origins o ON o.session=m.session AND o.seq=m.seq
+      WHERE m.session=? AND (m.side=? OR o.authority=?) ORDER BY m.seq`).all(c.id,side,this.authorization(c).key) :
+      this.db.prepare("SELECT * FROM br_prechat_messages WHERE session=? ORDER BY seq").all(c.id);
+    return rows
       .map(r=>({messageId:messageId(c.id,Number(r.seq)),mine:r.side===side,source:r.source as PrechatMessage["source"],
         text:r.body?String(r.body):"消息已撤回",...(!r.body?{retracted:true}:{}),at:Number(r.sent)}));
   }
@@ -430,12 +464,24 @@ class Prechats {
   private view(c: Session, side: Side): PrechatView {
     const peer=c.parties[other(side)];
     let report=c.report;
+    if (c.peerFirst) {
+      // A participant may still retract their own message. Do not expose the
+      // other person's words or a cached profile through an expired link.
+      try {
+        if (c.expires<=Date.now() || c.state==="revoked" || c.state==="paused") denied();
+        this.credentials(c,undefined,true);
+      } catch(error) {
+        if (!(error instanceof BotCampApiError)) throw error;
+        return {...this.status(c,side),state:c.state==="open"?"unavailable":c.state,alias:"同行",summary:"",
+          messages:this.messages(c,side).filter(m=>m.mine),guidance:this.notes(c,side)};
+      }
+    }
     if(report && !["expired","expired_unanswered"].includes(c.state)){
       try {this.authorized(c.parties[side].owner,c.id,false);}
       catch(e){if(!(e instanceof BotCampApiError))throw e;report=undefined;}
     }
     return {...this.status(c,side),alias:peer.alias,summary:peer.summary,
-      messages:this.messages(c,side),guidance:this.notes(c,side),...(report?{report}:{})};
+      messages:this.messages(c,side,true),guidance:this.notes(c,side),...(report?{report}:{})};
   }
 
   private notify(c: Session, side: Side, body: string) {
@@ -462,6 +508,13 @@ class Prechats {
     c.turn=other(side);
     c.due=c.state==="open" && !c.parties[c.turn].human ? now+nextTurn : null;
     c.queuedAt=now;
+  }
+
+  private observe(c:Session,side:Side,retracted=false) {
+    observeMatch(this.store,c.id,retracted);
+    if (!c.peerFirst) return;
+    botRankFor(this.store).introductions.onPeerExchange(c.parties[side].owner,c.id,retracted);
+    if (!retracted) refreshPeerDiscovery(this.store,c.id);
   }
 
   // The owner has confirmed a specific match. Run inside the same transaction
@@ -491,6 +544,7 @@ class Prechats {
   }
 
   private farewell(c: Session, side: Side) {
+    if (c.peerFirst) return false;
     const text=farewellText;
     const bytes=Buffer.byteLength(text);
     if (c.parties.some(p=>p.human) || c.rounds>=defaultRounds || c.bytes+bytes>defaultCommunicationBudget) return false;
@@ -516,9 +570,9 @@ class Prechats {
 
   private expire(c: Session) {
     delete c.held;
-    const last=this.db.prepare("SELECT 1 FROM br_prechat_messages WHERE session=? LIMIT 1").get(c.id);
-    c.state=last ? "expired_unanswered" : "expired";
-    c.report=last ? "到期未回复，预聊已结束。这不表示拒绝。" : "预聊已到期，未发送消息。";
+    const speakers=this.db.prepare("SELECT DISTINCT side FROM br_prechat_messages WHERE session=?").all(c.id).length;
+    c.state=speakers && (!c.peerFirst || speakers===1) ? "expired_unanswered" : "expired";
+    c.report=c.state==="expired_unanswered" ? "到期未回复，预聊已结束。这不表示拒绝。" : speakers?"预聊已到期。":"预聊已到期，未发送消息。";
     c.due=null;
     this.save(c);
   }
@@ -546,7 +600,7 @@ class Prechats {
     if (a.op==="status") {
       if ((c.state==="open" || c.held) && c.expires<=now) this.expire(c);
       if (delegated) {
-        if (c.expires<=now || !["open","stalled","limit","review"].includes(c.state)) denied();
+        if (c.expires<=now || (c.peerFirst && me.human) || !["open","stalled","limit","review"].includes(c.state)) denied();
         this.credentials(c);
       }
       return {...out,prechatStatus:this.status(c,side)};
@@ -587,7 +641,7 @@ class Prechats {
       if (c.state!=="open") c.report="自动预聊已停止。"+prechatReport(this.evidence(owner,c.id,false));
       if (!me.human) {
         me.human=true;
-        this.notify(c,other(side),"已由本人接管，后续请留意发言身份。");
+        if (!c.peerFirst) this.notify(c,other(side),"已由本人接管，后续请留意发言身份。");
       }
     } else if (a.op==="handback" || /^这段(?:预聊)?(?:请)?你(?:接着|继续)(?:帮我)?聊[吧。！!]?$/u.test(text)) {
       if (!me.human || c.rounds>=defaultRounds) denied();
@@ -605,7 +659,7 @@ class Prechats {
       if (c.due!==null && c.turn===side) c.due=now+nextTurn;
     }
     this.save(c);
-    if(a.op==="say" || a.op==="retract")observeMatch(this.store,c.id,a.op==="retract");
+    if(a.op==="say" || a.op==="retract")this.observe(c,side,a.op==="retract");
     this.db.prepare("INSERT INTO br_prechat_receipts(owner,client,fingerprint) VALUES(?,?,?)").run(owner,client,hash);
     return {...out,preChat:this.view(c,side)};
   }
@@ -616,12 +670,15 @@ class Prechats {
 
   private finish(c:Session, decision:PrechatDecision, now:number) {
     const {text}=decision;
+    const sender=c.turn;
+    let sent=false;
     if (text) {
       const bytes=Buffer.byteLength(text);
       if (c.rounds>=defaultRounds || bytes+c.bytes>defaultCommunicationBudget) {
         c.state="limit";
       } else {
         this.append(c,c.turn,"agent",text,now);
+        sent=true;
         c.bytes+=bytes;
         c.rounds++;
         if (c.rounds===defaultRounds) c.state="limit";
@@ -632,12 +689,12 @@ class Prechats {
       c.due=null;
       const reason=c.state==="limit" ? (c.rounds===defaultRounds?"预聊已达 8 轮。":"预聊通信量已达上限。") :
         c.state==="stalled"?"暂无新的可行方案，已停止自动协商。":"自动预聊已停止，请本人核对。";
-      c.report=reason+prechatReport(this.evidence(c.parties[0].owner,c.id,false));
+      c.report=c.peerFirst?reason:reason+prechatReport(this.evidence(c.parties[0].owner,c.id,false));
       // Searchable IM notices cannot hold a copy of revocable quotes.
-      for (const side of [0,1] as const) this.notify(c,side,reason);
+      if (!c.peerFirst) for (const side of [0,1] as const) this.notify(c,side,reason);
     }
     this.save(c);
-    if(text)observeMatch(this.store,c.id);
+    if(sent)this.observe(c,sender);
   }
 
   private async advance(id:string, owner:string, now:number, driver?:CloudLlmDriver) {

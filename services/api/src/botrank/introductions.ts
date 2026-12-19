@@ -16,7 +16,8 @@ import { invalidateContactQueue, isPaused, takenOver } from "./contact-policy.js
 import { suppressionFilter } from "./recommendation-rules.js";
 import { prechats } from "./prechat.js";
 import { grantDeadline } from "./search-deadline.js";
-import { clearGrant } from "./prechat-grant.js";
+import { clearGrant, peerConsent, peerFirst } from "./prechat-grant.js";
+import { discoveryDelivered, peerDiscovery } from "./peer-discovery.js";
 import { evaluatePair } from "./constraints.js";
 import type { BotRankNegotiations } from "./negotiation.js";
 import { matchingSource, sourceFor } from "./personal.js";
@@ -29,7 +30,7 @@ type Side = {row:IntentRow;grant:Grant};
 type Pair = {id:string;match_id:string;deadline:number|null;room:string|null};
 type Choice = {owner:string;intent:string;revision:number;choice:"pending"|"agree"|"decline"|"withdraw"};
 type RecordRow = Pair & Choice & {peer:string;reason:string};
-type Candidate = {a:Side;b:Side;matchId:string};
+type Candidate = {a:Side;b:Side;matchId:string;finding?:IntroductionRecord["peerDiscovery"]};
 
 function validate(raw:IntroductionGrant): IntroductionGrant {
   if (!raw || typeof raw !== "object") invalid("请核对授权。");
@@ -44,6 +45,9 @@ function validate(raw:IntroductionGrant): IntroductionGrant {
 function allowed(g:IntroductionGrant,now?:number) {
   return g.available && g.willing && (g.prechat || g.autoGroup) && (now===undefined || g.confirmBy===undefined || g.confirmBy>now);
 }
+
+// A conversation grant enables only a future per-opportunity decision.
+export const peerIntroduction={topic:"",prechat:true,willing:true,available:false,autoGroup:false};
 
 // Keep one row per participant so that a choice, its revision, even its
 // existence as a response, never changes the other participant's projection.
@@ -105,7 +109,13 @@ export class Introductions {
 
   prechatChanged(owner:string,intent:string,enabled:boolean) {
     const g=this.grants(owner)[intent];
-    if (!g) return;
+    if (!g) {
+      if (enabled && peerConsent(this.db,intent)) this.start(owner,intent,peerIntroduction);
+      return;
+    }
+    // Disclosure revisions can change even when the yes/no flags are
+    // identical. A new exchange must not reuse either person's old approval.
+    if (enabled && peerFirst(this.db,intent)) this.invalidatePeerApprovals(owner,intent);
     const p=this.db.prepare("SELECT chat,auto_group FROM br_privacy WHERE intent=?").get(intent);
     this.privacyChanged(owner,intent,p ? {chat:!!p.chat,group:!!p.auto_group} : {chat:enabled,group:g.autoGroup});
   }
@@ -116,6 +126,11 @@ export class Introductions {
     if (!row || row.version!==access(this.db,owner,undefined,true).version) unavailable();
     const g=fromPrivacy ? grant : validate(grant);
     const old=this.grants(owner)[intent];
+    const conversational=peerFirst(this.db,intent);
+    // A peer exchange is never a standing grant to form groups. An old
+    // permission editor cannot convert it into one or revive a revoked grant.
+    if (conversational && (g.autoGroup || g.available || g.topic || g.confirmBy!==undefined ||
+        (g.prechat && (!g.willing || !peerConsent(this.db,intent))))) denied();
     // Existing profile-based listings can opt in by reviewing and republishing
     // the intent with its current privacy revision. A stale device cannot
     // bootstrap a new policy over a more recent revocation.
@@ -148,7 +163,7 @@ export class Introductions {
       // Revocation invalidates any in-flight prechat plan. Re-enabling a
       // checkbox alone can never restore reviewed topics or the old device.
       if (!g.prechat && clearGrant(this.db,intent)) prechats(this.store).changed(intent,"revoked");
-      else if (!g.available || !g.willing) prechats(this.store).changed(intent,"paused");
+      else if (!conversational && (!g.available || !g.willing)) prechats(this.store).changed(intent,"paused");
       invalidateContactQueue(this.db,owner,intent);
       // Either participant may shorten confirmation. Never extend, reopen
       // or silently remove the deadline of an existing opportunity.
@@ -208,11 +223,31 @@ export class Introductions {
     return !!a && !!b && this.compatibleSides(a,b);
   }
 
-  private eligible(owner:string,matchId:string,now:number):Candidate|undefined {
+  private finding(mine:IntentRow,peer:IntentRow,matchId:string,delegated:boolean):IntroductionRecord["peerDiscovery"] {
+    const received=peerDiscovery(this.store,mine,peer,matchId,delegated);
+    if (delegated && !received) return;
+    // Both participants may decide independently, even if only one brought
+    // a concrete detail to the exchange. Never expose either person's choice.
+    const evidence=received || rankContext(this.db,peer.owner,peer.scope,()=>
+      peerDiscovery(this.store,peer,mine,matchId));
+    if (!evidence) return;
+    const {messageId,text,speaker}=evidence;
+    const reason=received ? received.reason+received.pending.join("，")+"。" :
+      `你${speaker==="agent"?"的 Agent":""}在预聊里提到「${text}」。是否愿意就此与对方交流，由你决定。`;
+    return {messageId,text,speaker,reason,mine:!received,
+      delivered:!!received && discoveryDelivered(this.db,mine.owner,matchId)};
+  }
+
+  private eligible(owner:string,matchId:string,now:number,delegated=false):Candidate|undefined {
     try {
       const {mine,peer}=resolveMatch(this.db,owner,access(this.db,owner,undefined,true),matchId);
       const a=this.side(mine),b=this.side(peer);
-      if (!a || !b || !this.compatibleSides(a,b,now)) return;
+      if (!a || !b) return;
+      const conversational=peerFirst(this.db,mine.id) || peerFirst(this.db,peer.id);
+      if (conversational) {
+        if ([a,b].some(s=>!s.grant.willing || !s.grant.prechat || s.grant.autoGroup ||
+            !peerConsent(this.db,s.row.id))) return;
+      } else if (!this.compatibleSides(a,b,now)) return;
       if (!!decode(mine).profileIdentity!==!!decode(peer).profileIdentity) return;
       for (const [row,other] of [[mine,peer],[peer,mine]] as const) {
         if (isPaused(this.db,row.owner) || grantDeadline(this.db,row.id)<=now || row.expires<=now || !decode(row).confirmed) return;
@@ -236,7 +271,9 @@ export class Introductions {
         this.store.isBlockedEitherDirection(main.actor_id,peer.owner) ||
         this.store.isBlockedEitherDirection(otherMain.actor_id,mine.owner) ||
         this.store.isBlockedEitherDirection(main.actor_id,otherMain.actor_id)) return;
-      return {a,b,matchId};
+      if (!conversational) return {a,b,matchId};
+      const finding=this.finding(mine,peer,matchId,delegated);
+      if (finding) return {a,b,matchId,finding};
     } catch (e) {
       // Revoked sources, removed matches and blocks are private. The caller's
       // own decision is still recorded with exactly the same acknowledgement.
@@ -272,16 +309,40 @@ export class Introductions {
     return this.db.prepare("SELECT * FROM br_intro_pairs WHERE match_id=?").get(matchId) as unknown as Pair|undefined;
   }
 
+  private invalidatePeerApprovals(owner:string,intent="",matchId="") {
+    this.db.prepare(`UPDATE br_intro_choices SET revision=revision+1,
+      choice=CASE WHEN choice='agree' THEN 'withdraw' ELSE choice END WHERE pair IN (
+        SELECT p.id FROM br_intro_pairs p JOIN br_intro_choices c ON c.pair=p.id
+        JOIN br_prechat_grants g ON g.intent=c.intent
+        WHERE p.room IS NULL AND c.owner=? AND g.peer_first=1
+          AND (?='' OR c.intent=?) AND (?='' OR p.match_id=?))`).run(owner,intent,intent,matchId,matchId);
+  }
+
+  // Called inside the transcript transaction, after a real send or retraction.
+  // A subsequent disclosure must never revive consent to a withdrawn source.
+  onPeerExchange(owner:string,matchId:string,retracted=false) {
+    if (!this.store.inbox.enabled) return;
+    const chat=this.db.prepare(`SELECT first_intent FROM br_prechats
+      WHERE id=? AND ? IN (first_owner,second_owner)`).get(matchId,owner);
+    if (!chat || !peerFirst(this.db,String(chat.first_intent))) return;
+    if (retracted) return this.invalidatePeerApprovals(owner,"",matchId);
+    if (this.pair(matchId)) return;
+    const now=Date.now();
+    const candidate=this.eligible(owner,matchId,now);
+    if (candidate?.finding) this.begin(candidate,now);
+  }
+
   private begin(candidate:Candidate,now:number) {
     const {a,b,matchId}=candidate;
     const ends=[a.grant.confirmBy,b.grant.confirmBy].filter((t):t is number=>t!==undefined);
     const id=randomUUID();
     if (!this.db.prepare(`INSERT INTO br_intro_pairs(id,match_id,created,deadline)
       VALUES(?,?,?,?) ON CONFLICT(match_id) DO NOTHING`).run(id,matchId,now,ends.length?Math.min(...ends):null).changes) return;
-    this.prechat(candidate);
+    if (!candidate.finding) this.prechat(candidate);
     for (const [self,peer] of [[a,b],[b,a]] as const) {
       const common=self.grant.topic ? `你们都想聊「${self.grant.topic}」。` : "双方的合作条件相符。";
-      const reason=`${common}对方提到「${peer.row.summary}」。你的需求是「${self.row.summary}」。`;
+      // Store neither a revocable quote nor a cached recommendation.
+      const reason=candidate.finding ? "" : `${common}对方提到「${peer.row.summary}」。你的需求是「${self.row.summary}」。`;
       this.db.prepare("INSERT INTO br_intro_choices(pair,owner,intent,peer,reason) VALUES(?,?,?,?,?)")
         .run(id,self.row.owner,self.row.id,peer.row.owner,reason);
     }
@@ -323,7 +384,7 @@ export class Introductions {
         const other=this.side(peer);
         return !!other && allowed(other.grant,now) && other.grant.topic===grant.topic;
       };
-      for (const card of recommendations(this.db,this.index,owner,scope,id,undefined,matchFilter).cards) {
+      for (const card of recommendations(this.store,this.index,owner,scope,id,undefined,matchFilter).cards) {
         if (!card.external) slate.push(card);
       }
     }
@@ -371,7 +432,12 @@ export class Introductions {
     if (item.choice===choice && item.revision===revision+1) return;
     if (item.room || item.revision!==revision || item.choice==="decline" ||
         (item.deadline!==null && item.deadline<=Date.now())) stale();
-    if (choice==="agree" && (this.withheld(item) || grantDeadline(this.db,item.intent)<=Date.now() || !grant || !allowed(grant,Date.now()) || isPaused(this.db,owner))) denied();
+    if (choice==="agree") {
+      const now=Date.now();
+      if (peerFirst(this.db,item.intent)) {
+        if (!this.eligible(owner,item.match_id,now)?.finding) denied();
+      } else if (this.withheld(item) || grantDeadline(this.db,item.intent)<=now || !grant || !allowed(grant,now) || isPaused(this.db,owner)) denied();
+    }
     if (choice==="withdraw" && !(item.choice==="agree" || (item.choice==="pending" && grant?.autoGroup))) stale();
     if (!this.db.prepare(`UPDATE br_intro_choices SET choice=?,revision=revision+1
       WHERE pair=? AND owner=? AND revision=?`).run(choice,id,owner,revision).changes) stale();
@@ -388,6 +454,10 @@ export class Introductions {
       return {status:"unavailable",version:""};
     }
     if(row.room)return {status:"joined",version:"",room:row.room};
+    if (peerFirst(this.db,row.intent) && !this.eligible(owner,matchId,Date.now())?.finding) {
+      if (input) denied();
+      return {status:"unavailable",version:""};
+    }
     const version=digest(row.id,owner,String(row.revision));
     if(input) {
       if (input.version!==version) stale();
@@ -416,6 +486,7 @@ export class Introductions {
     if (!updated.changes) stale();
     if (pause) {
       if (!previous?.paused) prechats(this.store).pauseOwner(owner);
+      this.invalidatePeerApprovals(owner);
       this.db.prepare(`UPDATE br_privacy SET revision=revision+1 WHERE intent IN
         (SELECT id FROM br_intents WHERE owner=? AND status='active')`).run(owner);
       invalidateContactQueue(this.db,owner);
@@ -481,7 +552,7 @@ export class Introductions {
     }
   }
 
-  private project(owner:string):IntroductionView {
+  private project(owner:string,delegated:boolean):IntroductionView {
     const now=Date.now();
     const pause=this.pause(owner);
     const grants=this.grants(owner);
@@ -493,6 +564,9 @@ export class Introductions {
       const actor=this.store.getActorById(r.peer);
       if (!actor || (r.room && !this.db.prepare("SELECT 1 FROM im_members WHERE thread_id=? AND actor_id=?").get(r.room,owner))) continue;
       const g=grants[r.intent];
+      const conversational=peerFirst(this.db,r.intent);
+      const finding=conversational && !r.room ? this.eligible(owner,r.match_id,now,delegated)?.finding : undefined;
+      if (conversational && !r.room && !finding) continue;
       // Older pseudonymous listings never authorize exposing a real profile
       // to the other side or to a delegated client before mutual consent.
       const peerRow=this.db.prepare(`SELECT i.* FROM br_intents i JOIN br_intro_choices c ON c.intent=i.id
@@ -506,14 +580,15 @@ export class Introductions {
         r.choice==="decline"?"declined":r.choice==="withdraw"?"withdrawn":
         r.choice==="agree" || g.autoGroup?"agreed":"ask";
       const messages:IntroductionRecord["messages"]=[];
-      if (this.db.prepare("SELECT 1 FROM br_prechats WHERE id=?").get(r.match_id)) {
+      if (!delegated && this.db.prepare("SELECT 1 FROM br_prechats WHERE id=?").get(r.match_id)) {
         transcripts??=prechats(this.store).request(owner,{kind:"prechat",op:"list"},false).preChats??[];
         const transcript=transcripts.find(t=>t.matchId===r.match_id);
         for (const m of transcript?.messages??[]) messages.push({
           mine:m.mine,agent:m.source==="agent",body:m.text,at:new Date(m.at).toISOString(),
+          ...(conversational && m.messageId?{messageId:m.messageId}:{}),
         });
       }
-      if (this.db.prepare("SELECT 1 FROM br_privacy WHERE intent=?").get(r.intent)) {
+      if (!delegated && !conversational && this.db.prepare("SELECT 1 FROM br_privacy WHERE intent=?").get(r.intent)) {
         // Re-evaluate disclosure and file grants at read time. Never cache
         // the contents of a private grant in group metadata or the transcript.
         try {
@@ -525,7 +600,7 @@ export class Introductions {
         } catch(e) {
           if (!(e instanceof BotCampApiError) || ![403,404,409].includes(e.httpStatus)) throw e;
         }
-      } else if (this.db.prepare("SELECT 1 FROM botrank_negotiations WHERE match_id=?").get(r.match_id)) {
+      } else if (!delegated && !conversational && this.db.prepare("SELECT 1 FROM botrank_negotiations WHERE match_id=?").get(r.match_id)) {
         const view=this.talks.act({actorId:owner,peerId:r.peer,matchId:r.match_id,human:false},{op:"view"});
         for (const round of view.rounds) for (const p of round.proposals) {
           messages.push({mine:round.mine,agent:round.source==="agent",body:p.terms.scope,at:round.at});
@@ -533,7 +608,8 @@ export class Introductions {
       }
       messages.sort((a,b)=>a.at.localeCompare(b.at));
       records.push({id:r.id,matchId:r.match_id,intentId:r.intent,revision:r.revision,state,
-        peer,reason:retired?"原匹配已失效。":r.reason,messages,...(this.withheld(r,now)?{recommendationStopped:true}:{}),
+        peer,reason:retired?"原匹配已失效。":finding?.reason ?? (conversational?"双方已同意认识。":r.reason),
+        ...(finding?{peerDiscovery:finding}:{}),messages,...(this.withheld(r,now)?{recommendationStopped:true}:{}),
         ...(r.deadline!==null?{expiresAt:r.deadline}:{}),...(r.room?{room:r.room,newMatch:rooms.has(r.room)}:{})});
     }
     return {paused:!!pause,grants,records,unreadNewMatches:unread,...(pause?.until_ms?{resumeAt:Number(pause.until_ms)}:{}),
@@ -554,7 +630,7 @@ export class Introductions {
       case "pause": case "resume": this.command(owner,a.clientId,a.op,a.until); break;
       default: denied();
     }
-    const view=this.project(owner);
+    const view=this.project(owner,delegated);
     if ((a.op==="list" || a.op==="advance") && a.intentId!==undefined) {
       const id=clean(a.intentId,128,"意图");
       view.records=view.records.filter(r=>r.intentId===id);
@@ -562,7 +638,8 @@ export class Introductions {
       view.grants=grant && Object.hasOwn(view.grants,id)?{[id]:grant}:{};
     }
     if (delegated) return {cards:[],intents:[],introductionPrompts:view.records
-      .filter(r=>r.state==="ask" && !r.recommendationStopped).map(({id,peer,reason})=>({id,peer,reason}))};
+      .filter(r=>r.state==="ask" && !r.recommendationStopped && (!r.peerDiscovery || r.peerDiscovery.delivered))
+      .map(({id,peer,reason})=>({id,peer,reason}))};
     return {cards:[],intents:[],introductions:view};
   }
 }

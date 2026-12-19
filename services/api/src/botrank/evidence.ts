@@ -5,6 +5,7 @@ import { evidenceChat } from "../privacy.js";
 import { sharedPreview } from "../privacy-files.js";
 import { clean, invalid } from "../circle-rules.js";
 import { currentConditions, statementConditions } from "./condition-sources.js";
+import { visibleDiscovery } from "./peer-discovery.js";
 import { profileConsent } from "./privacy-policy.js";
 import { assertAllowed, hasMatchRoom, resolveMatch } from "./recommend.js";
 import { watchState } from "./watch.js";
@@ -41,6 +42,8 @@ export function recommendationEvidence(store:PlatformStore,owner:string,g:Access
     // Historical access to the conversation is handled independently.
     if(a.kind==="evidence" && hasMatchRoom(db,matchId))unavailable();
   }
+  const discovery=visibleDiscovery(store,mine,peer,matchId,agent);
+  if(discovery===null)unavailable();
   const left=decode(mine),right=decode(peer);
   const identity=!!(left.profileIdentity && right.profileIdentity && profileConsent(db,mine) && profileConsent(db,peer));
   const name=identity || !right.profileIdentity?peer.alias:"对方";
@@ -97,13 +100,20 @@ export function recommendationEvidence(store:PlatformStore,owner:string,g:Access
         label:title,speaker:msg.agent?"agent":"human"},{text,...(image?{image}:{}),...(preview?{preview}:{})});
     }
   }
-  const spoken=currentConditions(store,owner,matchId,agent,g.circle);
+  if(discovery){
+    const {messageId,speaker,text}=discovery;
+    add({kind:"prechat",condition:"discovery",speaker,messageId,label:"查看这条发现的原话",
+      version:digest(matchId,messageId,speaker,text)},{text});
+  }
+  const spoken=discovery?[]:currentConditions(store,owner,matchId,agent,g.circle);
   for(const c of spoken){
     add({kind:c.kind,speaker:c.speaker,condition:c.key,version:c.version,confirmed:c.confirmed,label:c.label,
       ...(c.kind==="prechat"?{messageId:c.messageId}:{round:c.round})},{text:c.text});
   }
   if(sourceId && !source)return {status:"unavailable",sources:[],pending:[],reason:"",favorite:false,delegated:false};
 
+  const watch=watchState(store,owner,matchId,a.kind==="favorite"?{favorite:a.enabled}:undefined,g.circle);
+  if(discovery)return {status:"available",...watch,reason:discovery.reason,pending:discovery.pending,sources,...(source?{source}:{})};
   const experience=(peer.summary+" · "+introduction).match(/(?:^|[，。；、 ·])(?:我|本人)?(?:有|拥有|具备)?([一二三四五六七八九十百两\d]+年(?:的)?[\p{Script=Han}]{1,12}经验)/u)?.[1];
   const work=sources.find(s=>s.kind==="work");
   const editing=/剪辑|剪.{0,8}(视频|宣传片|短片)/u;
@@ -130,7 +140,6 @@ export function recommendationEvidence(store:PlatformStore,owner:string,g:Access
     !(pending.length && (label==="具体合作条件" || (left.role==="demand" && label==="合作意愿"))));
   if(missing.length)pending.push(missing.join("、")+"还需核对");
   if(!pending.length)pending.push("是否愿意合作，还没确认");
-  const watch=watchState(store,owner,matchId,a.kind==="favorite"?{favorite:a.enabled}:undefined,g.circle);
   return {status:"available",...watch,reason,pending,sources,...(source?{source}:{}),
     ...(popular.length>=3?{inference:{sourceIds:popular.slice(0,3),
       text:"三条视频的作品介绍都列出超过 10 万次播放，可能擅长用短视频吸引关注。",unknown:"这些视频实际带来了多少用户。"}}:{})};

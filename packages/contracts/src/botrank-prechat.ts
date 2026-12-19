@@ -1,5 +1,11 @@
-export type PrechatTopic = "schedule" | "budget" | "scope";
+export const peerTopics = ["experiments", "challenges", "discussion"] as const;
+export type PeerTopic = typeof peerTopics[number];
+export const peerLabels: Record<PeerTopic, string> = {
+  experiments: "最近的尝试", challenges: "遇到的难题", discussion: "愿聊的话题",
+};
+export type PrechatTopic = "schedule" | "budget" | "scope" | PeerTopic;
 export interface PrechatGrant {
+  /** Subjects the owner permits asking about. Only facts may be disclosed. */
   topics: PrechatTopic[];
   facts: Partial<Record<PrechatTopic, string>>;
   alternatives?: string[];
