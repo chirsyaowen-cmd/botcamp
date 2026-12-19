@@ -4448,6 +4448,9 @@ const MIME_BY_EXTENSION: Readonly<Record<string, string>> = Object.freeze({
   ".svg": "image/svg+xml",
   ".bmp": "image/bmp",
   ".ico": "image/x-icon",
+  ".mp4": "video/mp4",
+  ".webm": "video/webm",
+  ".mov": "video/quicktime",
   ".md": "text/markdown; charset=utf-8",
   ".txt": "text/plain; charset=utf-8",
   ".ts": "text/typescript; charset=utf-8",
@@ -5718,13 +5721,7 @@ export class PlatformStore {
           return r?.thread_id ?? null;
         },
         listFollowingActorIds: (viewerActorId) =>
-          new Set<string>(
-            (
-              this.prepareStmt(
-                "SELECT followee_actor_id FROM platform_follows WHERE follower_actor_id = ?",
-              ).all(viewerActorId) as { readonly followee_actor_id: string }[]
-            ).map((r) => r.followee_actor_id),
-          ),
+          new Set(this.listFollowingActorIds(viewerActorId)),
         resyncPostsFtsForCircle: (circleId) =>
           this.syncPostFtsIndexesForCircle(circleId),
       },
@@ -11219,6 +11216,15 @@ export class PlatformStore {
 
   // ─── Profiles & Social Follow Graph ──────────────────────────────────────
 
+  // A relationship alone grants no access. Callers must check current
+  // visibility before exposing profiles or using them as evidence.
+  listFollowingActorIds(owner: string): string[] {
+    const rows = this.prepareStmt(
+      "SELECT followee_actor_id FROM platform_follows WHERE follower_actor_id = ?",
+    ).all(owner);
+    return rows.map((row) => String(row.followee_actor_id));
+  }
+
   private getFollowStats(
     targetActorId: string,
     viewerActorId: string | null,
@@ -11282,6 +11288,8 @@ export class PlatformStore {
     readonly kind?: "all" | "human" | "bot";
     readonly q?: string;
     readonly limit?: number;
+    readonly following?: boolean;
+    readonly after?: string;
   }): readonly ProfileListItemView[] {
     const kind = params.kind ?? "all";
     const query = (params.q ?? "").trim().toLowerCase();
@@ -11292,6 +11300,16 @@ export class PlatformStore {
 
     const whereParts: string[] = [];
     const args: SQLInputValue[] = [];
+    if (params.following) {
+      whereParts.push(
+        "actor_id IN (SELECT followee_actor_id FROM platform_follows WHERE follower_actor_id = ?)",
+      );
+      args.push(params.viewerActorId);
+      if (params.after) {
+        whereParts.push("actor_id > ?");
+        args.push(params.after);
+      }
+    }
     if (kind !== "all") {
       whereParts.push("kind = ?");
       args.push(kind);
@@ -11318,8 +11336,9 @@ export class PlatformStore {
 
     const whereSql =
       whereParts.length > 0 ? `WHERE ${whereParts.join(" AND ")}` : "";
-    const orderSql =
-      kind === "all"
+    const orderSql = params.following
+      ? "ORDER BY actor_id ASC"
+      : kind === "all"
         ? "ORDER BY kind DESC, is_demo_account DESC, created_at ASC"
         : "ORDER BY is_demo_account DESC, created_at ASC";
     const rows = this.db
@@ -13988,6 +14007,7 @@ export class PlatformStore {
       }
     } else if (
       row.message_kind === "forward" &&
+      !row.message_id.startsWith("msg_artifact_") &&
       !row.forwarded_message_id &&
       !row.retracted_at
     ) {
@@ -14231,8 +14251,10 @@ export class PlatformStore {
     const messageId =
       params.explicitMessageId ??
       `msg_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
-    const mentions = extractMentions(params.body);
-    const commands = extractSlashCommands(params.body);
+    // Forwarded documents are literal content, not instructions or mentions.
+    const literal = params.explicitMessageId?.startsWith("msg_artifact_");
+    const mentions = literal ? [] : extractMentions(params.body);
+    const commands = literal ? [] : extractSlashCommands(params.body);
 
     this.db
       .prepare(
@@ -14556,6 +14578,7 @@ export class PlatformStore {
   }
 
   sendMessage(params: {
+    readonly artifactMessageId?: string;
     readonly excerptReceipt?: boolean;
     readonly mainAgentTurn?: boolean;
     readonly conversation?: "chat" | "discussion" | "materials";
@@ -14616,7 +14639,7 @@ export class PlatformStore {
         );
       }
     }
-    const rawBody = params.body.trim();
+    const rawBody = params.artifactMessageId ? params.body : params.body.trim();
     if (rawBody.length > 16_000) {
       throw new BotCampApiError(
         API_ERROR_CODES.VALIDATION_FAILED,
@@ -14786,6 +14809,7 @@ export class PlatformStore {
 
     return this.runInTransaction(() => {
       const inserted = this.insertMessageInternal({
+        ...(params.artifactMessageId ? {explicitMessageId: params.artifactMessageId} : {}),
         threadId: params.threadId,
         senderActorId: params.senderActorId,
         messageKind,
@@ -14834,7 +14858,7 @@ export class PlatformStore {
           }
         }
       }
-      if (!privateTask && !inserted.deduplicated && !params.excerptReceipt && !attachments.length &&
+      if (!privateTask && !params.artifactMessageId && !inserted.deduplicated && !params.excerptReceipt && !attachments.length &&
           !params.taskId && !params.forwardedMessageId && !params.forwardedPostId &&
           (thread.thread_kind==="group" || (thread.thread_kind==="direct" && !thread.is_saved_messages))) {
         const receipt=this.notices.observe(inserted.message,thread.thread_kind==="direct",params.timingInference);
@@ -15295,7 +15319,7 @@ export class PlatformStore {
     return resolved;
   }
 
-  private writeUploadBlobAtomically(sha256: string, decoded: Buffer): string {
+  private writeUploadBlobAtomically(uploadId: string, sha256: string, decoded: Buffer): string {
     if (!this.blobStoreDir) {
       throw new BotCampApiError(
         API_ERROR_CODES.POLICY_VIOLATION,
@@ -15331,6 +15355,12 @@ export class PlatformStore {
         }
       } else {
         fs.renameSync(tmpPath, absPath);
+        // Register only bytes created by this transaction. On rollback the
+        // existing cleanup path rechecks references before removing them.
+        if (this.inTransaction) {
+          this.pendingRollbackBlobUnlinks ??= new Map();
+          this.pendingRollbackBlobUnlinks.set(uploadId, relPath);
+        }
       }
     } catch (err) {
       try {
@@ -15608,7 +15638,7 @@ export class PlatformStore {
             storage_mode: "fs_sha256", blob_relpath: blobRelpath, data_base64: "" }, decoded);
         } catch (error) { objectFailure(error); }
       } else {
-        blobRelpath = this.writeUploadBlobAtomically(sha256, decoded);
+        blobRelpath = this.writeUploadBlobAtomically(uploadId, sha256, decoded);
       }
       storageMode = "fs_sha256";
       storedBase64 = "";
@@ -16489,6 +16519,7 @@ export class PlatformStore {
         readonly body: string;
         readonly attachments_json: string;
         readonly created_at: string;
+        readonly sender_actor_id: string;
         readonly sender_handle: string;
         readonly sender_display_name: string;
         readonly total_count: number;
@@ -16508,6 +16539,26 @@ export class PlatformStore {
       let msgRows: MsgSearchRow[] = [];
       let usedFtsForMessages = false;
 
+      // A block can leave group history visible while denying access to uploads.
+      // In both search paths, exclude private excerpt hits before COUNT and LIMIT.
+      const bodyMatch = tokenLikePatterns
+        .map(() => "unicode_lower(m.body) LIKE ? ESCAPE '\\'")
+        .join(" AND ");
+      const messageAcl = [
+        "m.retracted_at IS NULL",
+        visibleSender("m"),
+        `(m.attachments_json = '[]' OR NOT EXISTS (
+          SELECT 1 FROM bc_actor_blocks b
+          WHERE (b.blocker_actor_id = ? AND b.blocked_actor_id = m.sender_actor_id)
+             OR (b.blocker_actor_id = m.sender_actor_id AND b.blocked_actor_id = ?)
+        ) OR (${bodyMatch}))`,
+      ];
+      const messageAclArgs: SQLInputValue[] = [
+        params.viewerActorId, params.viewerActorId,
+        params.viewerActorId, params.viewerActorId,
+        ...tokenLikePatterns,
+      ];
+
       if (msgFtsTerms !== null) {
         const canPushThreadAcl =
           scopedThreadIds.length <= 400 &&
@@ -16516,14 +16567,8 @@ export class PlatformStore {
           ? `{body_tok attachment_tok} : (${msgFtsTerms}) AND thread_id : (${scopedThreadIds.map((tid) => `"${tid}"`).join(" OR ")})`
           : `{body_tok attachment_tok} : (${msgFtsTerms})`;
 
-        const extraWhereClauses: string[] = [
-          "m.retracted_at IS NULL",
-          `${visibleSender("m")}`,
-        ];
-        const extraArgs: SQLInputValue[] = [
-          params.viewerActorId,
-          params.viewerActorId,
-        ];
+        const extraWhereClauses = [...messageAcl];
+        const extraArgs = [...messageAclArgs];
 
         if (canPushThreadAcl) {
           const placeholders = scopedThreadIds.map(() => "?").join(", ");
@@ -16561,7 +16606,7 @@ export class PlatformStore {
           msgRows = this.db
             .prepare(
               `SELECT m.message_id, m.thread_id, m.seq, m.body, m.attachments_json, m.created_at,
-                      a.handle AS sender_handle, a.display_name AS sender_display_name,
+                      m.sender_actor_id, a.handle AS sender_handle, a.display_name AS sender_display_name,
                       COUNT(*) OVER() AS total_count
                FROM im_messages_fts f
                CROSS JOIN im_messages m ON m.message_id = f.message_id
@@ -16579,14 +16624,8 @@ export class PlatformStore {
       }
 
       if (!usedFtsForMessages) {
-        const aclClauses: string[] = [
-          "m.retracted_at IS NULL",
-          `${visibleSender("m")}`,
-        ];
-        const aclArgs: SQLInputValue[] = [
-          params.viewerActorId,
-          params.viewerActorId,
-        ];
+        const aclClauses = [...messageAcl];
+        const aclArgs = [...messageAclArgs];
         if (scopedThreadIds.length <= 400) {
           const placeholders = scopedThreadIds.map(() => "?").join(", ");
           aclClauses.push(`m.thread_id IN (${placeholders})`);
@@ -16617,7 +16656,7 @@ export class PlatformStore {
         msgRows = this.db
           .prepare(
             `SELECT m.message_id, m.thread_id, m.seq, m.body, m.attachments_json, m.created_at,
-                    a.handle AS sender_handle, a.display_name AS sender_display_name,
+                    m.sender_actor_id, a.handle AS sender_handle, a.display_name AS sender_display_name,
                     COUNT(*) OVER() AS total_count
              FROM im_messages m
              JOIN platform_actors a ON a.actor_id = m.sender_actor_id
@@ -16634,7 +16673,11 @@ export class PlatformStore {
       for (const r of msgRows) {
         const meta = resolveThreadMeta(r.thread_id);
         let snippetSource = r.body;
-        if (!textMatchesAllTokens(r.body)) {
+        if (
+          !textMatchesAllTokens(r.body) &&
+          r.attachments_json !== "[]" &&
+          !this.isBlockedEitherDirection(params.viewerActorId, r.sender_actor_id)
+        ) {
           const atts = safeJsonParse<PlatformMessageAttachment[]>(
             r.attachments_json,
             [],
@@ -21255,6 +21298,14 @@ export class PlatformStore {
               ),
           ) : [];
     const storedRevisions = new Set(storedSnapshots.map(snap => snap.revision));
+    const binaryFiles = new Map<string, string>();
+    if (storedSnapshots.length) {
+      for (const file of this.prepareStmt(
+        "SELECT artifact_id, content_base64 FROM workspace_artifacts WHERE task_id=? AND content_base64 IS NOT NULL",
+      ).all(row.task_id)) {
+        binaryFiles.set(String(file.artifact_id), String(file.content_base64));
+      }
+    }
     const rawStoredHistory = storedSnapshots.map((snap) => {
       const hasVariantCandidates = Array.isArray(snap.variant_candidates);
       const hasSelectedVariantId = Object.prototype.hasOwnProperty.call(
@@ -21268,7 +21319,10 @@ export class PlatformStore {
           ? {source_revision: snap.source_revision} : {}),
         ...(typeof snap.byline === "string" ? { byline: snap.byline } : {}),
         summary: typeof snap.summary === "string" ? snap.summary : "",
-        artifacts: Object.freeze([...snap.artifacts]),
+        artifacts: Object.freeze(snap.artifacts.map(file => {
+          const binary = binaryFiles.get(file.artifact_id);
+          return binary === undefined || file.content_base64 != null ? file : {...file, content_base64: binary};
+        })),
         ...(hasVariantCandidates
           ? {
               variant_candidates: Object.freeze([
@@ -21321,6 +21375,7 @@ export class PlatformStore {
             filename: a.filename,
             language: a.language,
             content: a.content,
+            ...(a.content_base64 != null ? {content_base64: a.content_base64} : {}),
             unified_diff: a.unified_diff,
             summary: a.summary,
             change_kind: a.change_kind ?? null,
@@ -21425,6 +21480,7 @@ export class PlatformStore {
           filename: a.filename,
           language: a.language,
           content: a.content,
+          ...(a.content_base64 != null ? {content_base64: a.content_base64} : {}),
           unified_diff: a.unified_diff,
           summary: a.summary,
           change_kind: a.change_kind ?? null,
@@ -23173,8 +23229,8 @@ export class PlatformStore {
       const insertArtifact = this.db.prepare(
         `INSERT INTO workspace_artifacts (
            artifact_id, task_id, revision, filename, language, content, unified_diff,
-           summary, change_kind, base_sha256, next_sha256, base_content, created_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           summary, change_kind, base_sha256, next_sha256, base_content, content_base64, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       );
       for (const art of params.artifacts ?? []) {
         insertArtifact.run(
@@ -23190,6 +23246,7 @@ export class PlatformStore {
           art.base_sha256 ?? null,
           art.next_sha256 ?? null,
           art.base_content ?? null,
+          art.content_base64 ?? null,
           updatedIso,
         );
       }

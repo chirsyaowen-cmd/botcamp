@@ -155,6 +155,35 @@ it("excludes a paused friend from current private suggestions without removing t
   expect(await ask()).toContain("@willow");
 });
 
+it("keeps a followed contact's private eligibility separate from active listings and feedback on one match", async () => {
+  const {turn,owner,peer,film,talk,names}=await scenario();
+  await owner.post("profiles/willow/follow",{});
+  await peer.post("portfolio/"+peer.id,{revision:0,career:"设计师",hidden:[],works:[],face:1});
+  const ask=()=>turn("帮我找一位设计师").then(t=>t.body);
+  expect(await ask()).toContain("@willow");
+  const card=(await owner.rank({kind:"list",intentId:film.intentId})).cards.find(c=>c.alias==="阿柳");
+  expect(card).toBeDefined();
+  const skip = await owner.rank({kind:"feedbackSet",scope:"opportunity",recommendationId:card?.recommendationId,requestId:randomUUID()});
+  expect(skip.feedbackReceipt).toMatchObject({scope:"opportunity",active:true});
+  expect(await names(film)).toEqual(["小桃"]);
+  expect(await names(talk)).toEqual(["小桃","阿柳"]);
+  expect(await ask()).toContain("@willow");
+  await turn("以后别再推荐阿柳");
+  expect(await names(talk)).toEqual(["小桃"]);
+  expect(await ask()).not.toContain("@willow");
+  await turn("恢复对阿柳的全部需求推荐");
+  expect(await names(film)).toEqual(["小桃"]);
+  expect(await ask()).toContain("@willow");
+  await owner.post("profiles/willow/unfollow",{});
+  expect(await ask()).not.toContain("@willow");
+  expect(await names(talk)).toEqual(["小桃","阿柳"]);
+  await owner.post("profiles/willow/follow",{});
+  for (const item of (await peer.rank({kind:"list"})).intents)
+    await peer.rank({kind:"withdraw",intentId:item.intentId,confirmed:true});
+  expect(await names(talk)).toEqual(["小桃"]);
+  expect(await ask()).toContain("@willow");
+});
+
 it("binds a private instruction to a still-authorized recommendation across refreshes and retries", async () => {
   const {owner,peer,other,store,main_id,path,names,turn,film,talk,rules} = await scenario(true);
   const card = film.cards.find(c => c.peer?.id === peer.id);

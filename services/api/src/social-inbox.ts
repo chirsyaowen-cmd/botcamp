@@ -134,7 +134,7 @@ export class SocialInbox {
 
   // All message writers, including post forwards, check after idempotency lookup
   // and before insertion in the same write transaction as a competing decline.
-  checkDirect(room:string, actor:string, operation:"message"|"task"="message") {
+  checkDirect(room:string, actor:string, operation:"message"|"task"|"artifact"="message") {
     if (!this.active) return;
     const pair=this.directPair(room);
     if (!pair) return;
@@ -142,6 +142,7 @@ export class SocialInbox {
     if (state.status==="blocked") denied();
     if (state.status==="declined") denied("私聊邀请已结束，无法继续发消息。");
     if (state.status==="open") return;
+    if (operation==="artifact") denied("请先完成私聊邀请，再转发成果。");
     if (!pair.includes(actor) || operation==="task") denied("请在自己的助手会话中安排任务。");
     if (state.status==="pending" && state.sender===actor) denied("邀请已发送，等待对方回复。");
   }

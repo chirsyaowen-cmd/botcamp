@@ -1,4 +1,5 @@
 import { containsOtherSpeaker, maskMemoryText } from "./memory-import.js";
+import { contactQuestion, type ContactSuggestion } from "./contact-suggestions.js";
 import type { PersonalEntry, PersonalMemory } from "./personal-agent.js";
 
 export const preferenceSource = "主 Agent 私聊";
@@ -8,6 +9,7 @@ export type PreferenceResult = {
   item?: PersonalMemory;
   previous?: PersonalEntry;
   revision?: string;
+  suggestions?: ContactSuggestion[];
 };
 
 const partner = /合作偏好|和谁合作|合作伙伴|搭档|合伙人|设计师|工程师|开发者|创业经历|[和跟与].{1,36}(?:合作|共事|搭档)/u;
@@ -57,7 +59,12 @@ export function preferencePlan(input:string, items:PersonalMemory[]):PreferenceP
   const value=statement.exec(text)?.[1];
   if (value && (maskMemoryText(text)?.count!==0 || /密码|密钥|口令|验证码|身份证|银行卡/u.test(text)))
     return {status:"blocked",body:"这条消息可能包含联系方式或凭证，我没有保存。请去掉这些信息再说。"};
-  if (/^(?:请|能否|可以|能不能|能)?(?:帮我看看|帮我|给我|为我)?(?:推荐|找找|找)(?:一下)?(?:几个|一[位个些]|位|个)?(?:合适的?|适合我的|我的)?(?:合作伙伴|合伙人|搭档|设计师|伙伴)[吗吧呢？?。！!]*$/u.test(text)) {
+  const question=contactQuestion(text);
+  if (question) {
+    // A concrete role describes this search only, even when a different
+    // partner preference was saved previously.
+    if (!/^(?:合作伙伴|合伙人|搭档|伙伴)$/u.test(question))
+      return {status:"answer",recommend:true,criteria:question,body:""};
     const partners=preferences.filter(i=>topic(i.text)==="partner");
     const pref=partners.find(i=>!negative.test(i.text))??partners[0];
     return {status:"answer",recommend:true,...(pref && !partners.some(i=>negative.test(i.text))?{criteria:pref.text}:{}),body:pref ?

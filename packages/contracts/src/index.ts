@@ -12,6 +12,7 @@ export * from "./a2a.js";
 export * from "./selected-message.js";
 export * from "./visitor-questions.js";
 export * from "./confirmed-post.js";
+export * from "./forward-artifact.js";
 
 export type PackageLayer = "app" | "service" | "package";
 
@@ -58,6 +59,7 @@ export * from "./botrank.js";
 export * from "./introductions.js";
 export * from "./personal-agent.js";
 export * from "./private-preference.js";
+export * from "./contact-suggestions.js";
 export * from "./recommendation-feedback-turn.js";
 export * from "./review-consent.js";
 export * from "./memory-import.js";

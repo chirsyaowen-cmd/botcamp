@@ -1,4 +1,4 @@
-import { preferencePlan, type PersonalAction, type PersonalView, type PreferenceResult } from "@botcamp/contracts";
+import { contactAnswer, preferencePlan, suggestContacts, type ContactEvidence, type PersonalAction, type PersonalView, type PreferenceResult } from "@botcamp/contracts";
 import { invalid } from "../circle-rules.js";
 import { memberProfile } from "../member-profile.js";
 import type { PlatformStore } from "../platform-store.js";
@@ -10,29 +10,21 @@ import { atomic, denied, digest, lockPersonalOwner, stale } from "./store.js";
 
 type Confirmation = Extract<PersonalAction,{kind:"confirm-preference"}>;
 
-// Only already accepted, unblocked human contacts and the profile fields
-// visible to the requester. No intent, search broadcast or IM is created.
-function candidates(store:PlatformStore, owner:string, criteria:string) {
-  if (!store.inbox.enabled) return "";
-  const terms = ["创业","设计师","开发者","工程师","产品经理"].filter(t=>criteria.includes(t));
-  if (!terms.length) return "";
-  const names:string[]=[];
+// The follow graph is a discovery source only. It grants no access to
+// hidden fields, private work, conversations or confirmed matching.
+function* candidates(store:PlatformStore, owner:string, criteria:string):Generator<ContactEvidence> {
+  const ids = new Set([...store.inbox.friendIds(owner), ...store.listFollowingActorIds(owner)]);
   const suppressed = suppressionFilter(store.getDatabaseHandle(), owner, Date.now());
   const direction = explicitDirection(criteria)?.key;
-  for (const id of store.inbox.friendIds(owner)) {
-    if (suppressed(id,direction)) continue;
+  for (const id of ids) {
+    if (id===owner || suppressed(id,direction) || store.isBlockedEitherDirection(owner,id)) continue;
     const actor=store.getActorById(id);
     if (actor?.kind!=="human") continue;
     const profile=memberProfile(store,owner,id);
-    const {career,doing}:Record<string,unknown>=profile;
-    const visible=[actor.bio,career,doing,...profile.works.map(w=>w.summary)]
-      .filter(Boolean).join("\n");
-    if (terms.every(t=>visible.includes(t)) && !/没有创业|未创业|无创业|不是设计师/u.test(visible))
-      names.push(actor.display_name+"（@"+actor.handle+"）");
-    if (names.length===3) break;
+    const value=(field:string)=>String((profile as Record<string,unknown>)[field]??"");
+    yield {id,name:actor.display_name,handle:actor.handle,role:actor.role_title,bio:actor.bio,
+      career:value("career"),doing:value("doing"),experience:value("experience"),works:profile.works};
   }
-  return names.length ? "可以先看看"+names.join("、")+"，他们的可见资料提到了"+terms.join("和")+"。"
-    : "现有联系人的可见资料里，还没找到同时符合这些条件的人。";
 }
 
 export function preferenceTurn(store:PlatformStore,index:BotRankIndex,owner:string,
@@ -70,8 +62,11 @@ export function preferenceTurn(store:PlatformStore,index:BotRankIndex,owner:stri
     } else if (status==="confirmation") return {...view,preference:{status,body,revision}};
     if (!change) {
       if (target && status==="unchanged") record(target.id,target.version,false);
-      const extra=recommend && plan.criteria ? candidates(store,owner,plan.criteria) : "";
-      return {...view,preference:{status,body:body+extra}};
+      if (recommend && plan.criteria) {
+        const suggestions=suggestContacts(plan.criteria,candidates(store,owner,plan.criteria));
+        return {...view,preference:{status,body:body+contactAnswer(suggestions),suggestions}};
+      }
+      return {...view,preference:{status,body}};
     }
     const next=read(target ? {kind:"replace",id:target.id,version:target.version,item:change,confirmed:true}
       : {kind:"save",items:[change],confirmed:true});

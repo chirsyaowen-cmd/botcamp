@@ -3,10 +3,10 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { redactSensitiveDiagnostics } from "@botcamp/agent-adapter";
 import {
-  introductionCommand, isRecommendationFeedbackTurn, preferencePlan, importMemory, reviewMemory, personalPrompt, parsePersonalSummary, collaborationEndpoint, draftComparisonEndpoint, scheduleRunEndpoint, isConfirmedPost, type ConfirmedPostInput,
+  introductionCommand, isRecommendationFeedbackTurn, preferencePlan, importMemory, reviewMemory, personalPrompt, parsePersonalSummary, collaborationEndpoint, draftComparisonEndpoint, scheduleRunEndpoint, isForwardArtifact, isConfirmedPost, type ConfirmedPostInput,
   isSyncWriteKey, previewMemorySupplement, previewMemorySync, syncInboxReceipt, syncInboxRequest, syncTemplate,
   personalKinds, memorySyncStatementLimit, memorySyncPacketLimit, memorySyncItemLimit,
-  matchesCollaborationRecord, isMessageSelection, readSelectedMessage,
+  matchesCollaborationRecord, contactAnswer, type PreferenceResult, isMessageSelection, readSelectedMessage,
   collaborationMcpStatus, regionProjectStatus, type RegionHome, type RegionAction,
 } from "@botcamp/contracts";
 import type {
@@ -18,6 +18,7 @@ import type {
   DelegatedPrivacyAction,
   DelegatedCollaborationRecord,
   DelegatedRecordSelection,
+  ForwardArtifactInput,
   DelegatedTimelineAction,
   DelegatedVisitorQuestions,
   VisitorQuestionPage,
@@ -207,6 +208,8 @@ const personalTools: readonly ReverseMcpToolDescriptor[] = Object.freeze([
   {name:"personal.review",description:"Compare a draft to an optional supplied excerpt locally. Returns evidence and questions for the owner. Never grants consent.",
     inputSchema:{type:"object",additionalProperties:false,required:["draft"],
       properties:{draft:{type:"string",maxLength:800},original:{type:"string",maxLength:8000}}}},
+  {name:"personal.forward_receipt",description:"Check the receipt of one owner-sent delivery. Cannot send, confirm or read the artifact.",
+    inputSchema:{type:"object",additionalProperties:false,properties:{}}},
   {name:"personal.publish_confirmed",description:"Submit the single square post already approved by the owner. Cannot select or change content.",
     inputSchema:{type:"object",additionalProperties:false,properties:{}}},
   {name:"personal.compare_drafts",description:"Read and compare only the two draft versions selected by the owner.",
@@ -891,6 +894,7 @@ class CollaborationTools {
   constructor(options: BridgeOptions, scope: CollaborationMcpScope, token: string) {
     const feedback = structuredClone(scope.personal?.recommendationFeedback);
     const selection = recordSelection(scope.personal?.collaborationRecords);
+    const receipt = scope.personal?.forwardReceipt;
     const questions = questionSelection(scope.personal?.visitorQuestions);
     const invitation = scope.personal?.directInvitation?.thread_id;
     this.#scope = {
@@ -898,6 +902,8 @@ class CollaborationTools {
       personal: {
         ...(feedback && ["feedbackList", "feedbackSet", "feedbackRestore"].includes(feedback.kind)
           ? {recommendationFeedback: feedback} : {}),
+        ...(receipt && typeof receipt.main_id === "string" && receipt.main_id && isForwardArtifact(receipt.delivery)
+          ? {forwardReceipt: {main_id: receipt.main_id, delivery: structuredClone(receipt.delivery)}} : {}),
         ...(isConfirmedPost(scope.personal?.confirmedPost) ? {confirmedPost: structuredClone(scope.personal.confirmedPost)} : {}),
         ...(scope.personal?.compareDrafts ? {compareDrafts: {...scope.personal.compareDrafts}} : {}),
         ...(scope.personal?.specialistTurn ? {specialistTurn: {...scope.personal.specialistTurn}} : {}),
@@ -940,6 +946,7 @@ class CollaborationTools {
 
   // Resolve the session on every request. Never forward caller-supplied action objects.
   async #request(path: string, message?: {action:"delegated";id:string;client_id:string;text:string} | ConfirmedPostInput | {kind:"status"} | NonNullable<CollaborationMcpScope["personal"]>["mainTurn"] | Extract<V55Action, { kind: "message" }> | RegionAction | RankAction |
+    (ForwardArtifactInput & {main_id:string}) |
     {action:"direct_status";thread_id:string} |
     DelegatedPrivacyAction | DelegatedTimelineAction | DelegatedRecordSelection |
     (DelegatedVisitorQuestions & {action:"read"; offset:number}) | Extract<CircleHubAction, { kind: "view" | "suggest" }>) {
@@ -989,6 +996,7 @@ class CollaborationTools {
       t.name === "personal.collaboration_records" ? !!personal?.collaborationRecords :
       t.name === "personal.recommendation_feedback" ? !!personal?.recommendationFeedback :
       t.name === "personal.specialist_turn" ? !!personal?.specialistTurn :
+      t.name === "personal.forward_receipt" ? !!personal?.forwardReceipt :
       t.name === "personal.publish_confirmed" ? !!personal?.confirmedPost :
       t.name === "personal.read_message" ? !!personal?.selectedMessage :
       t.name === "personal.schedule_run" ? !!personal?.scheduleRun :
@@ -1199,6 +1207,16 @@ class CollaborationTools {
         } else throw humanOnly();
         return done(await this.#request("/v1/platform/privacy/assistant", action) as Record<string, unknown>);
       }
+      if (tool_name === "personal.forward_receipt") {
+        const receipt = this.#scope.personal?.forwardReceipt;
+        if (!receipt) throw humanOnly();
+        const {main_id, delivery} = receipt;
+        const result = await this.#request("/v1/platform/im/forward-artifact/assistant", {...delivery, main_id}) as
+          {message_id?:string; thread_id?:string; deduplicated?:boolean};
+        if (!result || typeof result.message_id !== "string" || result.thread_id !== delivery.thread_id ||
+            result.deduplicated !== true) throw humanOnly();
+        return done({thread_id: result.thread_id, message_id: result.message_id, deduplicated:true});
+      }
       if (tool_name === "personal.publish_confirmed") {
         const approved = this.#scope.personal?.confirmedPost;
         if (!approved) throw humanOnly();
@@ -1305,6 +1323,24 @@ class CollaborationTools {
         const turn = this.#scope.personal?.mainTurn;
         if (!turn) throw humanOnly();
         const {main_id, client_message_id, body, task_title, task_thread_id} = turn;
+        // Exact role lookup only. The host pins the question and grants
+        // suggestions separately from the right to send a normal turn.
+        if (turn.allowContactSuggestions === true) {
+          const plan=preferencePlan(body,[]);
+          if (!plan?.recommend || !plan.criteria || isRecommendationFeedbackTurn(body) || introductionCommand(body) ||
+              Object.keys(turn).some(key=>!["main_id","client_message_id","body","allowContactSuggestions"].includes(key)))
+            throw humanOnly();
+          const result=await this.#request("/v1/platform/im/main-agent/turn",{main_id,client_message_id,body}) as
+            {preference?:PreferenceResult};
+          const pref=result?.preference;
+          if (pref?.status!=="answer" || !Array.isArray(pref.suggestions) || pref.suggestions.length>3) throw humanOnly();
+          const suggestions=pref.suggestions.map(({name,handle,evidence})=>{
+            if (typeof name!=="string" || typeof handle!=="string" || !Array.isArray(evidence) ||
+                !evidence.every(e=>typeof e==="string")) throw humanOnly();
+            return {name,handle,evidence};
+          });
+          return done({status:"final",body:contactAnswer(suggestions),suggestions});
+        }
         // A delegated message cannot authorize changes to private settings.
         if (!task_title && !task_thread_id &&
             (preferencePlan(body,[]) || introductionCommand(body) || isRecommendationFeedbackTurn(body))) throw humanOnly();

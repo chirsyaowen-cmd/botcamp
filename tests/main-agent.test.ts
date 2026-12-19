@@ -1,5 +1,6 @@
 import { preferencePlan, type PersonalView, type PreferenceResult, type ReviewConsent } from "../packages/contracts/src/index.js";
 import { once } from "node:events";
+import { randomUUID } from "node:crypto";
 import { runCollabCli } from "../services/api/src/cli.js";
 import { LocalReverseMcpBridge } from "../apps/runner/src/a2a-mcp-bridge.js";
 import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -1337,4 +1338,90 @@ it("binds preparation estimates to the selected local assistant and ignores stal
   await post("这次提前一小时","explicit");
   store.completeRunnerJob({jobId:next.job_id,leaseEpoch:next.lease_epoch,assistantText:answer});
   expect((await post("查看提醒安排","final")).body).toContain("10:00 提醒");
+});
+
+it("ranks friends and followed humans together on request, with narrowly delegated read access", async()=>{
+  const {client,store,mine,peer,writer,inputs,path}=await setup();
+  const owner=mine.actor.actor_id, id=peer.actor.actor_id;
+  store.inbox.enable();
+  const query={main_id:writer.actor_id,client_message_id:"contact-query",body:"为新项目找一位视觉设计师"};
+  const ask=()=>client<{body:string;preference:PreferenceResult}>("im/main-agent/turn",query);
+  const profile=async(revision:number,hidden:string[],shared=false)=>{
+    const result=await gateway.dispatch({method:"POST",path:"/v1/platform/portfolio/"+id,
+      headers:{authorization:"Bearer "+peer.session_token},
+      body:{revision,career:"视觉设计师",experience:"有创业经历",seek:"前端开发者",hidden,
+        works:[{id:"sample-cover",title:"视觉设计",summary:"项目封面",shared}],face:0}});
+    expect(result.status).toBe(200);
+  };
+  await profile(0,["career"]);
+  const follow=()=>client("profiles/"+peer.actor.handle+"/follow",{});
+  const unfollow=()=>client("profiles/"+peer.actor.handle+"/unfollow",{});
+  await follow();
+  expect(store.inbox.friendIds(owner)).toEqual([]);
+  expect((await ask()).preference.suggestions).toEqual([]);
+  await profile(1,["career"],true);
+  expect((await ask()).body).toContain("公开作品");
+  await profile(2,[]);
+  const first=await ask();
+  expect(first.preference.suggestions).toEqual([{name:peer.actor.display_name,handle:peer.actor.handle,
+    evidence:["工作经历提到视觉设计师"]}]);
+  expect(first.body).not.toMatch(/创业|项目封面/u);
+  expect((await client<PersonalView>("personal-agent",{kind:"list"})).items).toEqual([]);
+  expect((await client<{messages:unknown[]}>(path)).messages).toEqual([]);
+  expect(inputs).toEqual([]);
+  expect(store.getDatabaseHandle().prepare("SELECT 1 FROM br_intents WHERE owner=?").get(owner)).toBeUndefined();
+  expect(store.listThreadsForActor(id).some(t=>t.peer_actor?.actor_id===owner)).toBe(false);
+  await unfollow();
+  expect((await ask()).preference.suggestions).toEqual([]);
+  // Four earlier friends share the same name. A stronger candidate from
+  // another source must still compete before the three-result limit.
+  for(const handle of ["south","east","west","north"]) {
+    const other=store.registerHumanAccount({handle,display_name:peer.actor.display_name,password:randomUUID()});
+    const actor=other.actor.actor_id;
+    store.updateMyProfile(actor,{bio:"有视觉设计经验"});
+    store.inboxAction(owner,{action:"request",actor_id:actor});
+    store.inboxAction(actor,{action:"accept",actor_id:owner});
+  }
+  await follow();
+  const ranked=await ask();
+  expect(ranked.preference.suggestions).toHaveLength(3);
+  expect(ranked.preference.suggestions?.[0]).toEqual(first.preference.suggestions?.[0]);
+  expect(new Set(ranked.preference.suggestions?.map(s=>s.handle)).size).toBe(3);
+  store.inboxAction(owner,{action:"request",actor_id:id});
+  store.inboxAction(id,{action:"accept",actor_id:owner});
+  expect(await ask()).toEqual(ranked);
+  await unfollow();
+  expect(await ask()).toEqual(ranked);
+  await follow();
+  const server=gateway.createNodeHttpServer();
+  server.listen(0,"127.0.0.1");
+  await once(server,"listening");
+  try {
+    const address=server.address();
+    if (!address || typeof address==="string")throw Error();
+    const apiUrl="http://127.0.0.1:"+address.port;
+    const cli=()=>runCollabCli(["main","--api-url",apiUrl,"--token",mine.session_token,"--json",JSON.stringify(query)]);
+    const mcp=(body=query.body,allow=true,args:object={})=>{
+      const bridge=new LocalReverseMcpBridge({apiUrl,collaboration:{sessionToken:mine.session_token,projectIds:[],
+        personal:{mainTurn:{...query,body,...(allow?{allowContactSuggestions:true as const}:{})}}}});
+      return bridge.handleMcpJsonRpcMessage({jsonrpc:"2.0",id:1,method:"tools/call",
+        params:{name:"personal.main_turn",arguments:args}});
+    };
+    expect(await cli()).toMatchObject({ok:true,data:ranked});
+    expect(await mcp()).toMatchObject({result:{structuredContent:{body:ranked.body,suggestions:ranked.preference.suggestions}}});
+    expect(await mcp(query.body,false)).toHaveProperty("error");
+    expect(await mcp(query.body,true,{body:"推荐开发者"})).toHaveProperty("error");
+    expect(await mcp("我喜欢和设计师合作")).toHaveProperty("error");
+    expect(await mcp("请推荐合作伙伴")).toHaveProperty("error");
+    expect((await client<PersonalView>("personal-agent",{kind:"list"})).items).toEqual([]);
+    await client("blocks",{blocked_actor_id:id},201);
+    const updated=await ask();
+    expect(updated.body).not.toContain("@"+peer.actor.handle);
+    expect(await cli()).toMatchObject({ok:true,data:updated});
+    expect(await mcp()).toMatchObject({result:{structuredContent:{body:updated.body,suggestions:updated.preference.suggestions}}});
+    await client("auth/logout",{});
+    await client("im/main-agent/turn",query,401);
+    expect(await mcp()).toHaveProperty("error");
+    expect(await cli()).toMatchObject({ok:false});
+  } finally {server.closeAllConnections();server.close();}
 });

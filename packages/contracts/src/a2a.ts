@@ -1,5 +1,6 @@
 import type { MessageSelection } from "./selected-message.js";
 import type { RecommendationFeedbackAction } from "./botrank.js";
+import type { ForwardArtifactInput } from "./forward-artifact.js";
 import type { ConfirmedPostInput } from "./confirmed-post.js";
 import type { DraftSource } from "./draft-activity.js";
 import type { DelegatedVisitorQuestions } from "./visitor-questions.js";
@@ -364,6 +365,7 @@ export type ReverseMcpToolName =
   | "personal.file_preview"
   | "personal.share_public_work"
   | "personal.compare_drafts"
+  | "personal.forward_receipt"
   | "personal.publish_confirmed"
   | "personal.recommendation_feedback"
   | "personal.sync"
@@ -432,6 +434,8 @@ export interface CollaborationMcpScope {
     /** An immutable, owner-specified request. No DM listing or permission changes. */
     readonly specialistTurn?: {readonly id:string; readonly client_id:string; readonly text:string};
     readonly mainTurn?: {
+      /** Permit only the exact role lookup below, never browsing or saved preferences. */
+      readonly allowContactSuggestions?: true;
       readonly main_id: string;
       readonly client_message_id: string;
       readonly body: string;
@@ -466,6 +470,8 @@ export interface CollaborationMcpScope {
     readonly compareDrafts?: DraftComparisonInput;
     /** The trusted host supplies only the exact post already confirmed by the owner. */
     readonly confirmedPost?: ConfirmedPostInput;
+    /** Read one existing receipt. This scope cannot initiate or retry a send. */
+    readonly forwardReceipt?: {readonly main_id: string; readonly delivery: ForwardArtifactInput};
     /** A single owner-authorized operation. The caller cannot supply or alter its parameters. */
     readonly recommendationFeedback?: Readonly<RecommendationFeedbackAction>;
     readonly drafts?: boolean;

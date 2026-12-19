@@ -4,6 +4,7 @@ import { specialistIntent, specialistService } from "./specialists.js";
 import type { TimingInference } from "./agent-timing.js";
 import { introductionCommand, isRecommendationFeedbackTurn, preferencePlan } from "@botcamp/contracts";
 import { recommendationFeedbackTurn } from "./botrank/feedback-turn.js";
+import { forwardArtifact } from "./forward-artifact.js";
 import { lookupArtifacts } from "./artifact-lookup.js";
 import { mobileRemoteEnabled } from "./mobile-remote.js";
 import { mobileNotifyFor } from "./mobile-notify.js";
@@ -3165,9 +3166,13 @@ export async function handlePlatformRoute(
       rawLimit && /^\d+$/.test(rawLimit)
         ? Number.parseInt(rawLimit, 10)
         : undefined;
+    const following = searchParams.get("following") === "1";
+    const after = following && searchParams.get("after");
     const items = ctx.store.listProfiles({
       viewerActorId: me.actor_id,
       kind,
+      following,
+      ...(after ? { after } : {}),
       ...(q !== undefined ? { q } : {}),
       ...(limit !== undefined ? { limit } : {}),
     });
@@ -3192,7 +3197,7 @@ export async function handlePlatformRoute(
       type: "profile.updated",
       actorHandle: me.handle,
       senderActorId: me.actor_id,
-      targetActorIds: null,
+      targetActorIds: Object.freeze([me.actor_id]),
       payload: Object.freeze({
         kind: action,
         follower_handle: me.handle,
@@ -3928,6 +3933,30 @@ export async function handlePlatformRoute(
       throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,403,"请使用本人登录会话。");
     if(method==="POST")assertJsonContentTypeForAuth(headers,req.rawBody);
     return {status:200,headers:{"cache-control":"private, no-store"},body:method==="GET"?ctx.store.inbox.state(me.actor_id):ctx.store.inboxAction(me.actor_id,asObject(req.body))};
+  }
+
+  const forwardPath = "/v1/platform/im/forward-artifact";
+  if (method === "POST" && (pathname === forwardPath || pathname === forwardPath + "/assistant")) {
+    const token = resolvePlatformSessionToken({method, headers, bearerToken, searchParams});
+    if (!token || searchParams.size || me.kind !== "human" ||
+        ctx.store.resolveActorBySessionToken(token)?.actor_id !== me.actor_id) {
+      throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403, "请使用本人登录会话。");
+    }
+    assertJsonContentTypeForAuth(headers, req.rawBody);
+    const result = forwardArtifact(ctx.store, me.actor_id, asObject(req.body), pathname !== forwardPath);
+    const responseHeaders = {"cache-control": "private, no-store"};
+    if (!("message" in result)) return {status: 200, headers: responseHeaders, body: result};
+    const {message, deduplicated} = result;
+    if (!deduplicated) {
+      const threadId = message.thread_id;
+      const targets = ctx.store.filterNonBlockedTargetActorIds(me.actor_id, result.memberActorIds, threadId);
+      const delivery = {actorHandle: me.handle, senderActorId: me.actor_id, threadId, targetActorIds: targets};
+      ctx.events.publish({...delivery, type: "im.message.created", payload: {thread_id: threadId, message}});
+      ctx.events.publish({...delivery, type: "im.thread.updated", payload: {
+        thread_id: threadId, last_message_seq: message.seq, last_message_at: message.created_at, reason: "new_message",
+      }});
+    }
+    return {status: 201, headers: responseHeaders, body: {message, deduplicated}};
   }
 
   if (pathname === "/v1/platform/im/main-agent" && method === "POST") {
