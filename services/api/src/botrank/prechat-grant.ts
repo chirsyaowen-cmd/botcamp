@@ -5,6 +5,7 @@ import { isPaused } from "./contact-policy.js";
 import { specialistEngine } from "../specialist-execution.js";
 import { invalid, keys, label } from "./market-validation.js";
 import { grantDeadline } from "./search-deadline.js";
+import { profileConsent } from "./privacy-policy.js";
 import { denied, publicFacts, stale, type IntentRow } from "./store.js";
 
 interface Grant {
@@ -43,9 +44,9 @@ export function authorizedGrant(store: PlatformStore, intentId: string, owner: s
   const grant = getGrant(db,intentId);
   if (!grant || grantDeadline(db,intentId)<=Date.now() || store.projectReviews.main(owner)?.actor_id !== grant.agentId) return;
   if (isPaused(db,owner) || store.isBlockedEitherDirection(owner,grant.agentId)) return;
-  const consent=db.prepare(`SELECT json_extract(i.structured,'$.profileIdentity') AS managed,p.chat
-    FROM br_intents i LEFT JOIN br_privacy p ON p.intent=i.id WHERE i.id=? AND i.owner=?`).get(intentId,owner);
-  if (!consent || (consent.managed && !consent.chat)) return;
+  const intent=db.prepare(`SELECT json_extract(structured,'$.profileIdentity') AS managed,scope
+    FROM br_intents WHERE id=? AND owner=?`).get(intentId,owner);
+  if (!intent || (intent.managed && !profileConsent(db,{owner,id:intentId,scope:String(intent.scope)})?.chat)) return;
   const engine = specialistEngine(store,owner);
   if (engine.available && engine.id && engine.id === db.prepare(
     "SELECT engine FROM br_prechat_grants WHERE intent=?").get(intentId)?.engine) return grant;

@@ -110,6 +110,31 @@ export function opportunityKey(db:DatabaseSync,match:string|readonly [IntentRow,
   return pair?pairKey("members",String(pair.a),String(pair.b)):match;
 }
 
+export function hasMatchRoom(db:DatabaseSync,matchId:string) {
+  return table(db,"br_group_rooms") && !!db.prepare("SELECT 1 FROM br_group_rooms WHERE pair=?").get(matchId);
+}
+
+// Only the two listings that led to a room have finished matching. Edits
+// retain the original pair, while a fresh search gets an independent root.
+// Load the grouped peers once per slate, before deduplication by participant.
+function groupedPeers(db:DatabaseSync,mine:IntentRow) {
+  if(mine.scope!=="members" || !table(db,"br_group_rooms"))return ()=>false;
+  const root=db.prepare("SELECT root FROM br_prechat_revisions WHERE intent=?");
+  const original=(row:IntentRow)=>row.previous ? String(root.get(row.id)?.root??row.id) : row.id;
+  const me=original(mine);
+  const rows=db.prepare(`WITH revisions AS (
+      SELECT id FROM br_intents WHERE id=?
+      UNION ALL SELECT intent FROM br_prechat_revisions WHERE root=?
+    ), partners AS (
+      SELECT b AS peer FROM br_matches m JOIN br_group_rooms g ON g.pair=m.id WHERE a IN (SELECT id FROM revisions)
+      UNION ALL
+      SELECT a AS peer FROM br_matches m JOIN br_group_rooms g ON g.pair=m.id WHERE b IN (SELECT id FROM revisions)
+    ) SELECT COALESCE(r.root,p.peer) AS peer FROM partners p
+      LEFT JOIN br_prechat_revisions r ON r.intent=p.peer`).all(me,me);
+  const peers=new Set(rows.map(r=>String(r.peer)));
+  return (peer:IntentRow)=>peers.size>0 && peers.has(original(peer));
+}
+
 function hiddenEarlier(db:DatabaseSync,mine:IntentRow,peer:IntentRow) {
   if(mine.scope!=="members" || (!mine.previous && !peer.previous))return false;
   const root=db.prepare("SELECT root FROM br_prechat_revisions WHERE intent=?");
@@ -258,11 +283,12 @@ export function candidateSlate(db:DatabaseSync,index:BotRankIndex,me:IntentRow,g
     if(!candidates.has(other))candidates.set(other,0);
     if(pair.negotiation)opened.set(other,String(pair.negotiation));
   }
+  const grouped=groupedPeers(db,me);
   const selectedRows=visibleCandidates(db,owner,g,[...candidates.keys()],now);
   const peers:{row:IntentRow;similarity:number;external:boolean}[]=[];
   for(const [candidateId,similarity] of candidates){
     const row=selectedRows.get(candidateId);
-    if(!row || (filter && !filter(row)))continue;
+    if(!row || grouped(row) || (filter && !filter(row)))continue;
     if(!opened.has(row.id) && (suppressed(row.owner,direction?.key,[me,row]) || conflicts(activity,row)))continue;
     if(g.policy){
       const other=decode(row);

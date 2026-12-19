@@ -2,7 +2,7 @@ import { activeItem, timingDefaults, reminderPlan, briefingMinute, hhmm, observe
 import { timingAdvice, timingPrompt, type TimingInference, readTiming,saveTiming,applySettings } from "./agent-timing.js";
 import { randomUUID } from "node:crypto";
 import { API_ERROR_CODES, BotCampApiError, type RankView } from "@botcamp/contracts";
-import { assertAllowed, hiddenFeedback, opportunityKey, resolveMatch } from "./botrank/recommend.js";
+import { assertAllowed, hasMatchRoom, hiddenFeedback, opportunityKey, resolveMatch } from "./botrank/recommend.js";
 import { searchLink, searchPrompts, stillLooking, type SearchLink } from "./botrank/search-notices.js";
 import { closingTime, coreFit, explainPriority, upcomingBrief, type Priority } from "./botrank/opportunity-notice.js";
 import { access, digest, table } from "./botrank/store.js";
@@ -371,7 +371,10 @@ export class PrivateNotices {
       if(mine.id!==item.version || this.db.prepare("SELECT negotiation FROM br_matches WHERE id=?").get(id)?.["negotiation"])return;
       // Previously delivered messages keep their history under the same
       // intent, membership and block checks as before.
-      if(!history)assertAllowed(this.db,mine,peer,Number(item.created));
+      if(!history){
+        assertAllowed(this.db,mine,peer,Number(item.created));
+        if(hasMatchRoom(this.db,id))return;
+      }
       if(hiddenFeedback(this.db,mine,peer,id))return;
       return {id,mine,peer,decision};
     }catch(error){if(error instanceof BotCampApiError)return;throw error;}

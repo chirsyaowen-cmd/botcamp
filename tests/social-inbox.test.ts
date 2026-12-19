@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { expect, it } from "vitest";
 import { BotCampApiGateway } from "../services/api/src/index.js";
 
@@ -46,6 +49,152 @@ it("enforces invitation, reply, membership and pin permissions on the platform",
       const r=await gateway.dispatch({path:"/v1/platform/im/inbox",method:"GET",headers:{authorization:"Bearer "+session}});
       expect(r.status).toBe(status);
     }
+  } finally {gateway.close();}
+});
+
+it("closes only a pending recipient's invitation, including old conversations after restart",async()=>{
+  const dir=mkdtempSync(join(tmpdir(),"direct-invitation-"));
+  const start=()=>new BotCampApiGateway({platformDbPath:join(dir,"platform.sqlite"),autoSeedPlatform:false,
+    allowDevImpersonation:false,defaultBrowserPrincipalId:null});
+  let gateway=start();
+  try {
+    const store=gateway.platformStore;
+    const register=(handle:string)=>store.registerHumanAccount({handle,display_name:handle,password:"Test-1234-Secret"});
+    const a=register("sender"), b=register("recipient"), c=register("outsider");
+    const first=a.actor.actor_id, second=b.actor.actor_id;
+    const room=store.createOrGetDirectThread(first,b.actor.handle).thread.thread_id;
+    const send={threadId:room,senderActorId:first,body:"hello",clientMessageId:"invite"};
+    const messageId=store.sendMessage(send).message.message_id;
+    store.inbox.enable();
+    const action={action:"decline_direct",thread_id:room};
+    const post=(token:string,path:string,body:object)=>gateway.dispatch({
+      method:"POST",path:"/v1/platform/"+path,headers:{authorization:"Bearer "+token},body,
+    });
+    const decline=()=>store.inboxAction(second,action);
+    expect(()=>store.inboxAction(first,action)).toThrow();
+    expect(()=>store.inboxAction(c.actor.actor_id,action)).toThrow();
+    expect(()=>store.inboxAction("act_bot_doc_writer",action)).toThrow();
+    expect(()=>store.inboxAction(second,{...action,action:"decline"})).toThrow();
+    const block={blocker_actor_id:second,blocked_actor_id:first};
+    store.governance.blockActor(block);
+    expect(store.inbox.state(second).pending).toEqual({});
+    expect(decline).toThrow();
+    store.governance.unblockActor(block);
+    store.markThreadRead({threadId:room,actorId:second});
+    store.toggleMessageReaction({actorId:second,messageId,emoji:"👍"});
+    expect(store.inbox.state(second).pending[room]).toBe(first);
+    const postId=store.createSocialPost({authorActorId:first,title:"example",body:"A public post about photography."}).post_id;
+    const forward="social/posts/"+postId+"/forward";
+    expect((await post(a.session_token,forward,{target_handle:b.actor.handle})).status).toBe(403);
+    expect(()=>store.createBotPlaceholderMessage({threadId:room,botActorId:"act_bot_doc_writer",body:"reply"})).toThrow();
+    // A failed write leaves the original invitation available for retry.
+    expect(()=>store.runAtomicTransaction(()=>{decline();throw Error("rollback");})).toThrow("rollback");
+    expect(store.inbox.state(second).pending[room]).toBe(first);
+    const events:unknown[]=[];
+    const stop=gateway.platformEvents.subscribe(second,e=>events.push(e));
+    const result={thread_id:room,status:"declined"};
+    expect(decline()).toEqual(result);
+    expect(decline()).toEqual(result);
+    for(const id of [first,second]){
+      expect(store.inbox.state(id)).toMatchObject({pending:{},declined:{[room]:first},invites:[],contacts:[]});
+      expect(store.inbox.state(id).pending[room]).toBeUndefined();
+      expect(store.listBlockedActorsForActor(id)).toEqual([]);
+    }
+    expect(store.sendMessage(send).deduplicated).toBe(true);
+    const upload={uploaderActorId:first,filename:"file.txt",contentBase64:"YWJj"};
+    expect(()=>store.createUpload({...upload,threadId:room})).toThrow();
+    const file=store.createUpload(upload);
+    const messages="im/threads/"+room+"/messages";
+    for (const body of [{body:"more"},{body:"more",forwarded_message_id:messageId},
+      {body:"",attachments:[{kind:"file",title:file.filename,upload_id:file.upload_id}]}]){
+      expect((await post(a.session_token,messages,body)).status).toBe(403);
+    }
+    expect(store.getUploadMetadataForActor(file.upload_id,first).thread_id).toBeNull();
+    for(const target of [{thread_id:room},{target_handle:b.actor.handle}]){
+      expect((await post(a.session_token,forward,target)).status).toBe(403);
+    }
+    expect(store.getSocialPostById(postId,first)?.forward_count).toBe(0);
+    expect((await post(a.session_token,"im/threads/"+room+"/typing",{is_typing:true})).status).toBe(403);
+    expect(()=>store.editMessage({actorId:first,messageId,body:"more"})).toThrow();
+    expect(()=>store.toggleMessageReaction({actorId:first,messageId,emoji:"👍"})).toThrow();
+    expect(()=>store.sendMessage({threadId:room,senderActorId:second,body:"late reply"})).toThrow();
+    expect(store.listThreadMessages({threadId:room,viewerActorId:second}).messages.map(m=>m.body)).toEqual(["hello"]);
+    expect(store.getThreadSummaryForActor(room,second).unread_count).toBe(0);
+    stop();
+    expect(events).toEqual([]);
+    // Blocking later must never promote the sender's copy into recent chats.
+    store.governance.blockActor(block);
+    for (const id of [first,second]) {
+      expect(store.inbox.state(id).declined[room]).toBe(first);
+    }
+    expect(decline).toThrow();
+    store.governance.unblockActor(block);
+    expect(decline()).toEqual(result);
+    // Group and friend decisions are independent and the existing group stays writable.
+    const {room:group}=store.inboxAction(first,{action:"create",title:"group",members:[second],
+      client_thread_id:"shared-group"}) as {room:string};
+    expect(()=>store.inboxAction(second,{...action,thread_id:group})).toThrow();
+    store.inboxAction(second,{action:"agree",thread_id:group});
+    store.sendMessage({threadId:group,senderActorId:first,body:"group message"});
+    store.sendMessage({threadId:group,senderActorId:second,body:"group response"});
+    store.inboxAction(first,{action:"request",actor_id:second});
+    store.inboxAction(second,{action:"reject",actor_id:first});
+    gateway.close();
+    gateway=start();
+    const again=gateway.platformStore;
+    expect(again.inbox.enabled).toBe(true);
+    expect(again.createOrGetDirectThread(first,b.actor.handle).thread.thread_id).toBe(room);
+    expect(again.inboxAction(second,action)).toEqual(result);
+    expect(()=>again.sendMessage({...send,clientMessageId:"after-restart"})).toThrow();
+  } finally {
+    gateway.close();
+    rmSync(dir,{recursive:true,force:true});
+  }
+});
+
+it("serializes concurrent decisions, without guessing the meaning of ordinary replies",async()=>{
+  const gateway=new BotCampApiGateway({platformDbPath:":memory:",autoSeedPlatform:false,
+    allowDevImpersonation:false,defaultBrowserPrincipalId:null});
+  try {
+    const store=gateway.platformStore;
+    store.inbox.enable();
+    const register=(handle:string)=>store.registerHumanAccount({handle,display_name:handle,password:"Test-1234-Secret"});
+    const a=register("race_sender");
+    const first=a.actor.actor_id;
+    for (const replyFirst of [false,true]){
+      const b=register(replyFirst?"reply_first":"decline_first");
+      const second=b.actor.actor_id;
+      const room=store.createOrGetDirectThread(first,b.actor.handle).thread.thread_id;
+      const post=(path:string,body:object)=>gateway.dispatch({
+        method:"POST",path:"/v1/platform/im/"+path,headers:{authorization:"Bearer "+b.session_token},body,
+      });
+      const decline=()=>post("inbox",{action:"decline_direct",thread_id:room});
+      expect((await decline()).status).toBe(403);
+      const invite={threadId:room,senderActorId:first,body:"Hello"};
+      store.sendMessage(invite);
+      const reply=()=>post("threads/"+room+"/messages",{body:"谢谢，暂时不考虑。",client_message_id:"reply"});
+      const results=await Promise.all(replyFirst?[reply(),decline()]:[decline(),reply()]);
+      expect(results.filter(r=>r.status<300)).toHaveLength(1);
+      expect(results.filter(r=>r.status===403)).toHaveLength(1);
+      expect(store.inbox.state(second).pending[room]).toBeUndefined();
+      expect(store.getThreadSummaryForActor(room,second).unread_count).toBe(0);
+      if (replyFirst) {
+        expect(store.inbox.state(second).declined[room]).toBeUndefined();
+        expect(store.inbox.friends(first,second)).toBe(false);
+        store.sendMessage(invite);
+        store.sendMessage({...invite,senderActorId:second});
+      } else {
+        expect(store.inbox.state(second).declined[room]).toBe(first);
+        expect(()=>store.sendMessage(invite)).toThrow();
+      }
+    }
+    const friend=register("accepted_friend");
+    store.inboxAction(first,{action:"request",actor_id:friend.actor.actor_id});
+    store.inboxAction(friend.actor.actor_id,{action:"accept",actor_id:first});
+    const threadId=store.createOrGetDirectThread(first,friend.actor.handle).thread.thread_id;
+    store.sendMessage({threadId,senderActorId:first,body:"one"});
+    store.sendMessage({threadId,senderActorId:first,body:"two"});
+    expect(()=>store.inboxAction(friend.actor.actor_id,{action:"decline_direct",thread_id:threadId})).toThrow();
   } finally {gateway.close();}
 });
 

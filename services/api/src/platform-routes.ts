@@ -5190,6 +5190,7 @@ export async function handlePlatformRoute(
       );
     }
     const payload = asObject(req.body);
+    ctx.store.inbox.checkDirect(threadId,me.actor_id);
     const isTyping = asOptionalBoolean(payload["is_typing"]) ?? true;
     const ttlMs = asOptionalNumber(payload["ttl_ms"]);
 

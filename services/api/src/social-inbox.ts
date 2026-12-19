@@ -33,6 +33,9 @@ export class SocialInbox {
         PRIMARY KEY(a,b));
       CREATE TABLE IF NOT EXISTS im_invitations (
         room TEXT NOT NULL, sender TEXT NOT NULL, recipient TEXT NOT NULL, PRIMARY KEY(room,recipient));
+      CREATE TABLE IF NOT EXISTS im_direct_declines (
+        room TEXT PRIMARY KEY REFERENCES im_threads(thread_id) ON DELETE CASCADE,
+        sender TEXT NOT NULL, recipient TEXT NOT NULL, CHECK(sender<>recipient));
       CREATE TABLE IF NOT EXISTS im_room_policy (
         room TEXT PRIMARY KEY, restricted INTEGER NOT NULL DEFAULT 0, pin TEXT, token TEXT UNIQUE, issuer TEXT);
       CREATE TABLE IF NOT EXISTS im_introduction_rooms (
@@ -101,16 +104,58 @@ export class SocialInbox {
     return !!this.db.prepare("SELECT 1 FROM im_contacts WHERE a=? AND b=? AND accepted=1").get(...[a,b].sort());
   }
 
-  // Called in the send transaction after deduplication. Throwing rolls back
-  // the message, sequence cursor and attachment bindings together.
-  checkDirect(room:string, actor:string) {
-    const peer = this.db.prepare(`SELECT m.actor_id FROM im_members m JOIN platform_actors p ON p.actor_id=m.actor_id
-      WHERE m.thread_id=? AND m.actor_id<>? AND p.kind='human'`).get(room,actor)?.["actor_id"];
-    if (typeof peer !== "string" || this.store.getActorById(actor)?.kind!=="human" || this.friends(actor,peer)) return;
-    if (this.db.prepare(`SELECT COUNT(*) FROM im_messages WHERE thread_id=? AND message_kind<>'system'
-      HAVING COUNT(*)>1 AND COUNT(DISTINCT sender_actor_id)=1`).get(room)) {
-      denied("邀请已发送，等待对方回复。");
+  private directPair(room:string) {
+    const members = this.db.prepare(`SELECT m.actor_id FROM im_threads t
+      JOIN im_members m ON t.thread_id=m.thread_id JOIN platform_actors p ON p.actor_id=m.actor_id
+      WHERE t.thread_id=? AND t.thread_kind='direct' AND t.is_saved_messages=0 AND p.kind='human'`).all(room);
+    const [first,second]=members;
+    return members.length===2 && first && second ? [String(first.actor_id),String(second.actor_id)] as const : null;
+  }
+
+  // Only the two participants' actual messages count, including legacy history.
+  // Reading, reacting, retracting or receiving an automated event does not change consent.
+  private directState(room:string, first:string, second:string) {
+    const closed = this.db.prepare("SELECT sender,recipient FROM im_direct_declines WHERE room=?").get(room);
+    // Blocking removes contact permissions, but cannot turn a closed invitation
+    // into a recent conversation when the sender can still see their own text.
+    if (this.store.isBlockedEitherDirection(first,second)) {
+      return {status:"blocked", declinedSender:closed?.sender} as const;
     }
+    if (closed) return {status:"declined",sender:String(closed.sender),recipient:String(closed.recipient)} as const;
+    if (this.friends(first,second)) return {status:"open"} as const;
+    const row = this.db.prepare(`SELECT MIN(sender_actor_id) AS sender, COUNT(DISTINCT sender_actor_id) AS participants
+      FROM im_messages WHERE thread_id=? AND message_kind IN ('text','forward') AND sender_actor_id IN (?,?)`)
+      .get(room,first,second);
+    if (!row?.sender) return {status:"new"} as const;
+    if (Number(row.participants)>1) return {status:"open"} as const;
+    const sender=String(row.sender);
+    return {status:"pending",sender,recipient:sender===first ? second : first} as const;
+  }
+
+  // All message writers, including post forwards, check after idempotency lookup
+  // and before insertion in the same write transaction as a competing decline.
+  checkDirect(room:string, actor:string, operation:"message"|"task"="message") {
+    if (!this.active) return;
+    const pair=this.directPair(room);
+    if (!pair) return;
+    const state=this.directState(room,...pair);
+    if (state.status==="blocked") denied();
+    if (state.status==="declined") denied("私聊邀请已结束，无法继续发消息。");
+    if (state.status==="open") return;
+    if (!pair.includes(actor) || operation==="task") denied("请在自己的助手会话中安排任务。");
+    if (state.status==="pending" && state.sender===actor) denied("邀请已发送，等待对方回复。");
+  }
+
+  private directInvitation(me:string, room:string, decline:boolean) {
+    const pair=this.directPair(room);
+    if (!pair || !pair.includes(me)) denied();
+    const state=this.directState(room,...pair);
+    if ((state.status!=="pending" && state.status!=="declined") || state.recipient!==me) denied();
+    if (decline && state.status==="pending") {
+      this.db.prepare("INSERT INTO im_direct_declines(room,sender,recipient) VALUES(?,?,?)").run(room,state.sender,me);
+      this.store.markThreadRead({threadId:room,actorId:me});
+    }
+    return {thread_id:room,status:decline?"declined":state.status};
   }
 
   private human(me:string,id:string) {
@@ -262,14 +307,16 @@ export class SocialInbox {
       });
     const stars=this.visibleStars(me).map(row=>row.message);
     const pending:Record<string,string>={};
+    const declined:Record<string,string>={};
     for(const t of threads) {
       const peer=t.peer_actor;
-      if(t.thread_kind!=="direct" || peer?.kind!=="human" || this.friends(me,peer.actor_id) || this.store.isBlockedEitherDirection(me,peer.actor_id)) continue;
-      const row=this.db.prepare(`SELECT MIN(sender_actor_id) AS sender FROM im_messages
-        WHERE thread_id=? AND message_kind<>'system' HAVING COUNT(DISTINCT sender_actor_id)=1`).get(t.thread_id);
-      if(row) pending[t.thread_id]=String(row["sender"]);
+      if(t.thread_kind!=="direct" || peer?.kind!=="human") continue;
+      const state=this.directState(t.thread_id,me,peer.actor_id);
+      if(state.status==="pending") pending[t.thread_id]=state.sender;
+      if(state.status==="declined") declined[t.thread_id]=state.sender;
+      if(state.status==="blocked" && typeof state.declinedSender==="string") declined[t.thread_id]=state.declinedSender;
     }
-    return {contacts,invites,settings,stars,pending};
+    return {contacts,invites,settings,stars,pending,declined};
   }
 
   apply(me:string,input:Record<string,unknown>) {
@@ -277,6 +324,11 @@ export class SocialInbox {
     const field=(key:string)=>String(input[key]??"").trim();
     const action=field("action"),id=field("actor_id"),msg=field("message_id");
     let room=field("thread_id");
+    if(action==="direct_status" || action==="decline_direct"){
+      if(input["action"]!==action || input["thread_id"]!==room || !room ||
+        Object.keys(input).some(key=>key!=="action" && key!=="thread_id")) denied();
+      return this.directInvitation(me,room,action==="decline_direct");
+    }
     if(action==="list_starred_text"){
       const items=this.visibleStars(me).flatMap(({message,room})=>{
         const item=this.starText(me,message,room);

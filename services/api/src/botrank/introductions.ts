@@ -10,6 +10,7 @@ import { introduceProfiles, privacyRequest } from "../privacy.js";
 import { deadline } from "../notice-time.js";
 import type { PlatformStore } from "../platform-store.js";
 import { rankContext } from "../storage/pg-runtime.js";
+import { profileConsent } from "./privacy-policy.js";
 import { isPostgres, pgNative } from "../storage/postgres.js";
 import { invalidateContactQueue, isPaused, takenOver } from "./contact-policy.js";
 import { suppressionFilter } from "./recommendation-rules.js";
@@ -21,7 +22,7 @@ import type { BotRankNegotiations } from "./negotiation.js";
 import { matchingSource, sourceFor } from "./personal.js";
 import { recommendations, resolveMatch, subjectFor, taskFor } from "./recommend.js";
 import type { BotRankIndex } from "./retrieval.js";
-import { access, blocked, decode, denied, digest, learning, stale, unavailable, type IntentRow } from "./store.js";
+import { access, atomic, blocked, decode, denied, digest, learning, matchedImWrite, stale, unavailable, type IntentRow } from "./store.js";
 
 type Grant = IntroductionGrant & {revision:number};
 type Side = {row:IntentRow;grant:Grant};
@@ -183,7 +184,7 @@ export class Introductions {
     if (!saved) return;
     const grant={...JSON.parse(String(saved.policy)),revision:Number(saved.revision)} as Grant;
     if (decode(row).profileIdentity) {
-      const p=this.db.prepare("SELECT chat,auto_group FROM br_privacy WHERE intent=?").get(row.id);
+      const p=profileConsent(this.db,row);
       if (!p || grant.prechat!==!!p.chat || grant.autoGroup!==!!p.auto_group) return;
     }
     return {row,grant};
@@ -215,9 +216,15 @@ export class Introductions {
       if (!!decode(mine).profileIdentity!==!!decode(peer).profileIdentity) return;
       for (const [row,other] of [[mine,peer],[peer,mine]] as const) {
         if (isPaused(this.db,row.owner) || grantDeadline(this.db,row.id)<=now || row.expires<=now || !decode(row).confirmed) return;
-        if (rankContext(this.db,row.owner,row.scope,()=>suppressionFilter(this.db,row.owner,now)(other.owner,row,matchId))) return;
-        const source=sourceFor(this.db,row.owner,row.id);
-        if (source) matchingSource(this.db,row.owner,source,undefined,true);
+        // Check each member's own source in their row-security context. A
+        // stale source may throw and be handled below, so restore the context
+        // by rolling back this savepoint before handling that denial.
+        if (atomic(this.db,()=>rankContext(this.db,row.owner,row.scope,()=>{
+          if (suppressionFilter(this.db,row.owner,now)(other.owner,row,matchId)) return true;
+          const source=sourceFor(this.db,row.owner,row.id);
+          if (source) matchingSource(this.db,row.owner,source,undefined,true);
+          return false;
+        }))) return;
         const target=decode(other);
         const signal=learning(this.db).signal({scope:"members",viewerId:row.owner,matchId,intentId:row.id,
           domain:target.domain,task:taskFor(target),...subjectFor(target,other.owner,other.id,"members")});
@@ -295,7 +302,9 @@ export class Introductions {
       if (!own || !(own.choice==="agree" || (own.choice==="pending" && grant.autoGroup))) return;
     }
     prechats(this.store).stopMatch(owner,matchId);
-    const room=createMatchedRoom(this.store,matchId,a.row.owner,b.row.owner,pair.id);
+    // Both current grants and choices have been checked under the pair lock.
+    const room=matchedImWrite(this.db,[owner],()=>
+      createMatchedRoom(this.store,matchId,a.row.owner,b.row.owner,pair.id));
     if (!this.db.prepare("UPDATE br_intro_pairs SET room=? WHERE id=? AND room IS NULL").run(room,pair.id).changes) stale();
   }
 

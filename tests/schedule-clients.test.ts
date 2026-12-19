@@ -63,7 +63,7 @@ it("uses the owner's CLI session for schedules and limits MCP to one delegated r
       runCollabCli(["schedules","--api-url",apiUrl,"--token",token,"--json",JSON.stringify(data)]);
     const proposed = await cli({action:"propose",text,timezone:"Asia/Shanghai"});
     expect(proposed,proposed.ok ? undefined : JSON.stringify(proposed.error)).toMatchObject({ok:true,data:{status:"pending_owner_review",plan:{target:room,source_id:room}}});
-    expect(await cli({action:"list"})).toMatchObject({ok:true,data:{managed:{items:[]}}});
+    expect(await cli({action:"list"})).toMatchObject({ok:true,data:{managed:{items:[],has_confirmed:false}}});
     if (!proposed.ok) throw Error("Expected proposal");
     const {plan} = proposed.data as {plan:object};
     const draft = await cli({action:"draft",plan,request_id:"propose1"});
@@ -93,7 +93,9 @@ it("uses the owner's CLI session for schedules and limits MCP to one delegated r
     expect(await read()).toMatchObject({result:{structuredContent:{schedule_id,run}}});
     const confirm = {action:"confirm",schedule_id,version,confirmed:true,read:true};
     expect(await cli(confirm)).toMatchObject({ok:false});
+    expect(await cli({action:"list"})).toMatchObject({ok:true,data:{managed:{has_confirmed:false}}});
     expect(await cli({...confirm,send:true})).toMatchObject({ok:true,data:{schedule:{status:"active"}}});
+    expect(await cli({action:"list"})).toMatchObject({ok:true,data:{managed:{has_confirmed:true}}});
     expect(await cli({action:"revoke",schedule_id,version:version+1})).toMatchObject({
       ok:true,data:{schedule:{status:"active",plan:{target:""}}},
     });

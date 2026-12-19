@@ -1,7 +1,16 @@
 import type { DatabaseSync } from "node:sqlite";
 import type { RankPrivacy } from "@botcamp/contracts";
 import { clean, invalid } from "../circle-rules.js";
-import { unavailable } from "./store.js";
+import { rankContext } from "../storage/pg-runtime.js";
+import { type IntentRow, unavailable } from "./store.js";
+
+// A matched peer's privacy row is owner-only on PostgreSQL. Check only
+// consent and revision for this resolved listing, never private instructions.
+export function profileConsent(db:DatabaseSync,row:Pick<IntentRow,"owner"|"id"|"scope">) {
+  const read=()=>db.prepare("SELECT chat,auto_group,revision FROM br_privacy WHERE intent=?").get(row.id) as
+    {chat:number;auto_group:number;revision:number}|undefined;
+  return db.isTransaction ? rankContext(db,row.owner,row.scope,read) : read();
+}
 
 export function currentIdentity(db:DatabaseSync,owner:string) {
   const row=db.prepare("SELECT display_name,avatar_hue FROM platform_actors WHERE actor_id=? AND kind='human'").get(owner);

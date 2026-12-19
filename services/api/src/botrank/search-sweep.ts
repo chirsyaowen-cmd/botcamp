@@ -41,7 +41,8 @@ function queueChanges(db: DatabaseSync, now: number) {
       WHERE c.scope='rank:members' AND i.scope='members' AND i.status='active' AND i.expires>?`).run(now);
     // A CLI-only user may never have visited the settings screen.
     db.prepare(`INSERT OR IGNORE INTO im_notice_settings(owner,timezone,lead_minutes,brief_time,since)
-      SELECT DISTINCT owner,?,?,?,? FROM br_intents WHERE scope='members' AND status='active' AND expires>?`)
+      SELECT DISTINCT owner,?,CAST(? AS BIGINT),?,CAST(? AS BIGINT)
+      FROM br_intents WHERE scope='members' AND status='active' AND expires>?`)
       .run(noticeDefaults.timezone, noticeDefaults.lead_minutes, noticeDefaults.brief_time, now, now);
   });
   generations.set(db, revision);

@@ -62,8 +62,9 @@ it("keeps delegated timeline reads, corrections and private turns within their o
     expect(await cli("timeline", correction, other.session_token)).toMatchObject({ok:false});
 
     const before = await cli("timeline", read);
-    expect(before).toMatchObject({ok:true, data:{rooms:[{thread:{thread_id}, draft:{revision:1}}], moves:{}}});
+    expect(before).toMatchObject({ok:true, data:{rooms:[{thread:{thread_id}, has_delivery:true, draft:{revision:1}}], moves:{}}});
     if (!before.ok) throw Error("Missing task");
+    expect(before.data).not.toHaveProperty("has_confirmed_schedule");
     expect(JSON.stringify(before.data)).not.toContain("木星");
     expect(await invoke(mover)).toMatchObject({result:{structuredContent:{ok:true}}});
     expect(await cli("timeline", all)).toMatchObject({ok:true, data:{moves:{[message_id]:destination}}});

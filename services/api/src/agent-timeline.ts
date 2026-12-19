@@ -7,6 +7,7 @@ export interface TimelineRoom {
   messages: PlatformMessageView[];
   task?: WorkspaceTaskView;
   draft?: WorkspaceTaskView;
+  has_delivery?: boolean;
 }
 
 function denied(): never {
@@ -120,7 +121,10 @@ export class AgentTimeline {
       if (!messages.length && !task) continue;
       const last = messages.reduce((time, m) => m.updated_at > time ? m.updated_at : time,
         task && task.updated_at > thread.last_message_at ? task.updated_at : thread.last_message_at);
-      rooms.push({thread: {...thread, last_message_at: last}, messages, ...(task && {task}), ...(draft && {draft})});
+      // A later failed task or a revision in progress does not undo a prior delivery.
+      const has_delivery = tasks.some(t => t.status === "delivered" || t.status === "accepted" ||
+        t.revision_history?.some(v => v.revision < t.revision && v.artifacts.length));
+      rooms.push({thread: {...thread, last_message_at: last}, messages, has_delivery, ...(task && {task}), ...(draft && {draft})});
       destinations.add(threadId);
     }
     rooms.sort((a, b) => b.thread.last_message_at.localeCompare(a.thread.last_message_at) ||

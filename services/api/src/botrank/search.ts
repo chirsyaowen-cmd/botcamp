@@ -152,11 +152,13 @@ function finish(store:PlatformStore,index:BotRankIndex,row:IntentRow,state:State
 export function clearExpiredGrants(store:PlatformStore,now:number,owner?:string) {
   const db=store.getDatabaseHandle();
   atomic(db,()=>{
+    // SQLite extracts JSON true as 1, while the PostgreSQL adapter returns text.
     const expired=db.prepare(`SELECT s.intent FROM br_searches s JOIN br_intents i ON i.id=s.intent
       LEFT JOIN br_privacy p ON p.intent=i.id LEFT JOIN br_prechat_grants g ON g.intent=i.id
       LEFT JOIN br_intro_grants j ON j.intent=i.id
       WHERE s.grant_until<=? AND s.end_reason='' AND (p.chat=1 OR p.auto_group=1 OR g.autonomy<>'none'
-        OR json_extract(j.policy,'$.prechat')=1 OR json_extract(j.policy,'$.autoGroup')=1)
+        OR CAST(json_extract(j.policy,'$.prechat') AS TEXT) IN ('1','true')
+        OR CAST(json_extract(j.policy,'$.autoGroup') AS TEXT) IN ('1','true'))
       ${owner?"AND i.owner=?":"LIMIT 100"}`).all(now,...(owner?[owner]:[]));
     for(const hit of expired){
       const id=String(hit.intent);

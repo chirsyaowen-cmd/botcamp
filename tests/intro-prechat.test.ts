@@ -63,7 +63,7 @@ async function pair(autoGroup = false) {
   const a = await profile("court_first"), b = await profile("court_second");
   const { cards } = await a.rank({ kind: "list" });
   const { matchId } = await a.record();
-  expect(cards).toMatchObject([{ matchId, status: "SATISFIED" }]);
+  expect(cards).toMatchObject(autoGroup ? [] : [{ matchId, status: "SATISFIED" }]);
   const tick = async () => {
     vi.setSystemTime(Date.now() + 30_000);
     await prechats(store).tick();
@@ -110,7 +110,7 @@ it("uses the scoped prechat transcript before and after joining and fences the n
   const room = (await a.record()).room;
   expect(room).toBeTruthy();
   expect(await b.record()).toMatchObject({ room, state: "grouped" });
-  await b.rank({ kind: "list" });
+  expect((await b.rank({ kind: "list" })).cards).toEqual([]);
   await tick();
   await compare();
   expect(db.prepare("SELECT due FROM br_prechats WHERE id=?").get(matchId)?.due).toBeNull();
@@ -119,7 +119,7 @@ it("uses the scoped prechat transcript before and after joining and fences the n
 it("does not start a second conversation when both owners already authorized the group", async () => {
   const { a, b, tick, matchId, db, noDuplicateSummary } = await pair(true);
   expect(await a.record()).toMatchObject({ state: "grouped", messages: [] });
-  await b.rank({ kind: "list" });
+  expect((await b.rank({ kind: "list" })).cards).toEqual([]);
   await tick();
   noDuplicateSummary();
   expect((await b.record()).messages).toEqual([]);

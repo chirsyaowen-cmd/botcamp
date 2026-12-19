@@ -88,6 +88,12 @@ export class ManagedSchedules {
         suggestion TEXT NOT NULL DEFAULT '', receipt TEXT NOT NULL DEFAULT '', notice TEXT NOT NULL DEFAULT '',
         UNIQUE(schedule_id,identity));
       CREATE INDEX IF NOT EXISTS managed_recovery ON managed_schedule_runs(stage,retry_at);
+      CREATE TABLE IF NOT EXISTS managed_schedule_confirmations(
+        owner TEXT PRIMARY KEY REFERENCES platform_actors(actor_id) ON DELETE CASCADE);
+      INSERT OR IGNORE INTO managed_schedule_confirmations(owner)
+        SELECT owner FROM managed_schedules WHERE state IN ('active','paused')
+        UNION SELECT r.owner FROM managed_schedule_runs r
+          JOIN platform_bot_schedule_runs h USING(run_id) WHERE h.trigger_kind='scheduled';
     `);
   }
   has(id:string){
@@ -102,9 +108,13 @@ export class ManagedSchedules {
     return {schedule_id:row.schedule_id,version:row.version,plan:planFor(row),status:row.state,
       next_run_at:row.state==="draft"?next(planFor(row),Date.now()):row.next_run_at,reason:row.reason};
   }
+  // First use survives deletion or a new draft. This is never a grant to run a schedule.
+  hasConfirmed(owner:string){
+    return !!this.db.prepare("SELECT 1 FROM managed_schedule_confirmations WHERE owner=?").get(owner);
+  }
   list(owner:string){
     const rows=this.db.prepare(joined+" WHERE m.owner=? ORDER BY s.updated_at DESC").all(owner) as unknown as Row[];
-    return {items:rows.map(r=>this.view(r)),options:scheduleOptions(this.store,owner)};
+    return {items:rows.map(r=>this.view(r)),options:scheduleOptions(this.store,owner),has_confirmed:this.hasConfirmed(owner)};
   }
   history(owner:string,id:string,limit=20,offset=0,runId?:string|null){
     this.row(owner,id);
@@ -229,6 +239,7 @@ export class ManagedSchedules {
         if(p.target&&(row.scope!==deliveryScope(this.store,owner,p.target,row.main)||p.grant_until&&p.grant_until<=due))
           invalid("群成员或授权期限已变化，请重新确认。");
         this.save(row,"active",p,due);
+        if(action==="confirm")this.db.prepare("INSERT OR IGNORE INTO managed_schedule_confirmations(owner) VALUES(?)").run(owner);
       }else if(action==="revoke"){
         this.save(row,row.state,{...p,target:"",grant_until:""},row.next_run_at);
       }else if(action==="pause"&&row.state==="active"||action==="end"){

@@ -116,6 +116,40 @@ function setup() {
     restart, room, dm, owner, other, peer, register };
 }
 
+it("records only explicit confirmation across draft changes, removal and restart, without granting execution", async () => {
+  const { api, ok, draft, confirm, change, path, plan, peer, restart, list, reports } = setup();
+  const timeline = "im/main-agent/timeline";
+  const read = { action: "read", main_id: main };
+  const check = async (expected: boolean) => {
+    expect(await ok("GET", endpoint)).toMatchObject({ managed: { has_confirmed: expected } });
+    expect(await ok("POST", timeline, read)).toMatchObject({ has_confirmed_schedule: expected });
+    expect((await api("POST", timeline, read, peer.session_token)).body).toMatchObject({ has_confirmed_schedule: false });
+  };
+  const trial = await draft();
+  await ok("POST", path(trial) + "/test-run", { read: true, version: trial.version, request_id: randomUUID() });
+  await check(false);
+  await change(trial, "end");
+  restart();
+  await check(false);
+  const active = await confirm(await draft());
+  await check(true);
+  await change(active, "pause");
+  // Simulate an older database that predates first-use tracking.
+  gateway.platformStore.getDatabaseHandle().exec("DROP TABLE managed_schedule_confirmations");
+  restart();
+  await check(true);
+  const paused = (await list()).find(s => s.status === "paused");
+  if (!paused) throw Error("Missing paused schedule");
+  const edited = await change(paused, "draft", { plan: { ...plan, title: "Updated" }, request_id: randomUUID() });
+  await check(true);
+  await ok("DELETE", path(edited));
+  restart();
+  await check(true);
+  vi.setSystemTime(at(12));
+  await tick();
+  expect(reports()).toEqual([]);
+});
+
 it("previews privately, delivers once per slot and keeps owner-only history after revocation and re-login", async () => {
   const { draft, send, room, dm, other, messages, ok, path, history, list, confirm, restart, reports, summaries, change } = setup();
   const request = randomUUID();

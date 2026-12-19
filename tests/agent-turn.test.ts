@@ -131,7 +131,7 @@ it("continues a finalized third script after an intervening discussion, a report
   expect(await other(pair)).toMatchObject({from: {revision: 3}, to: {revision: 6}});
   // A task read grant does not grant the owner's timeline, nor permission to edit.
   await other(timeline, {...read, thread_id: id}, 403);
-  expect(await other(timeline, read)).toEqual({rooms: [], moves: {}});
+  expect(await other(timeline, read)).toEqual({rooms: [], moves: {}, has_confirmed_schedule: false});
   await other(turn, {...edit, confirm_thread_id: id}, 403);
   await api("ledger/grants/" + grant.grant_id + "/revoke", {});
   await other(pair, undefined, 403);

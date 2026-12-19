@@ -9,7 +9,7 @@ import { contactAllowed, takenOver } from "./contact-policy.js";
 import { currentConditions, summaryConditions } from "./condition-sources.js";
 import { BotRankNegotiations } from "./negotiation.js";
 import { prechats } from "./prechat.js";
-import { currentIdentity } from "./privacy-policy.js";
+import { currentIdentity, profileConsent } from "./privacy-policy.js";
 import { active, assertAllowed, resolveMatch } from "./recommend.js";
 import { access, blocked, decode, denied, digest, pairKey, table, unavailable } from "./store.js";
 
@@ -38,8 +38,8 @@ function delegationKey(store:PlatformStore,w:Watch,grant=false) {
   const main=store.projectReviews.main(w.owner);
   if(!main)return "";
   const db=store.getDatabaseHandle();
-  const policy=db.prepare("SELECT revision,chat FROM br_privacy WHERE intent=?");
-  const mine=policy.get(w.mine),peer=policy.get(w.peer);
+  const mine=profileConsent(db,{owner:w.owner,id:w.mine,scope:w.scope});
+  const peer=profileConsent(db,{owner:w.other,id:w.peer,scope:w.scope});
   let until=w.delegation?(JSON.parse(w.delegation) as {until:number}).until:0;
   if(db.prepare("SELECT 1 FROM br_prechats WHERE id=?").get(w.match_id)){
     const expires=prechats(store).watchUntil(w.owner,w.match_id);

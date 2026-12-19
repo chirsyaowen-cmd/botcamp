@@ -7,7 +7,7 @@ import { rankContext } from "./storage/pg-runtime.js";
 import { contactAllowed, contactToken } from "./botrank/contact-policy.js";
 import { suppressionFilter } from "./botrank/recommendation-rules.js";
 import { active, assertAllowed, resolveMatch } from "./botrank/recommend.js";
-import { currentIdentity, validatePrivacy } from "./botrank/privacy-policy.js";
+import { currentIdentity, profileConsent, validatePrivacy } from "./botrank/privacy-policy.js";
 import { access, atomic, blocked, decode, denied, digest, stale, table, unavailable } from "./botrank/store.js";
 import { grantDeadline } from "./botrank/search-deadline.js";
 import { clearExpiredGrants } from "./botrank/search.js";
@@ -63,7 +63,15 @@ function pair(store:PlatformStore,owner:string,matchId:string) {
   const db=store.getDatabaseHandle();
   const {mine,peer}=resolveMatch(db,owner,access(db,owner),matchId);
   if(!decode(mine).profileIdentity || !decode(peer).profileIdentity)unavailable();
-  const self=policy(db,mine.id),other=policy(db,peer.id);
+  const self=policy(db,mine.id);
+  let other=db.prepare("SELECT * FROM br_privacy WHERE intent=?").get(peer.id) as Policy|undefined;
+  if(!other){
+    // A scoped recommendation read can check the matched peer's consent
+    // without acquiring their private project, budget or instructions.
+    const grant=profileConsent(db,peer);
+    if(!grant)unavailable();
+    other={...grant,intent:peer.id,project:"",ceiling:"",notes:""};
+  }
   const control=(actor:string)=>db.prepare("SELECT * FROM prechat_controls WHERE match_id=? AND owner=?").get(matchId,actor);
   const ours=control(owner),theirs=control(peer.owner);
   const automatic=db.prepare("SELECT session_json FROM br_prechats WHERE id=?").get(matchId);

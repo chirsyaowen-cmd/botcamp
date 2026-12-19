@@ -27,7 +27,8 @@ export function timelineRequest(store:PlatformStore,owner:string,input:Input){
   }
   if(input["action"]!=="read")forbidden();
   const page=service.read();
-  if(thread===undefined)return page;
+  // Only the owner reads account-wide history. Never disclose other activity to a room delegate.
+  if(thread===undefined)return {...page,has_confirmed_schedule:store.managedSchedules.hasConfirmed(owner)};
   const room=page.rooms.find(r=>r.thread.thread_id===thread);
   if(!room)forbidden();
   // A single-room delegation cannot follow links to another private context.

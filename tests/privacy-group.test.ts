@@ -42,7 +42,12 @@ async function matched(left=false,right=false){
 }
 
 it("keeps both one-time decisions private and creates one ordinary group after mutual consent",async()=>{
-  const {view,input,decide,groups,matchId}=await matched();
+  const {view,input,decide,groups,matchId,intentId}=await matched();
+  const service=botRankFor(store);
+  const card=(await service.request(a,{kind:"list",readOnly:true})).cards[0];
+  if(!card || !intentId)throw Error("Missing card");
+  const notice={source:"match:"+matchId,room:matchId,version:intentId,created:Date.now()};
+  expect(store.notices.matchForNotice(a,notice)?.id).toBe(matchId);
   const alpha=view(a);
   expect(alpha.status).toBe("confirm");
   expect(()=>view(c)).toThrow();
@@ -73,10 +78,25 @@ it("keeps both one-time decisions private and creates one ordinary group after m
   expect(()=>store.getThreadSummaryForActor(room,c)).toThrow();
   expect(matchedGroups(store,a)).toEqual(matchedGroups(store,b));
   expect(matchedGroups(store,a)[0]?.room).toBe(room);
+  expect(store.notices.matchForNotice(a,notice)).toBeUndefined();
+  expect(store.notices.matchForNotice(a,notice,true)?.id).toBe(matchId);
+  await expect(service.request(a,{kind:"evidence",matchId,recommendationId:card.recommendationId}))
+    .rejects.toMatchObject({httpStatus:404});
+  for(const owner of [a,b]){
+    expect((await service.request(owner,{kind:"list",readOnly:true})).cards).toEqual([]);
+    expect((await service.request(owner,{kind:"list"},()=>true,true)).cards).toEqual([]);
+  }
   expect(JSON.stringify(groups())).not.toMatch(/secret|hidden|confidential/);
   store.sendMessage({senderActorId:b,threadId:room,body:"hello"});
   expect(matchedGroups(store,a)).toHaveLength(0);
   expect(groups()).toHaveLength(1);
+  expect((await service.request(b,{kind:"list"})).cards).toEqual([]);
+  const summary="杭州周六上午网球3.5级，只打单打，水平差0.5以内，补充地点";
+  const {draftId}=await service.request(a,{kind:"preview",role:"buddy",previousId:intentId,text:summary});
+  const edited=await service.request(a,{kind:"publish",draftId,summary,disclosed:[],privacy:permissions(false),
+    confirmed:true,previousRevision:1});
+  expect(edited.cards).toEqual([]);
+  expect((await service.request(b,{kind:"list"})).cards).toEqual([]);
 });
 
 it.each([true,false])("asks only the unapproved party and rechecks policy before group creation (reverse %s)",async reverse=>{
@@ -166,6 +186,7 @@ it("never borrows a one-time consent across intents or turns a group into disclo
   privacyRequest(store,b,{op:"group",matchId:other,version:invite.version,decision:"agree",confirmed:true});
   expect(groups()).toHaveLength(1);
   expect(()=>privacyRequest(store,b,{op:"ask",topic:"project",matchId:other,confirmed:true,clientId:"q"})).toThrow();
+  expect((await rank.request(b,{kind:"list"})).cards.map(card=>card.matchId)).toEqual([matchId]);
   expect(view(a).status).toBe("idle");
   expect(view(b).status).toBe("ready");
 });

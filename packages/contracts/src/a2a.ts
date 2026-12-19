@@ -355,6 +355,7 @@ export type ReverseMcpToolName =
   | "personal.specialist_turn"
   | "personal.main_turn"
   | "personal.timeline"
+  | "personal.direct_status"
   | "personal.collaboration_records"
   | "personal.visitor_questions"
   | "personal.schedule_run"
@@ -449,6 +450,8 @@ export interface CollaborationMcpScope {
       }[];
     };
     readonly timeline?: DelegatedTimelineAction;
+    /** Read only the recipient's status for one invitation. Only the recipient can decide. */
+    readonly directInvitation?: {readonly thread_id: string};
     /** A pinned detail or search for the current main assistant. No general listing. */
     readonly collaborationRecords?: DelegatedRecordSelection;
     /** Read only a specific conversation, without permission to list or send. */

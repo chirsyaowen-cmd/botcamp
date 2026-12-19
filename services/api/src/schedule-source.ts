@@ -42,7 +42,8 @@ function enabledSpecialists(store:PlatformStore,owner:string) {
   return db.prepare(`SELECT id,json_extract(data,'$.name') AS name,
     json_extract(data,'$.version') AS version,json_extract(data,'$.engineId') AS engine,
     json_extract(data,'$.methods') AS methods FROM specialist_profiles
-    WHERE owner=? AND json_extract(data,'$.enabled')=1 AND COALESCE(json_extract(data,'$.deleted'),0)=0`)
+    WHERE owner=? AND CAST(json_extract(data,'$.enabled') AS TEXT) IN ('1','true')
+    AND COALESCE(CAST(json_extract(data,'$.deleted') AS TEXT),'0') IN ('0','false')`)
     .all(owner).map(row=>({handle:specialistPrefix+String(row["id"]),name:String(row["name"]),
       version:Number(row["version"]),engineId:row["engine"] as string|null,
       methods:JSON.parse(String(row["methods"])) as string[]}));

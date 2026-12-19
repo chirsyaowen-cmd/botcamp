@@ -231,6 +231,8 @@ const personalTools: readonly ReverseMcpToolDescriptor[] = Object.freeze([
     inputSchema:{type:"object",additionalProperties:false,properties:{}}},
   {name:"personal.visitor_questions",description:"Read one delegated question thread. Cannot list conversations or send messages.",
     inputSchema:{type:"object",additionalProperties:false,properties:{offset:{type:"integer",minimum:0}}}},
+  {name:"personal.direct_status",description:"Check one selected incoming invitation. Only the recipient may reply or decline.",
+    inputSchema:{type:"object",additionalProperties:false,properties:{}}},
   {name:"personal.collaboration_records",description:"Read only the private collaboration or search selected by the owner for their main assistant.",
     inputSchema:{type:"object",additionalProperties:false,properties:{}}},
   {name:"personal.pending",description:"Get only the owner's pending project count.",
@@ -890,6 +892,7 @@ class CollaborationTools {
     const feedback = structuredClone(scope.personal?.recommendationFeedback);
     const selection = recordSelection(scope.personal?.collaborationRecords);
     const questions = questionSelection(scope.personal?.visitorQuestions);
+    const invitation = scope.personal?.directInvitation?.thread_id;
     this.#scope = {
       projectIds: [...scope.projectIds],
       personal: {
@@ -907,6 +910,8 @@ class CollaborationTools {
         ...(scope.personal?.publicWork ? {publicWork: {...scope.personal.publicWork}} : {}),
         ...(scope.personal?.mainTurn ? {mainTurn: structuredClone(scope.personal.mainTurn)} : {}),
         ...(scope.personal?.timeline ? {timeline: {...scope.personal.timeline}} : {}),
+        ...(typeof invitation === "string" && invitation && invitation.trim() === invitation
+          ? {directInvitation: {thread_id: invitation}} : {}),
         ...(selection ? {collaborationRecords: selection} : {}),
         ...(questions ? {visitorQuestions: questions} : {}),
         drafts:scope.personal?.drafts===true,pendingCount:scope.personal?.pendingCount===true,
@@ -935,6 +940,7 @@ class CollaborationTools {
 
   // Resolve the session on every request. Never forward caller-supplied action objects.
   async #request(path: string, message?: {action:"delegated";id:string;client_id:string;text:string} | ConfirmedPostInput | {kind:"status"} | NonNullable<CollaborationMcpScope["personal"]>["mainTurn"] | Extract<V55Action, { kind: "message" }> | RegionAction | RankAction |
+    {action:"direct_status";thread_id:string} |
     DelegatedPrivacyAction | DelegatedTimelineAction | DelegatedRecordSelection |
     (DelegatedVisitorQuestions & {action:"read"; offset:number}) | Extract<CircleHubAction, { kind: "view" | "suggest" }>) {
     let response: Response;
@@ -950,6 +956,8 @@ class CollaborationTools {
     } catch {
       if (path === "/v1/platform/visitor-questions/assistant")
         throw new ReverseMcpError("Unable to read this conversation.", 502, "NETWORK_ERROR");
+      if (path === "/v1/platform/im/inbox")
+        throw new ReverseMcpError("Unable to read invitation status. Retry the read.", 502, "NETWORK_ERROR");
       if (path === "/v1/platform/collaboration-records/assistant")
         throw new ReverseMcpError("Unable to read collaboration records.", 502, "NETWORK_ERROR");
       if (message && "kind" in message && message.kind === "evidence")
@@ -977,6 +985,7 @@ class CollaborationTools {
     tools.push(...personalTools.filter(t => t.name === "personal.main_turn" ? !!personal?.mainTurn :
       t.name === "personal.timeline" ? !!personal?.timeline :
       t.name === "personal.visitor_questions" ? !!personal?.visitorQuestions :
+      t.name === "personal.direct_status" ? !!personal?.directInvitation :
       t.name === "personal.collaboration_records" ? !!personal?.collaborationRecords :
       t.name === "personal.recommendation_feedback" ? !!personal?.recommendationFeedback :
       t.name === "personal.specialist_turn" ? !!personal?.specialistTurn :
@@ -1264,6 +1273,15 @@ class CollaborationTools {
         if ("id" in selection && records.length !== 1)
           throw new ReverseMcpError("Record unavailable.", 403, "FORBIDDEN_RESOURCE_DOMAIN");
         return done({records});
+      }
+      if (tool_name === "personal.direct_status") {
+        const thread_id = this.#scope.personal?.directInvitation?.thread_id;
+        if (!thread_id) throw humanOnly();
+        const result = await this.#request("/v1/platform/im/inbox", {action:"direct_status", thread_id}) as
+          {thread_id?: string; status?: string};
+        if (result?.thread_id !== thread_id || (result.status !== "pending" && result.status !== "declined"))
+          throw new ReverseMcpError("Invalid invitation response.", 502, "INVALID_UPSTREAM_RESPONSE");
+        return done({thread_id, status:result.status});
       }
       if (tool_name === "personal.timeline") {
         const grant = this.#scope.personal?.timeline;

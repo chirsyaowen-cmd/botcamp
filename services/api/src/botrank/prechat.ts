@@ -4,6 +4,7 @@ import { BotCampApiError, type PrechatAction, type PrechatMessage, type PrechatS
 import type { CloudLlmDriver } from "../cloud-llm-driver.js";
 import type { PlatformStore } from "../platform-store.js";
 import { rankContext } from "../storage/pg-runtime.js";
+import { profileConsent } from "./privacy-policy.js";
 import { fieldLabel } from "./constraints.js";
 import { automaticConditions } from "./condition-sources.js";
 import { observeMatch, watchState } from "./watch.js";
@@ -12,13 +13,13 @@ import { defaultCommunicationBudget, defaultRounds } from "./negotiation.js";
 import { contactStopped, planPrechat, prechatReport, type PrechatDecision, type PrechatInput } from "./prechat-agent.js";
 import { authorizedGrant, getGrant, initGrants } from "./prechat-grant.js";
 import { prechatExpiry } from "./prechat-time.js";
-import { hiddenOpportunity, recommendations, resolveMatch } from "./recommend.js";
+import { hasMatchRoom, hiddenOpportunity, recommendations, resolveMatch } from "./recommend.js";
 import { selectedCandidate } from "./search-context.js";
 import { grantDeadline } from "./search-deadline.js";
 import { suppressionFilter } from "./recommendation-rules.js";
 import type { BotRankIndex } from "./retrieval.js";
 import { contactAllowed, isPaused } from "./contact-policy.js";
-import { access, blocked, decode, denied, digest, pairKey, stale, table, unavailable } from "./store.js";
+import { access, blocked, decode, denied, digest, matchedImWrite, pairKey, stale, table, unavailable } from "./store.js";
 
 type Side = 0 | 1;
 type Pair<T> = [T,T];
@@ -95,6 +96,7 @@ function schema(db: DatabaseSync) {
     CREATE TABLE IF NOT EXISTS br_prechat_resumes(
       owner TEXT PRIMARY KEY REFERENCES platform_actors(actor_id) ON DELETE CASCADE, cutoff INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS br_prechat_revisions(intent TEXT PRIMARY KEY, root TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS br_prechat_root ON br_prechat_revisions(root);
     CREATE TABLE IF NOT EXISTS br_prechats(
       id TEXT PRIMARY KEY, first_intent TEXT NOT NULL, second_intent TEXT NOT NULL,
       first_owner TEXT NOT NULL, second_owner TEXT NOT NULL, version INTEGER NOT NULL,
@@ -142,10 +144,6 @@ class Prechats {
     if (!saved.changes) stale();
   }
 
-  private grouped(id:string) {
-    return table(this.db,"br_group_rooms") && !!this.db.prepare("SELECT 1 FROM br_group_rooms WHERE pair=?").get(id);
-  }
-
   // Only a delivery decision crosses the participants' private contexts.
   // A rule that ended after this turn was queued still invalidates that turn.
   private withheld({mine,peer}:ReturnType<typeof resolveMatch>, now:number, since?:number) {
@@ -157,7 +155,7 @@ class Prechats {
   private credentials(c: Session, automaticAt?:number) {
     const [first,second] = c.parties;
     const match = resolveMatch(this.db,first.owner,access(this.db,first.owner,undefined,true),c.id);
-    if (this.grouped(c.id) || !hasSharedSubject(this.db,match)) denied();
+    if (hasMatchRoom(this.db,c.id) || !hasSharedSubject(this.db,match)) denied();
     const {mine,peer}=match;
     if (mine.id!==first.intent || peer.id!==second.intent || second.owner!==peer.owner) denied();
     if (automaticAt!==undefined && (this.withheld(match,automaticAt,c.queuedAt??(c.due??automaticAt)-nextTurn) ||
@@ -204,12 +202,21 @@ class Prechats {
   discover(owner: string, result: RankView, selected?:string, now=Date.now(), readOnly=false) {
     if (!result.intentId || !result.cards.length) return false;
     const local = authorizedGrant(this.store,result.intentId,owner);
+    // Read the bounded slate once, including legacy rooms and existing
+    // conversations that must remain visible after a grant has ended.
+    const ids=result.cards.filter(card=>!card.external).map(card=>card.matchId);
+    if(!ids.length)return false;
+    const slots=ids.map(()=>"?").join(",");
+    const grouped=new Set(table(this.db,"br_group_rooms") ? this.db.prepare(
+      `SELECT pair FROM br_group_rooms WHERE pair IN (${slots})`).all(...ids).map(row=>row.pair) : []);
+    const chats=new Set(this.db.prepare(
+      `SELECT id FROM br_prechats WHERE id IN (${slots})`).all(...ids).map(row=>row.id));
     for (const card of result.cards) {
-      if (card.external || this.grouped(card.matchId)) continue;
+      if (card.external || grouped.has(card.matchId)) continue;
       if (card.negotiationId && !this.db.prepare(`SELECT 1 FROM botrank_negotiations
         WHERE match_id=? AND json_extract(session_json,'$.state') IN ('stopped','expired')`).get(card.matchId)) continue;
       const id = card.matchId;
-      const existing=this.db.prepare("SELECT 1 FROM br_prechats WHERE id=?").get(id);
+      const existing=chats.has(id);
       if (existing) {
         card.prechatId=id;
         if (selected!==id) continue;
@@ -323,7 +330,7 @@ class Prechats {
     if (isPaused(this.db,owner)) return;
     this.db.prepare(`INSERT INTO br_prechat_resumes(owner,cutoff) VALUES(?,?)
       ON CONFLICT(owner) DO UPDATE SET cutoff=excluded.cutoff`).run(owner,now);
-    if ((!allowContact && !chosen) || (chosen && this.grouped(chosen))) return;
+    if ((!allowContact && !chosen) || (chosen && hasMatchRoom(this.db,chosen))) return;
     const scope=access(this.db,owner,undefined,true);
     const rows=this.db.prepare(`SELECT i.id FROM br_intents i JOIN br_prechat_grants g ON g.intent=i.id
       WHERE i.scope='members' AND i.owner=? AND i.status='active' AND i.version=? AND i.expires>?
@@ -361,7 +368,7 @@ class Prechats {
 
   private authorization(c:Session) {
     const versions=c.parties.flatMap(p=>[getGrant(this.db,p.intent)?.version,
-      this.db.prepare("SELECT revision FROM br_privacy WHERE intent=?").get(p.intent)?.revision]);
+      profileConsent(this.db,{id:p.intent,owner:p.owner,scope:"members"})?.revision]);
     return {key:digest(c.id,JSON.stringify(versions)),initial:versions.every(v=>v===1 || v===undefined)};
   }
 
@@ -435,13 +442,16 @@ class Prechats {
     const owner=c.parties[side].owner;
     const bot=this.store.projectReviews.main(owner);
     if (!bot) denied();
-    const {thread,memberActorIds:members}=this.store.createOrGetDirectThread(owner,bot.handle);
-    if (thread.thread_kind!=="direct" || thread.is_agent_task || members.length!==2 ||
-      !members.includes(owner) || !members.includes(bot.actor_id)) denied();
-    const alias=c.parties[other(side)].alias;
-    this.store.sendMessage({threadId:thread.thread_id,senderActorId:bot.actor_id,
-      body:alias+" · "+body+"\n请在「消息 → Agent 沟通中」查看。",excerptReceipt:true,
-      clientMessageId:"prechat:"+digest(c.id,owner,String(c.version),body)});
+    matchedImWrite(this.db,c.parties.map(p=>p.owner),()=>{
+      const {thread,memberActorIds:members}=this.store.createOrGetDirectThread(owner,bot.handle);
+      if (thread.thread_kind!=="direct" || thread.is_agent_task || members.length!==2 ||
+        !members.includes(owner) || !members.includes(bot.actor_id)) denied();
+      const alias=c.parties[other(side)].alias;
+      this.store.sendMessage({threadId:thread.thread_id,senderActorId:bot.actor_id,
+        body:alias+" · "+body+"\n请在「消息 → Agent 沟通中」查看。",excerptReceipt:true,
+        clientMessageId:"prechat:"+digest(c.id,owner,String(c.version),body)});
+      return undefined;
+    });
   }
 
   private append(c: Session, side: Side, source: PrechatMessage["source"], text: string, now: number) {

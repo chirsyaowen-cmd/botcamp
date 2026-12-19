@@ -55,9 +55,28 @@ it("shows a paged archive and legacy private work without including similarly na
   expect(rooms[0]?.messages).toHaveLength(301);
   expect(rooms[0]?.messages[0]?.message_id).toBe(first);
   expect(rooms[1]?.draft?.task_id).toBe(task.task_id);
+  expect(rooms[1]?.has_delivery).toBe(true);
   expect(rooms[1]?.messages.map(m => m.message_id)).toEqual([old]);
   expect(() => archive.move(excluded, personal)).toThrow();
   expect(() => archive.move(first, shared)).toThrow();
+});
+
+it("counts only the owner's delivered tasks, even when a later attempt fails in that room", () => {
+  const {owner, other, room, send, timeline, restart} = fixture();
+  const first = room("first");
+  const add = (status: "queued" | "failed" | "delivered") => store.createWorkspaceTask({
+    threadId: first, messageId: send(first, status), title: "撰稿", goal: "写作", status,
+    requestedByActorId: owner, assignedBotActorId: main,
+  });
+  send(first, "讨论");
+  add("queued");
+  add("failed");
+  expect(timeline().read().rooms[0]?.has_delivery).toBe(false);
+  add("delivered");
+  expect(timeline().read().rooms[0]?.has_delivery).toBe(true);
+  add("failed");
+  expect(restart().read().rooms[0]?.has_delivery).toBe(true);
+  expect(timeline(other).read().rooms).toEqual([]);
 });
 
 it("persists corrections for daily and task messages without changing execution history or upload scope", () => {

@@ -14219,6 +14219,8 @@ export class PlatformStore {
     }
 
     assertGroupWritable(this.db, params.threadId);
+    this.inbox.checkDirect(params.threadId,params.senderActorId,
+      messageKind==="text" || messageKind==="forward" ? "message" : "task");
     const maxSeqRow = this.db
       .prepare(
         "SELECT COALESCE(MAX(seq), 0) AS max_seq FROM im_messages WHERE thread_id = ?",
@@ -14797,9 +14799,6 @@ export class PlatformStore {
         clientMessageId: params.clientMessageId ?? null,
       });
 
-      if (this.inbox.enabled && !inserted.deduplicated && thread.thread_kind==="direct" && thread.is_saved_messages!==1) {
-        this.inbox.checkDirect(thread.thread_id,params.senderActorId);
-      }
       if (this.inbox.enabled && !inserted.deduplicated && thread.thread_kind === "group" &&
           inserted.message.sender.kind === "human" && (messageKind === "text" || messageKind === "forward")) {
         this.inbox.recordIntroductionReply(thread.thread_id, params.senderActorId, inserted.message.message_id);
@@ -15128,6 +15127,7 @@ export class PlatformStore {
       msgRow.sender_actor_id,
     );
     if (thread.thread_kind === "direct" && thread.is_saved_messages !== 1) {
+      this.inbox.checkDirect(thread.thread_id,params.actorId);
       const peerRow = this.prepareStmt(
         "SELECT actor_id FROM im_members WHERE thread_id = ? AND actor_id != ? LIMIT 1",
       ).get(thread.thread_id, params.actorId) as
@@ -15547,6 +15547,7 @@ export class PlatformStore {
       const tid = params.threadId.trim();
       this.requireThreadMembership(tid, uploader.actor_id, false);
       assertGroupWritable(this.db,tid);
+      this.inbox.checkDirect(tid,uploader.actor_id);
       boundThreadId = tid;
     }
 
@@ -15591,6 +15592,8 @@ export class PlatformStore {
 
   private publishUpload(staged: ReturnType<PlatformStore["stageUpload"]>): PlatformUploadView {
     const { uploader, safeFilename, boundThreadId, decoded, mimeType, isImage, sha256, textExcerpt, uploadId } = staged;
+    // Object storage may have completed after a concurrent decline.
+    if (boundThreadId) this.inbox.checkDirect(boundThreadId,uploader.actor_id);
     const nowIso = new Date().toISOString();
 
     let storageMode: "fs_sha256" | "inline_base64";
@@ -15828,6 +15831,7 @@ export class PlatformStore {
         "Only the original sender can edit this message.",
       );
     }
+    this.inbox.checkDirect(row.thread_id,params.actorId);
     if (row.message_kind === "system") {
       throw new BotCampApiError(
         API_ERROR_CODES.VALIDATION_FAILED,
@@ -23086,6 +23090,7 @@ export class PlatformStore {
   }): WorkspaceTaskView {
     if (params.threadId) assertGroupWritable(this.db,params.threadId);
     const nowIso = params.createdAt ?? new Date().toISOString();
+    if (params.threadId) this.inbox.checkDirect(params.threadId,params.requestedByActorId,"task");
     const updatedIso = params.updatedAt ?? nowIso;
     const taskId =
       params.explicitTaskId ??
@@ -35891,6 +35896,7 @@ export class PlatformStore {
         false,
       );
       resolvedThreadId = params.targetThreadId.trim();
+      this.inbox.checkDirect(resolvedThreadId,viewer.actor_id,"task");
     } else {
       const dm = this.createOrGetDirectThread(viewer.actor_id, chosenBotRow.handle);
       resolvedThreadId = dm.thread.thread_id;

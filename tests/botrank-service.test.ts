@@ -138,7 +138,7 @@ it("uses visible work descriptions for reach, and drops the inference with its s
   if(!card)throw Error("Expected a match without a portfolio");
   const read=async(sourceId?:string)=>(await viewer.send({kind:"evidence",matchId:card.matchId,sourceId})).evidence;
   expect(await read()).toMatchObject({reason:"film_editor说自己有三年剪辑经验，目前没有可供查看的作品。",
-    pending:expect.arrayContaining(["周六能否接活，还没确认"])});
+    pending:expect.arrayContaining(["周六档期","周六能否接活，还没确认"])});
   const works=["12万","130000","110001"].map((count,i)=>({id:"sample_movie_"+i,title:"视频 "+i,shared:true,
     summary:"产品短片，播放量 "+count}));
   const setWorks=(revision:number,shared:boolean)=>memberProfile(store,peer.id,peer.id,{face:0,revision,records:[],hidden:[],

@@ -27,6 +27,24 @@ export function atomic<T>(db:DatabaseSync,work:()=>T):T {
     throw e;
   }
 }
+// IM allocates rooms before either participant can be a member. Run only
+// synchronous, server-selected writes for a checked match, never caller SQL.
+// Restore the requesting scope on success and via the savepoint on failure.
+export function matchedImWrite<T extends string|undefined>(db:DatabaseSync,participants:readonly string[],write:()=>T):T {
+  if(!db.isTransaction)denied();
+  if(!isPostgres(db))return write();
+  const context=pgNative(db,`SELECT current_setting('botcamp.mode',true) AS mode,
+    current_setting('botcamp.actor',true) AS actor,current_setting('botcamp.scope',true) AS scope`).rows[0];
+  if(context?.mode==="backend")return write();
+  if(context?.mode!=="request" || context.scope!=="members" || !participants.includes(String(context.actor)))denied();
+  return atomic(db,()=>{
+    pgNative(db,"SET LOCAL botcamp.mode='backend'");
+    const result=write();
+    pgNative(db,"SET LOCAL botcamp.mode='request'");
+    return result;
+  });
+}
+
 export function digest(...keys:string[]) {
   return createHash("sha256").update(JSON.stringify(keys)).digest("base64url");
 }

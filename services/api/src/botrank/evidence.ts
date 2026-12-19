@@ -5,7 +5,8 @@ import { evidenceChat } from "../privacy.js";
 import { sharedPreview } from "../privacy-files.js";
 import { clean, invalid } from "../circle-rules.js";
 import { currentConditions, statementConditions } from "./condition-sources.js";
-import { assertAllowed, resolveMatch } from "./recommend.js";
+import { profileConsent } from "./privacy-policy.js";
+import { assertAllowed, hasMatchRoom, resolveMatch } from "./recommend.js";
 import { watchState } from "./watch.js";
 import { type Access, decode, denied, digest, learning, unavailable } from "./store.js";
 
@@ -36,10 +37,12 @@ export function recommendationEvidence(store:PlatformStore,owner:string,g:Access
     const trace=learning(db).trace(owner,clean(a.recommendationId,128,"推荐"));
     if(!trace || trace.scope!==g.scope || trace.intentId!==mine.id || trace.candidateId!==peer.id || trace.matchId!==matchId)
       unavailable();
+    // Refreshing an open card must retire it as soon as a room exists.
+    // Historical access to the conversation is handled independently.
+    if(a.kind==="evidence" && hasMatchRoom(db,matchId))unavailable();
   }
   const left=decode(mine),right=decode(peer);
-  const identity=!!(left.profileIdentity && right.profileIdentity &&
-    db.prepare("SELECT COUNT(*) AS n FROM br_privacy WHERE intent IN (?,?)").get(mine.id,peer.id)?.n===2);
+  const identity=!!(left.profileIdentity && right.profileIdentity && profileConsent(db,mine) && profileConsent(db,peer));
   const name=identity || !right.profileIdentity?peer.alias:"对方";
   const sources:RecommendationSource[]=[];
   const popular:string[]=[];
@@ -118,8 +121,10 @@ export function recommendationEvidence(store:PlatformStore,owner:string,g:Access
       statementConditions(peer.summary).find(c=>c.key==="schedule");
     if(availability?.value.startsWith(day) && availability.value.endsWith("没空"))
       pending.push(requested+"档期有冲突，需要重新核对");
-    else if(!sameDay.some(c=>c.key==="scope"))pending.push(requested+
-      (left.role==="demand"?"能否接活，还没确认":"能否一起安排，还没确认"));
+    else if(!sameDay.some(c=>c.key==="scope")){
+      if(!availability?.value.startsWith(day))pending.push(requested+"档期");
+      pending.push(requested+(left.role==="demand"?"能否接活，还没确认":"能否一起安排，还没确认"));
+    }
   }
   const missing=decision.missing.filter(label=>!(requested && label==="时间") &&
     !(pending.length && (label==="具体合作条件" || (left.role==="demand" && label==="合作意愿"))));
