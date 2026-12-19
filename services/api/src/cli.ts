@@ -8,6 +8,7 @@ import { parseArgs } from "node:util";
 import {
   API_ERROR_CODES, BotCampApiError, changeShelf, emptyShelf, shelfScope, collaborationEndpoint, draftComparisonEndpoint, scheduleRunEndpoint,
   parseSchedule, type ScheduleChoices, isMessageSelection, readSelectedMessage,
+  type VisitorQuestionTarget,
   type ApiErrorEnvelope, type LocalGoal, type PrivateShelf, type ShelfChange,
   type V55Action, type V55Home, type RegionAction, type RegionHome,
 } from "@botcamp/contracts";
@@ -528,6 +529,16 @@ async function collabCommand(args: readonly string[], stdinFd: number) {
     selection: "Supply thread_id, message_id, seq and updated_at from one group text or private recommendation notice.",
     scope: "Returns only the selected text or matching opportunities. Does not mark as read or authorize contact.",
   };
+  if (args[0] === "questions" && ["--help","-h"].includes(args[1] ?? "")) return {
+    usage: "collab questions --api-url URL --json - (BOTCAMP_SESSION_TOKEN)",
+    target: {action:"target", owner_id:"…", work_id:"…"},
+    visibility: "Omit work_id for a profile. Review the target before sending. The owner can read the questions and replies.",
+    history: {action:"history", owner_id:"…", agent_id:"…", target_id:"…"},
+    send: {action:"send", owner_id:"…", agent_id:"…", target_id:"…", question:"…", client_message_id:"…"},
+    retry: "Include work_id when asking about a work. Retry an uncertain send unchanged with the same client_message_id.",
+    inbox: {action:"inbox"},
+    read: {action:"read", id:"…", offset:0},
+  };
   if (args[0] === "records" && ["--help","-h"].includes(args[1] ?? "")) return {
     usage: "collab records --api-url URL [--json -] (BOTCAMP_SESSION_TOKEN)",
     list: "Omit the input to read your own collaboration records.",
@@ -559,8 +570,9 @@ async function collabCommand(args: readonly string[], stdinFd: number) {
     privacy: "collab privacy --help",
     compare: 'collab compare-drafts --api-url URL --json \'{"task_id":"…","from_artifact_id":"…","to_artifact_id":"…"}\'',
     publish: "collab publish-confirmed --api-url URL --json - (human-approved author_actor_id, client_post_id, body, confirmed:true and draft_source:null or {task_id,artifact_id,revision,content}; retry unchanged)",
-    actions: ["home", "review-consent", "main", "timeline", "records", "read-message", "specialists","schedules","privacy", "compare-drafts", "publish-confirmed", ...collabActions, "shelf","botrank","personal","mobile-notify"],
+    actions: ["home", "review-consent", "main", "timeline", "records", "read-message","questions", "specialists","schedules","privacy", "compare-drafts", "publish-confirmed", ...collabActions, "shelf","botrank","personal","mobile-notify"],
     records: "collab records --help",
+    questions: "collab questions --help",
     timeline: "collab timeline --help",
     privateTask: "Main Agent requests are routed automatically. If asked to clarify, resubmit the same text with the owner’s choice as confirm_thread_id. To quote a version, supply task_thread_id and pass its draft_message_id as reply_to_message_id. For a selected passage add draft_source {task_id,revision,expected_revision,artifact_id,selection:{start,text}} (UTF-16 offset).",
     regional: "collab region --help",
@@ -585,7 +597,7 @@ async function collabCommand(args: readonly string[], stdinFd: number) {
   const apiUrl = values["api-url"]?.trim().replace(/\/+$/, "");
   const file = values["shelf-file"]?.trim();
   const token = (values.token ?? process.env["BOTCAMP_SESSION_TOKEN"])?.trim();
-  if (!action || !(regional ? [...regionalReads,...regionActions] : ["home","main","timeline","records","read-message","specialists","schedules","privacy","compare-drafts","publish-confirmed","review-consent","shelf","circle","botrank","personal","mobile-notify",...collabActions]).includes(action)) invalidCli("Unknown action. See collab --help.");
+  if (!action || !(regional ? [...regionalReads,...regionActions] : ["home","main","timeline","records","read-message","questions","specialists","schedules","privacy","compare-drafts","publish-confirmed","review-consent","shelf","circle","botrank","personal","mobile-notify",...collabActions]).includes(action)) invalidCli("Unknown action. See collab --help.");
   if ([apiUrl, dbPath, values.postgres].filter(Boolean).length !== 1)
     invalidCli("Choose exactly one of --api-url, --db-path and --postgres.");
   const pg=values.postgres ? postgresFromEnv(process.env) : undefined;
@@ -593,7 +605,7 @@ async function collabCommand(args: readonly string[], stdinFd: number) {
   if (regional && !apiUrl) invalidCli("Regional commands require the home gateway --api-url.");
   if (apiUrl) {
     const url = new URL(apiUrl);
-    if ((regional || ["main","timeline","records","read-message","specialists","schedules","privacy","compare-drafts","publish-confirmed","review-consent","botrank","personal","mobile-notify","submit-step"].includes(action)) && url.protocol !== "https:" && !["localhost","127.0.0.1","[::1]"].includes(url.hostname)) {
+    if ((regional || ["main","timeline","records","read-message","questions","specialists","schedules","privacy","compare-drafts","publish-confirmed","review-consent","botrank","personal","mobile-notify","submit-step"].includes(action)) && url.protocol !== "https:" && !["localhost","127.0.0.1","[::1]"].includes(url.hostname)) {
       invalidCli("Regional commands require HTTPS outside loopback.");
     }
     if (!["https:", "http:"].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
@@ -620,13 +632,18 @@ async function collabCommand(args: readonly string[], stdinFd: number) {
     try {
       response = await fetch(apiUrl + route, {
         method, redirect: "error",
-        signal: AbortSignal.timeout(action === "schedules" && payload?.action === "trial" ? 90_000 :
+        signal: AbortSignal.timeout((action === "schedules" && payload?.action === "trial") ||
+          (action === "questions" && payload?.action === "send") ? 90_000 :
           (action === "circle" && payload?.useModel === true) || action === "botrank" ? 50_000 : 30_000),
         headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
         ...(payload ? { body: JSON.stringify(payload) } : {}),
       });
       result = await response.json();
     } catch {
+      if (action === "questions")
+        throw new BotCampApiError(API_ERROR_CODES.OUTCOME_UNKNOWN_RECONCILE_REQUIRED, 502,
+          payload?.action === "send" ? "Check history and retry unchanged with the same client_message_id."
+            : "Unable to read the question service. Retry the read.", true);
       if (action === "records")
         throw new BotCampApiError(API_ERROR_CODES.OUTCOME_UNKNOWN_RECONCILE_REQUIRED, 502,
           "Unable to read collaboration records. Retry the read.", true);
@@ -703,6 +720,23 @@ async function collabCommand(args: readonly string[], stdinFd: number) {
   if (action === "specialists") {
     if (!apiUrl) invalidCli("Specialist operations require --api-url.");
     return request("/v1/platform/specialists", input);
+  }
+  if (action === "questions") {
+    if (!apiUrl) invalidCli("Visitor questions require --api-url.");
+    if (input.action !== "target") return request("/v1/platform/visitor-questions", input);
+    const {owner_id, work_id} = input;
+    if (typeof owner_id !== "string" || !/^[\w-]+$/.test(owner_id) ||
+        (work_id !== undefined && (typeof work_id !== "string" || !work_id.trim())) ||
+        Object.keys(input).some(k => !["action","owner_id","work_id"].includes(k)))
+      invalidCli("Specify owner_id and an optional work_id.");
+    const profile = await request("/v1/platform/portfolio/" + owner_id) as {
+      question_target?: VisitorQuestionTarget;
+      works?: {id:string; question_target?:VisitorQuestionTarget}[];
+    };
+    const target = work_id === undefined ? profile.question_target : profile.works?.find(w => w.id === work_id)?.question_target;
+    if (!target || target.owner_id !== owner_id || target.work_id !== work_id || !target.agent_id || !target.target_id)
+      throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403, "Question recipient unavailable.");
+    return {question_target:target, visibility:"The owner can read your questions and the replies."};
   }
   if (action === "records") {
     if (!apiUrl) invalidCli("Collaboration records require --api-url.");

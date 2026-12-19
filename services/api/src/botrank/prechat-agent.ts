@@ -1,8 +1,7 @@
-import { setTimeout as wait } from "node:timers/promises";
 import type { BotRankTerms, PrechatGrant, PrechatMessage, PrechatTopic } from "@botcamp/contracts";
 import type { CloudLlmDriver } from "../cloud-llm-driver.js";
 import type { PlatformStore } from "../platform-store.js";
-import { specialistEngine } from "../specialist-execution.js";
+import { selectApprovedReply } from "../agent-choice.js";
 import { safePrechatText } from "./prechat-grant.js";
 import { delegatedCounteroffer } from "./negotiation-policy.js";
 
@@ -201,61 +200,13 @@ function choicesFor(input: PrechatInput): Choice[] {
 
 const prompt = "你是预聊助手。根据核对进度选择一个获准的动作。优先回答对方提到的主题，再核对缺项，最后拟方案。同等条件优先靠前选项。不确定或需要本人决定时选 0。只返回编号。";
 
-// The device and cloud selector see a closed vocabulary and booleans.
-// Message bodies, approved alternatives, and owner instructions stay local.
-function selectionPrompt(history: PrechatMessage[], choices: Choice[]) {
+function selectionChoices(history: PrechatMessage[], choices: Choice[]) {
   const {mine, peer, same} = progress(history);
   const last = history.at(-1)?.text ?? "";
-  return JSON.stringify({choices:choices.map(({topic,action},i)=>({
-    id:i+1, topic, action, requested:cues[topic].test(last),
+  return choices.map(({topic,action,text})=>({text, selector:{
+    topic, action, requested:cues[topic].test(last),
     sent:!!mine[topic], received:!!peer[topic], aligned:same.includes(topic),
-  }))});
-}
-
-async function choose(store:PlatformStore, input:PrechatInput, choices:Choice[], driver?:CloudLlmDriver) {
-  const {owner, agentId} = input;
-  const bot = store.projectReviews.main(owner);
-  if (!bot || bot.actor_id !== agentId || !input.allowed()) return;
-  const engine = specialistEngine(store,owner);
-  if (!engine.available) return;
-  if (engine.engine === "builtin") return choices[0]?.text;
-  const valid = () => {
-    try { return input.allowed() && specialistEngine(store,owner).id === engine.id; }
-    catch { return false; }
-  };
-  const content = selectionPrompt(input.history, choices);
-  store.ledger.resolveBillingAttribution({actorId:owner, resourceDomain:"personal", domainSpaceId:"personal:"+owner,
-    billingMode:"external_unobserved", checkQuota:true});
-  let result: string | undefined;
-  const timeout = AbortSignal.timeout(60_000);
-  if (engine.engine === "local_oar") {
-    const device = store.v55Execution.listDevices(owner).find(d=>d.online);
-    if (!device || !valid()) return;
-    const queue = store.v55Execution;
-    const job = queue.enqueuePrivateTurn({ownerActorId:owner,botActorId:agentId,deviceId:device.device_id,
-      expiresAt:new Date(Date.now()+60_000).toISOString(),prompt:prompt+"\n"+content},()=>!timeout.aborted && valid());
-    try {
-      while (!timeout.aborted && valid()) {
-        const receipt = queue.read(job.jobId);
-        if (receipt.status === "completed") {result = receipt.text ?? undefined; break;}
-        if (receipt.status === "failed" || receipt.status === "canceled") break;
-        await wait(250);
-      }
-    } finally {job.close();}
-  } else if (bot.cloud_provider_id && driver) {
-    const config = store.getCloudProviderSecretForActor(bot.cloud_provider_id,owner);
-    if (!config?.api_key || !valid()) return;
-    const controller = new AbortController();
-    const timer = setInterval(() => { if (!valid()) controller.abort(); }, 250);
-    try {
-      const reply = await driver.streamCompletion({protocol:config.protocol, baseUrl:config.base_url,
-        apiKey:config.api_key, model:bot.cloud_model || config.default_model, systemPrompt:prompt,
-        messages:[{role:"user",content}], signal:AbortSignal.any([controller.signal,timeout])});
-      result = reply.fullText;
-    } finally {clearInterval(timer);}
-  }
-  const id = result?.trim();
-  if (id && /^[1-9]$/u.test(id) && !timeout.aborted && valid()) return choices[Number(id)-1]?.text;
+  }}));
 }
 
 export async function planPrechat(store:PlatformStore, input:PrechatInput, driver?:CloudLlmDriver):Promise<PrechatDecision> {
@@ -268,7 +219,7 @@ export async function planPrechat(store:PlatformStore, input:PrechatInput, drive
     return {state:disagreement ? "stalled" : "review",report:prechatReport(history)};
   }
   try {
-    const text = await choose(store,input,choices,driver);
+    const text = await selectApprovedReply(store,input,prompt,selectionChoices(history,choices),driver);
     if (text && input.allowed()) return {text};
   } catch { /* A partial result, stale authorization or provider failure cannot authorize a send. */ }
   return {state:"review", report:prechatReport(history)};

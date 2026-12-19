@@ -19,6 +19,8 @@ import type {
   DelegatedCollaborationRecord,
   DelegatedRecordSelection,
   DelegatedTimelineAction,
+  DelegatedVisitorQuestions,
+  VisitorQuestionPage,
   ReverseMcpToolCallInput,
   ReverseMcpToolCallResult,
   ReverseMcpToolName,
@@ -227,6 +229,8 @@ const personalTools: readonly ReverseMcpToolDescriptor[] = Object.freeze([
     inputSchema:{type:"object",additionalProperties:false,properties:{}}},
   {name:"personal.timeline",description:"Read the one task or apply the one message classification selected by the owner.",
     inputSchema:{type:"object",additionalProperties:false,properties:{}}},
+  {name:"personal.visitor_questions",description:"Read one delegated question thread. Cannot list conversations or send messages.",
+    inputSchema:{type:"object",additionalProperties:false,properties:{offset:{type:"integer",minimum:0}}}},
   {name:"personal.collaboration_records",description:"Read only the private collaboration or search selected by the owner for their main assistant.",
     inputSchema:{type:"object",additionalProperties:false,properties:{}}},
   {name:"personal.pending",description:"Get only the owner's pending project count.",
@@ -851,6 +855,29 @@ function recordSelection(selection?: DelegatedRecordSelection): DelegatedRecordS
   }
 }
 
+function questionSelection(grant?: DelegatedVisitorQuestions): DelegatedVisitorQuestions | undefined {
+  if (!grant || typeof grant.id !== "string" || !grant.id.trim() ||
+      typeof grant.main_id !== "string" || !grant.main_id.trim() || Object.keys(grant).length !== 2) return;
+  return {id:grant.id, main_id:grant.main_id};
+}
+
+// A response for another thread, a full mailbox or private gateway metadata
+// must never reach a delegated reader, even if an old gateway ignores the id.
+function questionPage(result: VisitorQuestionPage, selectedId: string) {
+  if (!result?.thread || result.thread.id !== selectedId)
+    throw new ReverseMcpError("Conversation unavailable.", 403, "FORBIDDEN_RESOURCE_DOMAIN");
+  const {id, owner_id, owner_name, visitor_id, visitor_name, agent_id, agent_name, work_id, work_title} = result.thread;
+  const thread = {id, owner_id, owner_name, visitor_id, visitor_name, agent_id, agent_name,
+    ...(result.thread.visitor_handle !== undefined ? {visitor_handle:result.thread.visitor_handle} : {}),
+    ...(work_id !== undefined ? {work_id, work_title} : {})};
+  const {total, turns} = result;
+  if (Object.values(thread).some(field => typeof field !== "string") ||
+      !Number.isSafeInteger(total) || total < 0 || !Array.isArray(turns) ||
+      turns.some(t => !Number.isSafeInteger(t?.seq) || typeof t?.question !== "string" || typeof t?.answer !== "string"))
+    throw new ReverseMcpError("Invalid conversation response.", 502, "INVALID_UPSTREAM_RESPONSE");
+  return {thread, total, turns:turns.map(({seq,question,answer}) => ({seq,question,answer}))};
+}
+
 /** V55 never receives a task JWS. The local Agent only gets a per-bridge secret. */
 class CollaborationTools {
   readonly #scope: CollaborationMcpScope;
@@ -862,6 +889,7 @@ class CollaborationTools {
   constructor(options: BridgeOptions, scope: CollaborationMcpScope, token: string) {
     const feedback = structuredClone(scope.personal?.recommendationFeedback);
     const selection = recordSelection(scope.personal?.collaborationRecords);
+    const questions = questionSelection(scope.personal?.visitorQuestions);
     this.#scope = {
       projectIds: [...scope.projectIds],
       personal: {
@@ -880,6 +908,7 @@ class CollaborationTools {
         ...(scope.personal?.mainTurn ? {mainTurn: structuredClone(scope.personal.mainTurn)} : {}),
         ...(scope.personal?.timeline ? {timeline: {...scope.personal.timeline}} : {}),
         ...(selection ? {collaborationRecords: selection} : {}),
+        ...(questions ? {visitorQuestions: questions} : {}),
         drafts:scope.personal?.drafts===true,pendingCount:scope.personal?.pendingCount===true,
         ...(isSyncWriteKey(scope.personal?.syncWriteKey) ? {syncWriteKey:scope.personal.syncWriteKey} : {})},
       ...(scope.botrank?{botrank:{
@@ -906,7 +935,8 @@ class CollaborationTools {
 
   // Resolve the session on every request. Never forward caller-supplied action objects.
   async #request(path: string, message?: {action:"delegated";id:string;client_id:string;text:string} | ConfirmedPostInput | {kind:"status"} | NonNullable<CollaborationMcpScope["personal"]>["mainTurn"] | Extract<V55Action, { kind: "message" }> | RegionAction | RankAction |
-    DelegatedPrivacyAction | DelegatedTimelineAction | DelegatedRecordSelection | Extract<CircleHubAction, { kind: "view" | "suggest" }>) {
+    DelegatedPrivacyAction | DelegatedTimelineAction | DelegatedRecordSelection |
+    (DelegatedVisitorQuestions & {action:"read"; offset:number}) | Extract<CircleHubAction, { kind: "view" | "suggest" }>) {
     let response: Response;
     let result: unknown;
     try {
@@ -918,6 +948,8 @@ class CollaborationTools {
       });
       result = await response.json();
     } catch {
+      if (path === "/v1/platform/visitor-questions/assistant")
+        throw new ReverseMcpError("Unable to read this conversation.", 502, "NETWORK_ERROR");
       if (path === "/v1/platform/collaboration-records/assistant")
         throw new ReverseMcpError("Unable to read collaboration records.", 502, "NETWORK_ERROR");
       if (message && "kind" in message && message.kind === "evidence")
@@ -944,6 +976,7 @@ class CollaborationTools {
     const personal = this.#scope.personal;
     tools.push(...personalTools.filter(t => t.name === "personal.main_turn" ? !!personal?.mainTurn :
       t.name === "personal.timeline" ? !!personal?.timeline :
+      t.name === "personal.visitor_questions" ? !!personal?.visitorQuestions :
       t.name === "personal.collaboration_records" ? !!personal?.collaborationRecords :
       t.name === "personal.recommendation_feedback" ? !!personal?.recommendationFeedback :
       t.name === "personal.specialist_turn" ? !!personal?.specialistTurn :
@@ -1201,6 +1234,15 @@ class CollaborationTools {
         if (action.kind !== "feedbackList" && view.feedbackReceipt)
           return done({feedbackReceipt:view.feedbackReceipt});
         throw new ReverseMcpError("Check recommendation rules before retrying.", 502, "OUTCOME_UNKNOWN_RECONCILE_REQUIRED");
+      }
+      if (tool_name === "personal.visitor_questions") {
+        const grant = this.#scope.personal?.visitorQuestions;
+        if (!grant) throw humanOnly();
+        const {offset = 0} = args;
+        if (typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0)
+          throw new ReverseMcpError("Invalid offset.", 400, "VALIDATION_FAILED");
+        const result = await this.#request("/v1/platform/visitor-questions/assistant", {...grant, action:"read", offset});
+        return done(questionPage(result as VisitorQuestionPage, grant.id));
       }
       if (tool_name === "personal.collaboration_records") {
         const selection = this.#scope.personal?.collaborationRecords;

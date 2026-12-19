@@ -1,3 +1,4 @@
+import { saveVisitorAccess } from "./visitor-target.js";
 import { API_ERROR_CODES, BotCampApiError } from "@botcamp/contracts";
 import { ownerRecords } from "./collaboration-records.js";
 import type { PlatformStore } from "./platform-store.js";
@@ -64,6 +65,7 @@ export function memberProfile(store:PlatformStore,viewer:string,id:string,update
   if(update)store.runAtomicTransaction(()=>{
     const next=clean(update);
     const privateLinks=saveLinks(store,id,next.works,update.works as Record<string,unknown>[]);
+    saveVisitorAccess(store,id,update,next.works,next.hidden.includes("experience") ? "" : String(update.experience ?? "").trim());
     const data=JSON.stringify({...next,privateLinks});
     const expected=update["revision"];
     if(typeof expected!=="number" || data.length>4000000)invalid();

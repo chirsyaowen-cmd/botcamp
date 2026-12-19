@@ -7,6 +7,8 @@ import { recommendationFeedbackTurn } from "./botrank/feedback-turn.js";
 import { lookupArtifacts } from "./artifact-lookup.js";
 import { mobileRemoteEnabled } from "./mobile-remote.js";
 import { mobileNotifyFor } from "./mobile-notify.js";
+import { visitorQuestions } from "./visitor-questions.js";
+import { questionPortfolio } from "./visitor-target.js";
 import { memberProfile } from "./member-profile.js";
 import { collaborationRecords } from "./collaboration-records.js";
 import { privacyRequest } from "./privacy.js";
@@ -3875,6 +3877,17 @@ export async function handlePlatformRoute(
     };
   }
 
+  const questionPath = "/v1/platform/visitor-questions";
+  if (method === "POST" && (pathname === questionPath || pathname === questionPath + "/assistant")) {
+    const token = resolvePlatformSessionToken({method, headers, bearerToken, searchParams});
+    if (me.kind !== "human" || !token || searchParams.size)
+      throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403, "请使用本人登录会话。");
+    assertJsonContentTypeForAuth(headers, req.rawBody);
+    const body = await visitorQuestions(ctx.store, me.actor_id, asObject(req.body), pathname !== questionPath,
+      () => ctx.store.resolveActorBySessionToken(token)?.actor_id === me.actor_id, ctx.cloudLlmDriver);
+    return {status: 200, headers: {"cache-control": "private, no-store"}, body};
+  }
+
   const recordsPath = "/v1/platform/collaboration-records";
   if (method === "POST" && (pathname === recordsPath || pathname === recordsPath + "/assistant")) {
     const token = resolvePlatformSessionToken({method, headers, bearerToken, searchParams});
@@ -3899,7 +3912,9 @@ export async function handlePlatformRoute(
     if(method==="POST")assertJsonContentTypeForAuth(headers,req.rawBody);
     if(portfolio){
       botRankFor(ctx.store);
-      return {status:200,headers:{"cache-control":"private, no-store"},body:memberProfile(ctx.store,me.actor_id,portfolio[1]??"",method==="POST"?asObject(req.body):undefined)};
+      const owner=portfolio[1]??"";
+      const profile=memberProfile(ctx.store,me.actor_id,owner,method==="POST"?asObject(req.body):undefined);
+      return {status:200,headers:{"cache-control":"private, no-store"},body:questionPortfolio(ctx.store,me.actor_id,owner,profile)};
     }
     const id=asOptionalString(asObject(req.body)["device_id"]);
     if(method!=="POST" || !id || !ctx.revokeOwnedDevice || !ctx.store.v55Execution.listDevices(me.actor_id).some(d=>d.device_id===id))

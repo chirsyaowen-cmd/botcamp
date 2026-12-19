@@ -1,3 +1,4 @@
+import { initVisitorQuestions } from "./visitor-target.js";
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { API_ERROR_CODES, BotCampApiError } from "@botcamp/contracts";
@@ -25,6 +26,7 @@ export class SocialInbox {
   }
 
   enable() {
+    initVisitorQuestions(this.db);
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS im_contacts (
         a TEXT NOT NULL, b TEXT NOT NULL, sender TEXT NOT NULL, accepted INTEGER NOT NULL DEFAULT 0,

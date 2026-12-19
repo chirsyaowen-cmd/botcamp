@@ -10,6 +10,7 @@ export * from "./cli-memory.js";
 export * from "./commercial-deal-os.js";
 export * from "./a2a.js";
 export * from "./selected-message.js";
+export * from "./visitor-questions.js";
 export * from "./confirmed-post.js";
 
 export type PackageLayer = "app" | "service" | "package";

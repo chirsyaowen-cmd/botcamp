@@ -6,6 +6,7 @@ import {checkDraftAccess, locateDraft} from "./draft-excerpt.js";
 import { isConfirmedPost, type ReviewConsent } from "@botcamp/contracts";
 import { draftByline, draftSelection, draftReviewIntent, type DraftActivity } from "@botcamp/contracts";
 import { draftView, endDraft, startDraft, isWritingRequest, isEditingRequest, asksAboutDraft, explainDraft, type DraftRecord } from "./draft-activity.js";
+import { rotateVisitorAccess } from "./visitor-target.js";
 import { SocialInbox } from "./social-inbox.js";
 import { CollaborationEvents } from "./collaboration-events.js";
 import { missingDraft, requestedVersion, selectedText, type ReviewTarget } from "./draft-review.js";
@@ -5622,6 +5623,8 @@ export class PlatformStore {
           this.collaborationEvents.blocked(owner, peer);
           this.notices.blocked(owner, peer);
           blockSharedGroups(this, owner, peer);
+          rotateVisitorAccess(this, owner, peer);
+          rotateVisitorAccess(this, peer, owner);
         },
         isSpaceMember: (spaceId, actorId) =>
           this.getMemberRow(spaceId, actorId) !== null,
@@ -14456,7 +14459,10 @@ export class PlatformStore {
     return this.runInTransaction(() => {
       const changed = this.projectReviews.main(ownerId)?.actor_id !== botId;
       const thread = this.selectDraftAgent(ownerId,botId);
-      if (changed) this.collaborationEvents.revoke(ownerId);
+      if (changed) {
+        this.collaborationEvents.revoke(ownerId);
+        rotateVisitorAccess(this, ownerId);
+      }
       const groups = this.db.prepare(`SELECT room FROM im_room_policy
         JOIN im_members ON thread_id=room WHERE actor_id=?`).all(ownerId);
       for (const row of groups) this.syncGroupAssistants(String(row["room"]),ownerId);
