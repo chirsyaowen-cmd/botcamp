@@ -2,8 +2,10 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
+import { botRankFor } from "../services/api/src/botrank/service.js";
 import { BotCampApiGateway } from "../services/api/src/index.js";
 import { PlatformStore } from "../services/api/src/platform-store.js";
+import { privacyRequest } from "../services/api/src/privacy.js";
 
 function open(platformDbPath = ":memory:") {
   return new BotCampApiGateway({
@@ -14,6 +16,84 @@ function open(platformDbPath = ":memory:") {
 function register(api: BotCampApiGateway, handle: string) {
   return api.platformStore.registerHumanAccount({ handle, display_name: handle, password: "Group!Test-34" });
 }
+
+it("restores each owner's profile prechat participation only for the linked match", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "bc-intro-profile-"));
+  const path = join(dir, "profile.sqlite");
+  let api = open(path);
+  try {
+    api.platformStore.inbox.enable();
+    const a = register(api,"profile_first").actor.actor_id;
+    const b = register(api,"profile_second").actor.actor_id;
+    const c = register(api,"profile_other").actor.actor_id;
+    const rank = (owner:string, input:object) => botRankFor(api.platformStore).request(owner,input);
+    const inbox = (owner:string) => api.platformStore.inbox.state(owner);
+    async function create(topic:string, speaker:string, silent:string) {
+      for (const owner of [a,b]) {
+        const summary = "Discuss " + topic;
+        const {draftId} = await rank(owner,{kind:"preview",text:summary,domain:"custom",role:"buddy"});
+        await rank(owner,{kind:"publish",draftId,summary,confirmed:true,disclosed:[],
+          privacy:{chat:true,group:false,project:"secret",notes:"private notes",ceiling:"private budget"},
+          introduction:{topic,available:true,willing:true,prechat:true,autoGroup:false}});
+      }
+      const list={kind:"introductions",op:"list"};
+      const record=async (owner:string)=>(await rank(owner,list)).introductions?.records.find(r=>r.state==="ask");
+      const first=await record(speaker), second=await record(silent);
+      if (!first || !second || first.id!==second.id) throw Error("Expected an independent opportunity");
+      const {matchId}=first;
+      const write=(owner:string,op:string,text="",clientId=op)=>privacyRequest(api.platformStore,owner,
+        {op,text,matchId,confirmed:true,clientId:topic+clientId});
+      write(silent,"guide","private guidance");
+      expect(()=>write(silent,"say"," ")).toThrow();
+      for (let trial=0; trial<2; trial++) write(speaker,"say","Can we meet on Saturday?");
+      write(speaker,"resume");
+      const agree=(owner:string,revision:number)=>rank(owner,
+        {...list,op:"decide",id:first.id,revision,choice:"agree",confirmed:true});
+      await agree(speaker,first.revision);
+      expect((await record(silent))?.state).toBe("ask");
+      const joined=await agree(silent,second.revision);
+      const room=joined.introductions?.records.find(r=>r.id===first.id)?.room;
+      if (!room) throw Error("Expected a room");
+      expect((await agree(silent,second.revision)).introductions).toEqual(joined.introductions);
+      expect(api.platformStore.listThreadMessages({threadId:room,viewerActorId:silent}).messages)
+        .toMatchObject([{message_kind:"system"}]);
+      expect(()=>privacyRequest(api.platformStore,c,{op:"view",matchId})).toThrow();
+      expect(()=>api.platformStore.getThreadSummaryForActor(room,c)).toThrow();
+      return room;
+    }
+    const first=await create("onboarding",a,b);
+    const second=await create("distribution",b,a);
+    expect(first).not.toBe(second);
+    const verify=()=>{
+      for(const [owner,fresh,recent] of [[a,second,first],[b,first,second]] as const) {
+        const view=inbox(owner);
+        expect(view.settings).toHaveLength(2);
+        expect(view.settings.filter(s=>s.new_match).map(s=>s.room)).toEqual([fresh]);
+        expect(view.settings.filter(s=>!s.new_match).map(s=>s.room)).toEqual([recent]);
+        expect(view.unread_new_matches).toBe(1);
+        expect(JSON.stringify(view)).not.toMatch(/private|secret|Saturday/);
+      }
+      expect(inbox(c)).toMatchObject({settings:[],unread_new_matches:0});
+    };
+    verify();
+    // Simulate upgrading a deployment with the existing room map but no
+    // per-owner snapshot. A later compatibility-channel turn must not count.
+    const db=api.platformStore.getDatabaseHandle();
+    db.exec("DELETE FROM im_introduction_prechat");
+    db.prepare(`INSERT INTO prechat_messages(id,match_id,seq,sender,agent,body,created)
+      SELECT 'late',pair,100,?,0,'after grouping',? FROM br_group_rooms WHERE room=?`).run(b,Date.now()+60000,first);
+    api.close();
+    api=open(path);
+    verify();
+    api.platformStore.markThreadRead({threadId:first,actorId:b});
+    expect(inbox(b).unread_new_matches).toBe(0);
+    expect(inbox(a).unread_new_matches).toBe(1);
+    expect(inbox(b).settings.find(s=>s.room===first)?.new_match).toBe(true);
+  } finally {
+    api.close();
+    rmSync(dir,{recursive:true,force:true});
+  }
+});
 
 it("backfills only existing matched rooms and preserves their messages, membership and read positions", () => {
   const dir = mkdtempSync(join(tmpdir(), "bc-intro-upgrade-"));

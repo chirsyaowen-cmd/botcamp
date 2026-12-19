@@ -4,6 +4,7 @@ import { specialistIntent, specialistService } from "./specialists.js";
 import type { TimingInference } from "./agent-timing.js";
 import { introductionCommand, isRecommendationFeedbackTurn, preferencePlan } from "@botcamp/contracts";
 import { recommendationFeedbackTurn } from "./botrank/feedback-turn.js";
+import { discussPost } from "./post-discussion.js";
 import { forwardArtifact } from "./forward-artifact.js";
 import { lookupArtifacts } from "./artifact-lookup.js";
 import { mobileRemoteEnabled } from "./mobile-remote.js";
@@ -4065,6 +4066,9 @@ export async function handlePlatformRoute(
   if (threadMessagesMatch || mainTurn) {
     // Quoted feedback is a private turn, never a fallback IM, task or forwarded message.
     const input = asObject(req.body);
+    if (method === "POST" && "post_id" in input && (!mainTurn || searchParams.size)) {
+      throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403, "请在主 Agent 私聊中引用原帖。");
+    }
     const recommendationId = asOptionalString(input["recommendation_id"]);
     const plainFeedback = () => Object.keys(input).every(k =>
       ["body","client_message_id","recommendation_id",mainTurn ? "main_id" : "main_agent"].includes(k));
@@ -4087,8 +4091,13 @@ export async function handlePlatformRoute(
           ("draft_source" in input && !("reply_to_message_id" in input)) ||
           ("reply_to_message_id" in input && (!("task_thread_id" in input) ||
             !asOptionalString(input["reply_to_message_id"])?.trim())) ||
-          Object.keys(input).some(k => !["main_id", "client_message_id", "body", "recommendation_id", "task_thread_id", "task_title", "reply_to_message_id", "draft_source", "attachments", "confirm_thread_id"].includes(k))) {
+          Object.keys(input).some(k => !["main_id", "client_message_id", "body", "post_id", "recommendation_id", "task_thread_id", "task_title", "reply_to_message_id", "draft_source", "attachments", "confirm_thread_id"].includes(k))) {
         throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403, "请核对主 Agent 和消息内容。");
+      }
+      if ("post_id" in input) {
+        const body = await discussPost(ctx.store, me.actor_id, main.actor_id, input,
+          () => ctx.store.resolveActorBySessionToken(token)?.actor_id === me.actor_id, ctx.cloudLlmDriver);
+        return {status: 200, headers: {"cache-control": "private, no-store"}, body};
       }
       if (!("task_thread_id" in input) && !("task_title" in input)) {
         const text = String(input["body"]);

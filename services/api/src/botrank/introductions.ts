@@ -486,6 +486,7 @@ export class Introductions {
     const pause=this.pause(owner);
     const grants=this.grants(owner);
     const records:IntroductionRecord[]=[];
+    const {rooms,unread}=this.store.inbox.newIntroductions(owner);
     let transcripts:RankView["preChats"];
     for (const r of this.records(owner)) {
       if (blocked(this.db,owner,r.peer,"members")) continue;
@@ -533,10 +534,9 @@ export class Introductions {
       messages.sort((a,b)=>a.at.localeCompare(b.at));
       records.push({id:r.id,matchId:r.match_id,intentId:r.intent,revision:r.revision,state,
         peer,reason:retired?"原匹配已失效。":r.reason,messages,...(this.withheld(r,now)?{recommendationStopped:true}:{}),
-        ...(r.deadline!==null?{expiresAt:r.deadline}:{}),...(r.room?{room:r.room}:{})});
+        ...(r.deadline!==null?{expiresAt:r.deadline}:{}),...(r.room?{room:r.room,newMatch:rooms.has(r.room)}:{})});
     }
-    const unread=this.store.inbox.unreadIntroductions(owner);
-    return {paused:!!pause,grants,records,...(pause?.until_ms?{resumeAt:Number(pause.until_ms)}:{}),
+    return {paused:!!pause,grants,records,unreadNewMatches:unread,...(pause?.until_ms?{resumeAt:Number(pause.until_ms)}:{}),
       ...(!pause && unread ? {suggestion:`你还有 ${unread} 个新匹配没看。要不要暂停认识新人？`}:{})};
   }
 

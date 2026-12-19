@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { API_ERROR_CODES, BotCampApiError } from "@botcamp/contracts";
 import type { PlatformStore } from "./platform-store.js";
+import { visibleSender } from "./group-interactions.js";
 
 function denied(message = "没有操作权限或邀请已失效。"): never {
   throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403, message);
@@ -41,6 +42,9 @@ export class SocialInbox {
       CREATE TABLE IF NOT EXISTS im_introduction_rooms (
         opportunity TEXT PRIMARY KEY, room TEXT NOT NULL UNIQUE REFERENCES im_threads(thread_id) ON DELETE CASCADE,
         first_actor TEXT NOT NULL, second_actor TEXT NOT NULL, first_human_message TEXT);
+      CREATE TABLE IF NOT EXISTS im_introduction_prechat (
+        room TEXT NOT NULL REFERENCES im_introduction_rooms(room) ON DELETE CASCADE,
+        actor TEXT NOT NULL, spoke INTEGER NOT NULL, PRIMARY KEY(room,actor));
       CREATE TABLE IF NOT EXISTS im_room_preferences (
         room TEXT NOT NULL, actor TEXT NOT NULL, alerts TEXT NOT NULL DEFAULT 'all', hidden TEXT,
         PRIMARY KEY(room,actor));
@@ -62,8 +66,11 @@ export class SocialInbox {
         for (const row of rows) assign.run(randomUUID(), String(row.actor), String(row.message));
         if (rows.length < 500) break;
       }
+      this.restoreIntroductions();
+      if (this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='br_group_rooms'").get()) {
+        this.captureIntroductionPrechat();
+      }
     });
-    this.restoreIntroductions();
     this.active = true;
   }
 
@@ -91,6 +98,54 @@ export class SocialInbox {
         AND NOT EXISTS (SELECT 1 FROM im_introduction_rooms i WHERE i.room=g.room)
         AND NOT EXISTS (SELECT 1 FROM br_group_choices c WHERE c.pair=g.pair AND c.owner NOT IN (a.owner,b.owner))
       ON CONFLICT DO NOTHING`);
+  }
+
+  // Snapshot both answers (including silence) when the verified match is
+  // linked to its room. On upgrade, only consider turns sent by room creation.
+  // Never keep message bodies, grants or private instructions in the inbox.
+  captureIntroductionPrechat(room?: string) {
+    if (!this.db.isTransaction) denied();
+    const pending = this.db.prepare(`SELECT g.pair,g.room,t.created_at,i.first_actor,i.second_actor
+      FROM br_group_rooms g JOIN im_introduction_rooms i ON i.room=g.room
+      JOIN im_threads t ON t.thread_id=g.room
+      WHERE i.first_human_message IS NULL
+        AND NOT EXISTS (SELECT 1 FROM im_introduction_prechat p WHERE p.room=g.room)
+        ${room ? "AND g.room=?" : ""}`).all(...(room ? [room] : []));
+    if (!pending.length) return;
+    // Older installations and manual-only inboxes may lack either transcript.
+    const tables = new Set(this.db.prepare(`SELECT name FROM sqlite_master WHERE type='table'
+      AND name IN ('prechat_messages','br_prechats','br_prechat_messages','botrank_negotiations','br_intro_pairs')`)
+      .all().map(r=>r.name));
+    const profile = tables.has("prechat_messages") && this.db.prepare(
+      "SELECT DISTINCT sender FROM prechat_messages WHERE match_id=? AND agent=0 AND created<=?");
+    const scheduled = tables.has("br_prechats") && tables.has("br_prechat_messages") && this.db.prepare(
+      `SELECT DISTINCT CASE WHEN m.side=0 THEN c.first_owner ELSE c.second_owner END AS sender
+       FROM br_prechats c JOIN br_prechat_messages m ON m.session=c.id
+       WHERE c.id=? AND m.side IN (0,1) AND m.source='human' AND m.sent<=?`);
+    // The earlier alias-based social exchange stores its two-sided transcript
+    // as rounds. Only a sent informal turn is a message, never a control action.
+    const exchange = tables.has("botrank_negotiations") && tables.has("br_intro_pairs") && this.db.prepare(
+      `SELECT n.first_owner,n.second_owner,json_extract(n.session_json,'$.rounds') AS rounds,p.created
+       FROM br_intro_pairs p JOIN botrank_negotiations n ON n.match_id=p.match_id WHERE p.match_id=?`);
+    const save = this.db.prepare(`INSERT INTO im_introduction_prechat(room,actor,spoke)
+      VALUES(?,?,?) ON CONFLICT DO NOTHING`);
+    for (const row of pending) {
+      const end = Date.parse(String(row.created_at));
+      const speakers = new Set<string>();
+      for (const query of [profile, scheduled]) {
+        if (query) for (const item of query.all(String(row.pair),end)) speakers.add(String(item.sender));
+      }
+      const conversation = exchange && exchange.get(String(row.pair));
+      if (conversation) {
+        for (const turn of JSON.parse(String(conversation.rounds))) {
+          const at = Date.parse(turn.at);
+          if (turn.source==="human" && turn.formal===false && at>=Number(conversation.created) && at<=end) {
+            speakers.add(String(turn.side===0 ? conversation.first_owner : conversation.second_owner));
+          }
+        }
+      }
+      for (const actor of [row.first_actor,row.second_actor]) save.run(String(row.room),String(actor),Number(speakers.has(String(actor))));
+    }
   }
 
   friendIds(owner:string) {
@@ -234,18 +289,28 @@ export class SocialInbox {
       WHERE room=? AND first_human_message IS NULL AND ? IN (first_actor, second_actor)`).run(message, room, sender);
   }
 
-  unreadIntroductions(owner: string): number {
-    if (!this.active) return 0;
-    const row = this.db.prepare(`SELECT COUNT(*) AS n FROM im_introduction_rooms i
-      JOIN im_members m ON m.thread_id=i.room
-      WHERE m.actor_id=? AND m.actor_id IN (i.first_actor, i.second_actor) AND i.first_human_message IS NULL
-      AND EXISTS (SELECT 1 FROM im_messages msg
+  newIntroductions(owner: string) {
+    const rooms=new Map<string,string>();
+    let unread=0;
+    if (!this.active) return {rooms,unread};
+    const rows=this.db.prepare(`SELECT i.room,t.title, EXISTS (SELECT 1 FROM im_messages msg
         WHERE msg.thread_id=m.thread_id AND msg.seq>m.last_read_seq
-        AND msg.sender_actor_id<>m.actor_id AND msg.retracted_at IS NULL
-        AND NOT EXISTS (SELECT 1 FROM bc_actor_blocks blk
-          WHERE (blk.blocker_actor_id=m.actor_id AND blk.blocked_actor_id=msg.sender_actor_id)
-             OR (blk.blocker_actor_id=msg.sender_actor_id AND blk.blocked_actor_id=m.actor_id)))`).get(owner);
-    return Number(row?.n ?? 0);
+        AND msg.sender_actor_id<>m.actor_id AND msg.retracted_at IS NULL AND ${visibleSender("msg")}) AS unread
+      FROM im_introduction_rooms i JOIN im_threads t ON t.thread_id=i.room
+      JOIN im_members m ON m.thread_id=i.room
+      LEFT JOIN im_introduction_prechat p ON p.room=i.room AND p.actor=m.actor_id
+      WHERE m.actor_id=? AND m.actor_id IN (i.first_actor,i.second_actor)
+        AND i.first_human_message IS NULL AND COALESCE(p.spoke,0)=0
+      ORDER BY t.created_at DESC`).all(owner,owner,owner);
+    for (const row of rows) {
+      rooms.set(String(row.room),String(row.title));
+      if (row.unread) unread++;
+    }
+    return {rooms,unread};
+  }
+
+  unreadIntroductions(owner: string): number {
+    return this.newIntroductions(owner).unread;
   }
 
   private starRows(me:string, filter:{starId?:string;messageId?:string}={}) {
@@ -298,13 +363,12 @@ export class SocialInbox {
       .filter(r=>!this.store.isBlockedEitherDirection(me,r.id));
     const invites=this.db.prepare(`SELECT i.*,t.title FROM im_invitations i JOIN im_threads t ON t.thread_id=i.room
       WHERE i.recipient=? OR i.sender=?`).all(me,me).filter(i=>!this.store.isBlockedEitherDirection(String(i["sender"]),String(i["recipient"])));
-    const settings=this.db.prepare(`SELECT p.room,p.restricted,p.pin,s.hidden,s.alerts,
-      (i.room IS NOT NULL AND i.first_human_message IS NULL) AS new_match FROM im_room_policy p
+    const fresh=this.newIntroductions(me);
+    const settings=this.db.prepare(`SELECT p.room,p.restricted,p.pin,s.hidden,s.alerts FROM im_room_policy p
       JOIN im_members m ON m.thread_id=p.room LEFT JOIN im_room_preferences s ON s.room=p.room AND s.actor=m.actor_id
-      LEFT JOIN im_introduction_rooms i ON i.room=p.room AND m.actor_id IN (i.first_actor,i.second_actor)
       WHERE m.actor_id=?`).all(me).map(r=>{
         const pin=r["pin"] && this.store.getMessageByIdForViewer(String(r["pin"]),me);
-        return {...r,room:String(r.room),new_match:!!r.new_match,pin:pin && !pin.is_retracted ? pin:null};
+        return {...r,room:String(r.room),new_match:fresh.rooms.has(String(r.room)),pin:pin && !pin.is_retracted ? pin:null};
       });
     const stars=this.visibleStars(me).map(row=>row.message);
     const pending:Record<string,string>={};
@@ -317,7 +381,7 @@ export class SocialInbox {
       if(state.status==="declined") declined[t.thread_id]=state.sender;
       if(state.status==="blocked" && typeof state.declinedSender==="string") declined[t.thread_id]=state.declinedSender;
     }
-    return {contacts,invites,settings,stars,pending,declined};
+    return {contacts,invites,settings,stars,pending,declined,unread_new_matches:fresh.unread};
   }
 
   apply(me:string,input:Record<string,unknown>) {

@@ -439,6 +439,8 @@ export interface CollaborationMcpScope {
       readonly main_id: string;
       readonly client_message_id: string;
       readonly body: string;
+      /** Read only this visible post in the main chat. No task or settings changes. */
+      readonly post_id?: string;
       /** Only supplied after the owner has resolved an ambiguous request. */
       readonly confirm_thread_id?: string;
       /** Omit both fields for automatic routing. */

@@ -10,6 +10,7 @@ import {
 } from "../packages/contracts/src/index.js";
 import { runCollabCli } from "../services/api/src/cli.js";
 import { BotCampApiGateway } from "../services/api/src/index.js";
+import { isPostgres } from "../services/api/src/storage/postgres.js";
 
 const cleanup:(()=>void)[]=[];
 afterEach(()=>{
@@ -33,6 +34,7 @@ async function network() {
   const addr=server.address();
   if (!addr || typeof addr==="string") throw Error("Missing port");
   const apiUrl="http://127.0.0.1:"+addr.port;
+  const localArgs = isPostgres(store.getDatabaseHandle()) ? ["--postgres"] : ["--db-path", platformDbPath];
   function account(handle:string) {
     const {actor,session_token:token}=store.registerHumanAccount({handle,display_name:handle,password:randomUUID()+"a!"});
     const id=actor.actor_id;
@@ -40,7 +42,7 @@ async function network() {
     if (!main) throw Error("Missing assistant");
     const turn=(body:string)=>({main_id:main.actor_id,client_message_id:randomUUID(),body});
     const cli=(body:object,local=false,command="botrank")=>runCollabCli([
-      command,...(local?["--db-path",platformDbPath]:["--api-url",apiUrl]),"--token",token,"--json",JSON.stringify(body),
+      command,...(local ? localArgs : ["--api-url",apiUrl]),"--token",token,"--json",JSON.stringify(body),
     ]);
     const mcp=(introductions=true)=>{
       const client=new LocalReverseMcpBridge({apiUrl,collaboration:{
@@ -126,6 +128,44 @@ it("limits Agent access to delegated prompts and requires an authenticated owner
   expect(await a.cli(list)).toMatchObject({ok:false});
   expect(await a.cli(list,true)).toMatchObject({ok:false});
   expect(await tool({op:"list"})).toHaveProperty("error");
+});
+
+it("returns the owner's own entry to both CLIs and keeps it outside delegated prompts",async()=>{
+  const {store,account}=await network();
+  const a=account("speaking_owner"), b=account("silent_owner"), c=account("observer_only");
+  const introduction={topic:"local communities",available:true,willing:true,prechat:true,autoGroup:false};
+  for(const [user,summary] of [[a,"Share my experience"],[b,"Learn about meetups"]] as const) {
+    const {draftId}=await user.post({kind:"preview",text:summary,role:"buddy",domain:"custom"});
+    await user.post({kind:"publish",draftId,summary,alias:"partner",confirmed:true,disclosed:[],introduction});
+  }
+  const first=(await a.post(list)).introductions?.records[0];
+  if (!first) throw Error("Missing shared topic");
+  const {matchId,id,revision}=first;
+  const talk=async (user:typeof a,action:object)=>(await user.post({
+    kind:"negotiate",confirmed:true,matchId,action,
+  })).negotiation;
+  const start=await talk(a,{op:"view"});
+  const sent=await talk(a,{op:"offer",formal:false,version:start?.version,proposals:[{scope:"See you Saturday"}]});
+  const back=await talk(a,{op:"handback",version:sent?.version});
+  await talk(b,{op:"takeover",version:back?.version}); // a control action only
+  const tool=a.mcp();
+  expect(await tool({op:"list"})).toMatchObject({result:{structuredContent:{introductionPrompts:[{id}]}}});
+  const agree={...list,op:"decide",id,revision,confirmed:true,choice:"agree"};
+  await a.post(agree);
+  await b.post(agree);
+  const room=(await a.post(list)).introductions?.records[0]?.room;
+  if (!room) throw Error("Missing group");
+  for (const user of [a,b]) {
+    const own=await user.post(list);
+    expect(own.introductions).toMatchObject({records:[{room,newMatch:user===b}],unreadNewMatches:Number(user===b)});
+    for (const local of [false,true]) expect(await user.cli(list,local)).toEqual({ok:true,data:own});
+  }
+  expect(await c.cli(list)).toMatchObject({ok:true,data:{introductions:{records:[],unreadNewMatches:0}}});
+  expect(await tool({op:"list"})).toMatchObject({result:{structuredContent:{introductionPrompts:[]}}});
+  expect(JSON.stringify(await tool({op:"list"}))).not.toMatch(/newMatch|Saturday|thr_grp/);
+  store.revokeSessionToken(a.token);
+  expect(await tool({op:"list"})).toHaveProperty("error");
+  expect(await a.cli(list)).toMatchObject({ok:false});
 });
 
 it("applies private owner commands once and resumes on the owner's Monday across a DST change",async()=>{

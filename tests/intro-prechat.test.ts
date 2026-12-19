@@ -50,9 +50,12 @@ async function pair(autoGroup = false) {
       if (!chats?.[0]) throw Error("Missing conversation");
       return chats[0];
     }
-    async function write(op: "guide" | "say", text: string) {
+    async function write(op: "guide" | "say" | "handback", text?: string) {
       const { matchId, version } = await chat();
-      await rank({ kind: "prechat", op, matchId, version, clientId: randomUUID(), text, confirmed: true });
+      const action = { kind: "prechat", op, matchId, version, clientId: randomUUID(), confirmed: true,
+        ...(text ? { text } : {}) };
+      await rank(action);
+      return action;
     }
     async function agree() {
       const { id, revision } = await record();
@@ -76,6 +79,57 @@ async function pair(autoGroup = false) {
   }
   return { a, b, tick, matchId, db, noDuplicateSummary };
 }
+
+it.each([[false,false],[false,true],[true,false],[true,true]])(
+  "routes each participant by delivered human prechat turns (first %s, second %s)", async (first,second) => {
+    const { a,b,tick,db,matchId } = await pair();
+    await tick();
+    const people = [[a, first],[b, second]] as const;
+    for (const [user, spoke] of people) {
+      await user.write("guide", note);
+      const rejected = { kind:"prechat", op:"say", matchId, clientId:randomUUID(), confirmed:true,
+        version:(await user.chat()).version, text:"must fail" };
+      await expect(user.rank(rejected,true)).rejects.toMatchObject({ httpStatus:403 });
+      await expect(user.rank({ ...rejected, version:0 })).rejects.toMatchObject({ httpStatus:409 });
+      if (spoke) {
+        const sent = await user.write("say","周六球场见。");
+        await user.rank(sent); // the original response was lost
+        await user.write("handback");
+      }
+    }
+    expect((await a.chat()).messages.filter(m => m.source==="human")).toHaveLength(Number(first)+Number(second));
+    await a.agree();
+    expect((await b.record()).state).toBe("ask");
+    expect(db.prepare("SELECT room FROM im_introduction_rooms").all()).toEqual([]);
+    await b.agree();
+    const room=(await a.record()).room;
+    if (!room) throw Error("Expected one room");
+    const check=async (replied:boolean, read=false)=>{
+      for(const [user,spoke] of people) {
+        const fresh=!spoke && !replied, unread=Number(fresh && !(read && user===a));
+        const state=store.inbox.state(user.owner);
+        expect(state.settings).toMatchObject([{room,new_match:fresh}]);
+        expect(state.unread_new_matches).toBe(unread);
+        const view=(await user.rank(list)).introductions;
+        expect(view).toMatchObject({records:[{room,newMatch:fresh}], unreadNewMatches:unread});
+        expect(Boolean(view?.suggestion)).toBe(!!unread);
+        expect(privacyRequest(store,user.owner,{op:"state"})).toMatchObject({groups:fresh?[{room}]:[]});
+        expect(JSON.stringify([view, state, await user.rank(list,true)])).not.toMatch(privateText);
+      }
+    };
+    await check(false);
+    store.sendMessage({threadId:room,senderActorId:"act_bot_doc_writer",body:"hello"});
+    store.markThreadRead({threadId:room,actorId:a.owner});
+    await check(false,true);
+    const sender=first?b:a, peer=sender===a?b:a;
+    store.markThreadRead({threadId:room,actorId:peer.owner});
+    const send=()=>store.sendMessage({threadId:room,senderActorId:sender.owner,body:"see you",clientMessageId:"reply"});
+    send();
+    expect(send().deduplicated).toBe(true);
+    await check(true);
+    expect(store.getThreadSummaryForActor(room,peer.owner).unread_count).toBe(1);
+    expect(store.getThreadSummaryForActor(room,sender.owner).unread_count).toBe(0);
+  });
 
 it("uses the scoped prechat transcript before and after joining and fences the next queued reply", async () => {
   const { a, b, tick, matchId, db, noDuplicateSummary } = await pair();

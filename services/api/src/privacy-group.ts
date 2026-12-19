@@ -75,6 +75,7 @@ export function createMatchedRoom(store: PlatformStore, matchId: string, owner: 
   const room=owner<peer ? store.inbox.createIntroduction(opportunity,owner,peer)
     : store.inbox.createIntroduction(opportunity,peer,owner);
   db.prepare("INSERT INTO br_group_rooms(pair,room) VALUES(?,?)").run(matchId,room);
+  store.inbox.captureIntroductionPrechat(room);
   return room;
 }
 
@@ -147,12 +148,5 @@ export function privacyGroup(store: PlatformStore, owner: string, matchId: strin
 }
 
 export function matchedGroups(store: PlatformStore, owner: string) {
-  const db = store.getDatabaseHandle();
-  if (!store.inbox.enabled || !table(db,"br_group_rooms")) return [];
-  return db.prepare(`SELECT g.room,t.title FROM br_group_rooms g
-    JOIN im_threads t ON t.thread_id=g.room
-    JOIN im_members m ON m.thread_id=g.room AND m.actor_id=?
-    JOIN im_introduction_rooms i ON i.room=g.room AND m.actor_id IN (i.first_actor,i.second_actor)
-    WHERE i.first_human_message IS NULL
-    ORDER BY t.created_at DESC`).all(owner).map(r=>({room:String(r.room),title:String(r.title)}));
+  return Array.from(store.inbox.newIntroductions(owner).rooms, ([room,title])=>({room,title}));
 }

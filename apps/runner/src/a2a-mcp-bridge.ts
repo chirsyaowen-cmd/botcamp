@@ -1342,10 +1342,11 @@ class CollaborationTools {
           return done({status:"final",body:contactAnswer(suggestions),suggestions});
         }
         // A delegated message cannot authorize changes to private settings.
-        if (!task_title && !task_thread_id &&
+        if (turn.post_id === undefined && !task_title && !task_thread_id &&
             (preferencePlan(body,[]) || introductionCommand(body) || isRecommendationFeedbackTurn(body))) throw humanOnly();
         const reply = await this.#request("/v1/platform/im/main-agent/turn", {
           main_id, client_message_id, body,
+          ...(turn.post_id !== undefined ? {post_id: turn.post_id} : {}),
           ...(task_title !== undefined ? { task_title } : {}),
           ...(task_thread_id !== undefined ? { task_thread_id } : {}),
           ...(turn.reply_to_message_id !== undefined ? {reply_to_message_id: turn.reply_to_message_id} : {}),

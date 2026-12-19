@@ -18,10 +18,13 @@ export interface IntroductionRecord {
   state:"ask"|"agreed"|"declined"|"withdrawn"|"expired"|"grouped";
   revision:number;
   room?:string;
+  /** Only for an existing room, relative to the requesting owner. */
+  newMatch?:boolean;
   messages:{mine:boolean;agent:boolean;body:string;at:string}[];
 }
 export interface IntroductionView {
   paused:boolean;
+  unreadNewMatches:number;
   resumeAt?:number;
   suggestion?:string;
   grants:Record<string,IntroductionGrant & {revision:number}>;
