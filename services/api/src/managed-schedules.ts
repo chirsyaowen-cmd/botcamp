@@ -386,17 +386,19 @@ export class ManagedSchedules {
     try{
       const run=this.run(id);
       if(["ready","retry_send"].includes(run.stage)){this.send(id,now);return;}
-      const claimed=this.store.runAtomicTransaction(()=>{
-        const r=this.run(id);
-        if(!["queued","retry_read"].includes(r.stage)||r.retry_at>now)return;
-        const row=this.current(r,now);
-        if(!row)return;
-        this.db.prepare("UPDATE managed_schedule_runs SET attempts=attempts+1,stage='reading',retry_at=? WHERE run_id=?")
-          .run(now+180_000,id);
-        return {row,p:planFor(row)};
-      });
+      // Persist the attempt before checking the source. An offline device can
+      // fail this check before any read, and must count toward the retry cap.
+      const claimed=this.store.runAtomicTransaction(()=>this.db.prepare(
+        `UPDATE managed_schedule_runs SET attempts=attempts+1,stage='reading',retry_at=?
+          WHERE run_id=? AND stage IN ('queued','retry_read') AND retry_at<=?`
+      ).run(now+180_000,id,now).changes);
       if(!claimed)return;
-      const {row,p}=claimed;
+      const row=this.store.runAtomicTransaction(()=>{
+        const r=this.run(id);
+        return r.stage==="reading"?this.current(r,now):null;
+      });
+      if(!row)return;
+      const p=planFor(row);
       const trial=run.trigger_kind==="test_run";
       const since=!trial&&row.cursor?row.cursor:now-(p.cadence_kind==="weekly"?7:p.cadence_kind==="weekdays"?3:1)*86400_000;
       const started=Date.now();
@@ -410,7 +412,9 @@ export class ManagedSchedules {
           if(!trial)this.db.prepare("UPDATE managed_schedules SET cursor=? WHERE schedule_id=?").run(now,row.schedule_id);
           return false;
         }
-        if(p.source==="matches" && !this.validSnapshot(r,p,input.fingerprint,since,now))return false;
+        // A source may change while the read yields. Reject obsolete private
+        // text before giving it to any model, even for an owner-only preview.
+        if(!this.validSnapshot(r,p,input.fingerprint,since,now))return false;
         this.quota(row.owner);
         this.db.prepare("UPDATE managed_schedule_runs SET stage='generating',retry_at=? WHERE run_id=?").run(now+180_000,id);
         return true;
@@ -418,9 +422,13 @@ export class ManagedSchedules {
       if(!proceed)return;
       // A crash after starting a metered operation leaves an uncertain receipt.
       // Only explicit, pre-execution failures may be retried.
-      const current=()=>{
+      const current=(transfer=false)=>{
         const latest=this.run(id);
-        return latest.stage==="generating"&&!!this.current(latest,clock());
+        if(latest.stage!=="generating"||!this.current(latest,clock()))return false;
+        // A device may not claim the queued prompt until long after enqueue.
+        // Recheck its source at transfer boundaries, outside the polling loop.
+        if(transfer)checkSnapshot(this.store,row.owner,p,input.fingerprint,since,now);
+        return true;
       };
       const output=await generateSchedule(this.store,row.owner,p,input.lines,id,this.driver,current);
       this.store.runAtomicTransaction(()=>{

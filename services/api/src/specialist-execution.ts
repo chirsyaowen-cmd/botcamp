@@ -15,7 +15,7 @@ interface Turn {
   readonly description: string;
   readonly previous?: string | null | undefined;
   readonly engineId?: string | null | undefined;
-  readonly allowed: () => boolean;
+  readonly allowed: (transfer?: boolean) => boolean;
   readonly signal?: AbortSignal | undefined;
 }
 export interface Engine {
@@ -103,9 +103,9 @@ export async function executeSpecialist(store: PlatformStore, driver: CloudLlmDr
   const controller = new AbortController();
   const timeout = AbortSignal.timeout(120_000);
   const signal = AbortSignal.any([controller.signal, timeout, ...(input.signal ? [input.signal] : [])]);
-  const valid = () => {
+  const valid = (transfer = false) => {
     try {
-      return !signal.aborted && input.allowed() && specialistEngine(store, owner).id === view.id;
+      return !signal.aborted && input.allowed(transfer) && specialistEngine(store, owner).id === view.id;
     } catch { return false; }
   };
   let output: string | undefined;
@@ -113,7 +113,7 @@ export async function executeSpecialist(store: PlatformStore, driver: CloudLlmDr
   if (deviceId && botId) {
     const queue = store.v55Execution;
     const job = queue.enqueuePrivateTurn({ownerActorId: owner, botActorId: botId, deviceId,
-      expiresAt: new Date(Date.now() + 120_000).toISOString(), prompt: instructions + "\n" + content}, valid);
+      expiresAt: new Date(Date.now() + 120_000).toISOString(), prompt: instructions + "\n" + content}, () => valid(true));
     try {
       while (valid()) {
         const receipt = queue.read(job.jobId);

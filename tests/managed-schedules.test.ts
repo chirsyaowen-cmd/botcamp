@@ -5,6 +5,8 @@ import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { BotCampApiGateway, type ApiGatewayRequest } from "../services/api/src/index.js";
 import { GovernanceAndSharingService } from "../services/api/src/bc-governance-shares.js";
+import { specialistService } from "../services/api/src/specialists.js";
+import { specialistEngine } from "../services/api/src/specialist-execution.js";
 import * as sources from "../services/api/src/schedule-source.js";
 import * as delivery from "../services/api/src/schedule-delivery.js";
 
@@ -248,6 +250,46 @@ it("requires separate grants, rejects legacy activation, stale confirmation and 
   expect(await list()).toEqual([]);
 });
 
+it("does not pass recalled group text to the model when the source changes during a read", async () => {
+  const { draft, confirm, send, history, owner, reports } = setup();
+  const schedule = await confirm(await draft());
+  vi.setSystemTime(at(12) - 1_000);
+  const message = send("项目进展：撤回这段资料").message;
+  const read = sources.readScheduleSource;
+  vi.spyOn(sources, "readScheduleSource").mockImplementationOnce(async (...args) => {
+    const snapshot = await read(...args);
+    expect(snapshot.lines).toContain(message.body);
+    gateway.platformStore.retractMessage({ messageId: message.message_id, actorId: owner });
+    return snapshot;
+  });
+  const generate = vi.spyOn(sources, "generateSchedule");
+  await afterSlot(0);
+  expect(generate.mock.calls).toHaveLength(0);
+  expect(await history(schedule)).toMatchObject([{ stage: "attention", result: "", summary_zh: expect.stringContaining("撤回") }]);
+  expect(reports()).toEqual([]);
+});
+
+it("does not reuse a schedule grant after replacing the cloud account at the same endpoint", async () => {
+  const { draft, confirm, send, history, owner, reports } = setup();
+  const store = gateway.platformStore;
+  const provider = store.createCloudProvider({
+    createdByActorId: owner, displayName: "Report", protocol: "openai_compatible",
+    baseUrl: "https://model.example.com/v1", defaultModel: "example", apiKey: "first-test-account",
+  });
+  const bot = store.createBotActor({
+    ownerActorId: owner, displayName: "cloud", botEngine: "cloud_api", cloudProviderId: provider.provider_id,
+  });
+  const schedule = await confirm(await draft({ bot_handle: bot.handle }));
+  send("项目进展：仅限原模型账号");
+  vi.setSystemTime(at(12, "09:00"));
+  store.updateCloudProvider(provider.provider_id, { actorId: owner, apiKey: "second-test-account" });
+  const generate = vi.spyOn(sources, "generateSchedule").mockRejectedValue(new Error("unexpected cloud request"));
+  await afterSlot(0);
+  expect(generate.mock.calls).toHaveLength(0);
+  expect(await history(schedule)).toMatchObject([{ stage: "attention", result: "", summary_zh: expect.stringContaining("重新确认") }]);
+  expect(reports()).toEqual([]);
+});
+
 it("rechecks the send grant after generation starts without discarding the private result", async () => {
   const { draft, confirm, change, send, summaries, reports, history } = setup();
   const active = await confirm(await draft());
@@ -449,6 +491,63 @@ it.each(["read", "send"])("recovers the %s stage after restart without repeating
   expect(publish).toHaveBeenCalledTimes(stage === "send" ? 3 : 1);
   expect(reports()).toHaveLength(1);
   expect(summaries()).toHaveLength(1);
+});
+
+async function localWriter(owner: string, specialist: boolean) {
+  const store = gateway.platformStore;
+  const bot = store.createBotActor({
+    ownerActorId: owner, displayName: "local", botEngine: "local_oar", oarRuntimeFamily: "codex",
+  });
+  const { device_id } = store.exchangeRunnerPairCode({ shortCode: store.createRunnerPairIntent({ ownerActorId: owner }).short_code });
+  if (!specialist) return { device_id, bot_handle: bot.handle };
+  store.openDraftAgent(owner, bot.actor_id);
+  store.v55Execution.notePoll(device_id);
+  const service = specialistService(store, owner, gateway.cloudLlmDriver, () => true);
+  const { assistant } = await service.request({
+    action: "save", name: "周报助手", description: "整理进展", confirmed: true, enabled: true,
+    methods: [], examples: [], memories: [], references: [], client_id: randomUUID(), engineId: specialistEngine(store, owner).id,
+  }) as { assistant: { id: string } };
+  return { device_id, bot_handle: "specialist:" + assistant.id };
+}
+
+it.each([false, true])("does not release recalled text to a queued device (specialist: %s)", async specialist => {
+  const { draft, confirm, history, owner, send, reports } = setup();
+  const store = gateway.platformStore;
+  const { device_id, bot_handle } = await localWriter(owner, specialist);
+  const schedule = await confirm(await draft({ bot_handle, target: "" }));
+  vi.setSystemTime(at(12) - 1_000);
+  store.v55Execution.notePoll(device_id);
+  const message = send("项目进展：已撤回的群资料").message;
+  const queued = Promise.withResolvers<string>();
+  const enqueue = store.v55Execution.enqueuePrivateTurn.bind(store.v55Execution);
+  vi.spyOn(store.v55Execution, "enqueuePrivateTurn").mockImplementationOnce((...args) => {
+    const job = enqueue(...args);
+    queued.resolve(job.jobId);
+    return job;
+  });
+  const running = afterSlot(0);
+  const jobId = await Promise.race([queued.promise, running.then(() => { throw Error("job was skipped"); })]);
+  store.retractMessage({ messageId: message.message_id, actorId: owner });
+  const claim = store.claimNextRunnerBotJob(device_id, owner, false, true).job;
+  if (claim) store.v55Execution.cancel(jobId);
+  await running;
+  expect(claim?.job_id).toBeUndefined();
+  expect(store.getRunnerBotJob(jobId).prompt).toBe("");
+  expect(await history(schedule)).toMatchObject([{ result: "" }]);
+  expect(reports()).toEqual([]);
+});
+
+it("backs off and stops when a specialist's paired device is offline before the source read", async () => {
+  const { draft, confirm, history, owner, reports } = setup();
+  const { bot_handle } = await localWriter(owner, true);
+  const schedule = await confirm(await draft({ bot_handle, target: "" }));
+  const read = vi.spyOn(sources, "readScheduleSource");
+  for (const seconds of [0, 1, 29]) await afterSlot(seconds);
+  expect(await history(schedule)).toMatchObject([{ stage: "retry_read", attempts: 1 }]);
+  for (const seconds of [30, 89, 90, 120]) await afterSlot(seconds);
+  expect(await history(schedule)).toMatchObject([{ stage: "attention", attempts: 3 }]);
+  expect(read.mock.calls).toHaveLength(0);
+  expect(reports()).toEqual([]);
 });
 
 it("stops after three transient failures and privately notifies once", async () => {
