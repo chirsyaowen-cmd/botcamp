@@ -12,6 +12,9 @@ export async function request(path, body, method = body ? "POST" : "GET") {
     (method === "GET" && /^(social|moderation|portfolio|workspace\/tasks)\//.test(path)) ||
     (path === "visitor-questions" && body?.action !== "send") ||
     path === "collaboration-records" ||
+    (path === "im/inbox" && ["favorites", "list_starred_text", "read_starred_text"].includes(body?.action)) ||
+    (method === "GET" && path.startsWith("search?")) ||
+    path === "im/main-agent/turn?lookup_only=1" ||
     protectedRead;
   const timeout = guarded ? 4000 : path === "visitor-questions" ? 75000 : 0;
   const signal = timeout && AbortSignal.timeout ? AbortSignal.timeout(timeout) : undefined;
@@ -30,6 +33,12 @@ export async function request(path, body, method = body ? "POST" : "GET") {
     location.reload();
   }
   if (!res.ok) throw Object.assign(Error(data?.error?.message || "操作失败，请重试"), { status: res.status });
+  // A 2xx header can precede a dropped body. Keep the draft and its original
+  // request ID until the server actually returns a JSON receipt.
+  if (!data || typeof data !== "object") throw Error("未收到完整回执，请重试。");
+  if (path === "im/main-agent/turn" && !data.thread_id &&
+      !(typeof data.body === "string" && ["clarify", "final"].includes(data.status)))
+    throw Error("未收到完整回执，请重试。");
   return data;
 }
 

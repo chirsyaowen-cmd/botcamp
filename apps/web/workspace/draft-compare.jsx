@@ -1,5 +1,6 @@
 import { readComparison } from "./task-api.js";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useAuthorizedRead } from "./live-api.js";
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { compareDrafts, comparisonSource } from "./draft-diff.js";
 
 function VersionPicker({ label, versions, value, onChange, exclude }) {
@@ -109,25 +110,13 @@ function Changes({ before, after }) {
 }
 
 function SavedChanges({ taskId, from, to }) {
-  const [pair, setPair] = useState(null);
-  const [error, warn] = useState("");
-  useEffect(() => {
-    let active = true;
-    readComparison(taskId, from, to)
-      .then((result) => {
-        if (active) setPair(result);
-      })
-      .catch(() => {
-        if (active) warn("无法读取这两版稿件，请检查访问权限或重新打开任务。");
-      });
-    return () => {
-      active = false;
-    };
-  }, [taskId, from, to]);
-  if (error)
+  const read = useCallback(() => readComparison(taskId, from, to), [taskId, from, to]);
+  const result = useAuthorizedRead(read);
+  const pair = result?.data;
+  if (result?.error)
     return (
       <p className="compare-note" role="alert">
-        {error}
+        无法读取这两版稿件，请检查访问权限或重新打开任务。
       </p>
     );
   if (!pair)

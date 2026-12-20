@@ -473,6 +473,7 @@ export function Computer({ agent }) {
         </label>
       </div>
       <div className="pf-form">
+        <p>切换主 Agent 会撤销原有的项目读取授权，并终止尚未完成的助手读取。</p>
         <ComputerManager agent={agent} choose={choose} />
         <RecentWork agent={{ ...agent, connected: reviewTools }} />
         {scope &&
@@ -576,6 +577,11 @@ export function PrivatePanel({ agent, source, close, place, hasDraft }) {
   const [take, choose] = useState(null);
   const [busy, lock] = useState(false);
   const memory = useMessageMemory(source);
+  const transferId = useRef(0);
+  useLayoutEffect(() => () => {
+    // A late receipt must never overwrite a group draft after this panel closes.
+    transferId.current++;
+  }, []);
   const log = useRef();
   const field = useRef();
   useEffect(() => {
@@ -602,13 +608,12 @@ export function PrivatePanel({ agent, source, close, place, hasDraft }) {
       return;
     }
     const previous = replies.filter((m) => m.streaming_state === "final").at(-1)?.message_id;
-    if (await agent.askPrivate({ ...source, previous }, text)) write("");
+    if (await agent.askPrivate({ ...source, previous }, text))
+      write((current) => (current === text ? "" : current));
   }
   async function transfer(m, version) {
-    if (!take && hasDraft) {
-      choose({ m, version });
-      return;
-    }
+    if (busy) return;
+    const id = ++transferId.current;
     lock(true);
     try {
       const result = await request("im/threads/" + m.thread_id + "/draft-body", {
@@ -619,11 +624,11 @@ export function PrivatePanel({ agent, source, close, place, hasDraft }) {
         reply_id: m.message_id,
         version,
       });
-      place(result.body);
+      if (id === transferId.current) place(result.body);
     } catch (e) {
-      agent.warn(e.message);
+      if (id === transferId.current) agent.warn(e.message);
     } finally {
-      lock(false);
+      if (id === transferId.current) lock(false);
     }
   }
   return (
@@ -648,7 +653,11 @@ export function PrivatePanel({ agent, source, close, place, hasDraft }) {
                   <p>{m.body}</p>
                   {m.streaming_state === "final" &&
                     Array.from({ length: Math.min(2, m.draft_count || 0) }, (_, index) => (
-                      <button key={index} disabled={busy} onClick={() => transfer(m, index)}>
+                      <button
+                        key={index}
+                        disabled={busy || !!take}
+                        onClick={() => hasDraft ? choose({ m, version: index }) : transfer(m, index)}
+                      >
                         放入群草稿 · {index + 1}
                       </button>
                     ))}
@@ -660,7 +669,11 @@ export function PrivatePanel({ agent, source, close, place, hasDraft }) {
       </div>
       {take ? (
         <div className="private-replace">
-          <button onClick={() => choose(null)}>取消</button>
+          <button onClick={() => {
+            transferId.current++;
+            lock(false);
+            choose(null);
+          }}>取消</button>
           <button disabled={busy} onClick={() => transfer(take.m, take.version)}>
             确认替换
           </button>

@@ -1,5 +1,5 @@
-import type { ConfirmedPostInput, MemorySyncAction, MemorySyncView } from "@botcamp/contracts";
-import { collaborationEndpoint, type CircleHubAction, type CircleHubView, type RankAction, type RankView, type PersonalAction, type PersonalView, type MobileNotifyAction, type MobileNotifyView } from "@botcamp/contracts";
+import type { AssistantRequestStatus, ConfirmedPostInput, MemorySyncAction, MemorySyncView } from "@botcamp/contracts";
+import { assistantRequestStatus, collaborationEndpoint, type CircleHubAction, type CircleHubView, type RankAction, type RankView, type PersonalAction, type PersonalView, type MobileNotifyAction, type MobileNotifyView } from "@botcamp/contracts";
 import { IM_PAGE_SIZE, type MessageRange } from "./im-message-window.js";
 import type { RegistrationMode, RegionAction, RegionHome, RegionMessagePage, RegionSyncResult, V55Action, V55Home, V55RoomLink } from "@botcamp/contracts";
 import type {
@@ -435,6 +435,25 @@ export interface DraftSource {
   readonly bot_actor_id: string;
 }
 
+// Private replies have no IM message. Keep the result out of the thread cache.
+export type PrivateTurnReceipt = {
+  readonly message?: never;
+  readonly status: "final" | "awaiting_approval";
+  readonly body: string | null;
+  readonly assistant_request?: AssistantRequestStatus;
+};
+
+export function privateTurnNotice(receipt: PrivateTurnReceipt): string {
+  const request = receipt.assistant_request;
+  if (request) {
+    const name = request.family === "codex" ? "Codex" : "Claude Code";
+    if (request.state === "pending") return `${name} 请求已登记。请在同一服务上用 collab assistant-requests 核对并授权。`;
+    if (request.state === "completed") return `${name} 请求已完成。`;
+    return `请在同一服务上用 collab assistant-requests 查看这次 ${name} 请求的进度。`;
+  }
+  return receipt.body?.trim() || "未收到回复正文。";
+}
+
 export const platformApi = {
   projectReviews(body?: {action: "grant"; main_id: string; bot_id: string; device_id: string;
     directory: string; expires_at: string} | {action: "revoke"; grant_id: string}): Promise<{
@@ -813,7 +832,7 @@ export const platformApi = {
     );
   },
 
-  sendMessage(
+  async sendMessage(
     threadId: string,
     params: {
       readonly body: string;
@@ -826,11 +845,22 @@ export const platformApi = {
       readonly client_message_id?: string;
       readonly collab_execution_mode?: CollabExecutionMode;
     },
-  ): Promise<{ readonly message: MessageView; readonly deduplicated: boolean }> {
-    return apiRequest(
+  ): Promise<{ readonly message: MessageView; readonly deduplicated: boolean } | PrivateTurnReceipt> {
+    const receipt = await apiRequest<{ readonly message: MessageView; readonly deduplicated: boolean } | PrivateTurnReceipt>(
       `/v1/platform/im/threads/${encodeURIComponent(threadId)}/messages`,
       { method: "POST", body: params },
     );
+    if (typeof receipt?.message?.message_id === "string" && receipt.message.message_id) return receipt;
+    if (params.main_agent && receipt && !receipt.message) {
+      const request = assistantRequestStatus(receipt.assistant_request);
+      if (request && request.thread_id === threadId &&
+          (receipt.status === "final" || receipt.status === "awaiting_approval")) {
+        return { status: receipt.status, body: null, assistant_request: request };
+      }
+      if (receipt.status === "final" && typeof receipt.body === "string" && receipt.body.trim()) return receipt;
+    }
+    // A lost acknowledgement must keep the original client_message_id retryable.
+    throw new ApiConnectionError(new TypeError("Invalid message receipt"));
   },
 
   reactMessage(

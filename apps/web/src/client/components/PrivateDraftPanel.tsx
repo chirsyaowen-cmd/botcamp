@@ -159,6 +159,7 @@ export function PrivateDraftPanel({ source, title, messages, onClose, onOpen, on
           ...(previous ? { reply_to_message_id: previous.message_id } : {}),
         }));
         if (!alive.current) return;
+        if (!message) throw new Error("未收到起草消息，请核对后重试。");
         setTurns(prev => [...prev.filter(t => t.id !== turn.id), { ...turn, request: message }]);
         setText("");
       } catch (err) {

@@ -210,7 +210,8 @@ function SignedIn({ Sidebar, account }) {
               />
             )}
           </div>
-          {inAgent && <AgentChat post={post} agent={view} onClose={close} />}
+          {/* Files, draft quotes and open permission dialogs belong to the selected assistant. */}
+          {inAgent && <AgentChat key={view.mainId} post={post} agent={view} onClose={close} />}
           {error && (
             <button className="live-error" role="alert" onClick={() => warn("")}>
               {error} ×

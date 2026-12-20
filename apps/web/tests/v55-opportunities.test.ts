@@ -353,6 +353,8 @@ class Host {
   addEventListener(type: string, listener: (event: { type: string; target: Host }) => void, capture: boolean) {
     if (!capture) this.listeners.set(type, listener);
   }
+  querySelector(tag: string) { return this.nodes().find(n => n.tagName === tag.toUpperCase()) ?? null; }
+  focus = noop;
   showModal = noop;
   close = noop;
   scrollTo = noop;
@@ -383,7 +385,7 @@ describe("V55 — mounted client state", () => {
     const storage = new Map<string, string>();
     if (offline) {
       storage.set("botcamp_v08_session_token", "demo");
-      vi.stubGlobal("navigator", { onLine: false });
+      vi.stubGlobal("navigator", { onLine: false, userAgent: "vitest" });
     }
     const doc = Object.assign(new EventTarget(), {
       oninput: null,
@@ -413,6 +415,75 @@ describe("V55 — mounted client state", () => {
     await act(async () => root.render(element));
     return container;
   }
+  it.each(["close", "cancel", "confirm"] as const)("applies only the confirmed transfer while the private panel is open (%s)", async mode => {
+    const { PrivatePanel } = await vi.importActual<{
+      PrivatePanel: (props: Record<string, unknown>) => ReturnType<typeof createElement>;
+    }>("../workspace/live-agent.jsx");
+    const receipt = Promise.withResolvers<Response>();
+    const fetch = vi.fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(Response.json({ items: [] }))
+      .mockReturnValueOnce(receipt.promise);
+    vi.stubGlobal("fetch", fetch);
+    const place = vi.fn();
+    const view = await mount(createElement(PrivatePanel, {
+      agent: { discuss: noop, warn: noop, thread: [
+        { mine: true, message_id: "req", forwarded_message: { message_id: "source" } },
+        { message_id: "msg_draft_1", thread_id: "dm", sender: { actor_id: "bot" },
+          reply_to: { message_id: "req" }, streaming_state: "final", draft_count: 1 },
+      ] },
+      source: { room: "group", id: "source", text: "原消息", updated: "v1" },
+      close: noop, place, hasDraft: mode !== "close",
+    }), true);
+    await view.click("放入群草稿 ·");
+    if (mode !== "close") {
+      // Double-clicking an option must not bypass the replacement question.
+      await view.click("放入群草稿 ·");
+      expect(fetch).toHaveBeenCalledTimes(1);
+      await view.click("确认替换");
+    }
+    expect(fetch).toHaveBeenCalledTimes(2);
+    if (mode === "close") {
+      await act(async () => unmount());
+      unmount = noop;
+    } else if (mode === "cancel") await view.click("取消");
+    await act(async () => receipt.resolve(Response.json({ body: "迟到的私密草稿" })));
+    if (mode === "confirm") expect(place).toHaveBeenCalledExactlyOnceWith("迟到的私密草稿");
+    else expect(place).not.toHaveBeenCalled();
+  });
+
+  it("removes both compared draft bodies when a fresh permission check is denied", async () => {
+    const { DraftCompare } = await vi.importActual<{
+      DraftCompare: (props: Record<string, unknown>) => ReturnType<typeof createElement>;
+    }>("../workspace/draft-compare.jsx");
+    const from = { revision: 1, artifact_id: "a", filename: "draft.txt" };
+    const to = { ...from, revision: 2, artifact_id: "b" };
+    const target = { revision: 2, from: 1, artifacts: [to] };
+    const fetch = vi.fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(Response.json({ task_id: "t", unified_diff: null, from: { ...from, content: "原文" }, to: { ...to, content: "改稿" } }))
+      .mockResolvedValueOnce(Response.json({}, { status: 403 }));
+    vi.stubGlobal("fetch", fetch);
+    vi.stubGlobal("ResizeObserver", class { observe = noop; disconnect = noop; });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const view = await mount(createElement(DraftCompare, {
+        taskId: "t", versions: [{ revision: 1, artifacts: [from] }, target], target, close: noop,
+      }), true);
+      vi.stubGlobal("navigator", { onLine: true, userAgent: "vitest" });
+      await act(async () => {
+        window.dispatchEvent(new Event("online"));
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(view.find("del", "原文")).toBeDefined();
+      expect(view.find("ins", "改稿")).toBeDefined();
+      await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+      expect(fetch).toHaveBeenCalledTimes(2);
+      expect(view.nodes().some(n => ["原文", "改稿"].includes(n.textContent))).toBe(false);
+      expect(view.find("p", "无法读取这两版稿件，请检查访问权限或重新打开任务。")).toBeDefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   const privateItem: contracts.PersonalMemory = {
     kind: "need", text: "杭州周六上午找网球搭子", source: "手机分享", scope: "private", basis: "inferred", days: 30,
     id: "item-1", version: 4, updatedAt: Date.now(), expiresAt: Date.now() + 86400_000,

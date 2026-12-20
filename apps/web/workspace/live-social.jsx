@@ -1265,7 +1265,7 @@ function Conversation({ s, t, target, manage, agent, origin, record }) {
         <GroupReadOnly />
       ) : source ? (
         <PrivatePanel
-          key={source.id}
+          key={JSON.stringify([source.id, source.updated, agent.mainId])}
           agent={agent}
           source={source}
           close={() => select(null)}

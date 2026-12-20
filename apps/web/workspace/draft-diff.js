@@ -28,6 +28,22 @@ export function draftVersions(task, selected) {
   });
 }
 
+// The user can open V1 while V2 is still being written. Follow only a
+// direct descendant of that exact file until a real pair is available.
+export function firstRevisionPair(pair, rooms) {
+  if (pair?.versions.length !== 1) return;
+  const original = pair.target.artifacts[0];
+  for (const room of rooms) {
+    for (const { task_card: card } of room.messages) {
+      if (card?.task_id !== pair.taskId || card.revision <= original.revision) continue;
+      const versions = draftVersions(card, original);
+      if (!versions.some((v) => v.artifacts[0].artifact_id === original.artifact_id && v.revision === original.revision)) continue;
+      const target = versions.find((v) => v.from === original.revision && v.revision > original.revision);
+      if (target) return { taskId: pair.taskId, versions, target };
+    }
+  }
+}
+
 // 只在当前稿件内解析明确记录的来源。旧记录可能没有 from。
 export function comparisonSource(versions, target) {
   return versions.find((v) => v.revision === target.from && v.revision < target.revision);

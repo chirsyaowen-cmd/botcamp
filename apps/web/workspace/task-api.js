@@ -1,4 +1,5 @@
 import { request } from "./live-api.js";
+import { draftComparisonResult } from "@botcamp/contracts";
 import { draftReviewIntent } from "../../../packages/contracts/src/draft-activity.ts";
 import { readFileAsBase64 } from "../src/client/utils.ts";
 import {
@@ -94,13 +95,10 @@ export async function recent(actor) {
 }
 // 每次切换都重新鉴权。只接受本次选择的两份完整正文。
 export async function readComparison(taskId, from, to) {
-  const query = new URLSearchParams({ from_artifact_id: from.artifact_id, to_artifact_id: to.artifact_id });
-  const pair = await request("workspace/tasks/" + encodeURIComponent(taskId) + "/compare?" + query);
-  const matches = (actual, selected) =>
-    actual?.artifact_id === selected.artifact_id &&
-    actual.revision === selected.revision &&
-    typeof actual.content === "string";
-  if (pair?.task_id !== taskId || !matches(pair.from, from) || !matches(pair.to, to)) {
+  const ids = { from_artifact_id: from.artifact_id, to_artifact_id: to.artifact_id };
+  const reply = await request("workspace/tasks/" + encodeURIComponent(taskId) + "/compare?" + new URLSearchParams(ids));
+  const pair = draftComparisonResult({ task_id: taskId, ...ids }, reply);
+  if (!pair || pair.from.revision !== from.revision || pair.to.revision !== to.revision) {
     throw Error("稿件已变化，请重新打开对比。");
   }
   return pair;

@@ -51,6 +51,7 @@ export function MainAgentSettings() {
             {agents.map(a => <option key={a.actor_id} value={a.actor_id}>{a.display_name} · @{a.handle}</option>)}
           </select>
         </label>
+        <p>切换主 Agent 会撤销原有的项目读取授权，并终止尚未完成的助手读取。</p>
         <strong>项目只读授权</strong>
         <p>仅限下一项需要核对的任务。助手在指定电脑上查看项目只读副本，收到核对问题和必要的引文，结论交给主 Agent 汇总。</p>
         {data.scopes.map(scope => <section key={scope.grant_id}>

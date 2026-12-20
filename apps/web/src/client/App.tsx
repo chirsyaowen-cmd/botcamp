@@ -6,6 +6,7 @@ import {
   getStoredApiBaseUrl,
   getStoredSessionToken,
   platformApi,
+  privateTurnNotice,
   resolveApiUrl,
   setStoredSession,
 } from "./api.js";
@@ -4805,8 +4806,8 @@ export function App() {
     void handleStartNewTaskThread({
       body: dueDiligencePrompt,
       title: `尽调：${headline}`,
-    }).then((threadId) => {
-      if (threadId) showToast("已创建尽调评估任务，助手正在生成核实清单");
+    }).then((outcome) => {
+      if (outcome === "sent") showToast("已创建尽调评估任务，助手正在生成核实清单");
     }).catch(() => undefined);
   };
 
@@ -4858,6 +4859,7 @@ export function App() {
     readonly attachments?: readonly MessageView["attachments"][number][];
     readonly reuseLocalId?: string;
     readonly main_agent?: boolean;
+    readonly onPrivateReceipt?: () => void;
     readonly reviewed_group_draft?: boolean;
   }): Promise<void> => {
     const senderActor = meRef.current;
@@ -4919,6 +4921,12 @@ export function App() {
         ),
       }));
       if (sessionGenerationRef.current !== sendGen) {
+        return;
+      }
+      if (!res.message) {
+        params.onPrivateReceipt?.();
+        showToast(privateTurnNotice(res), {durationMs: 10000});
+        void refreshThreads(sendGen).catch(() => undefined);
         return;
       }
       messageRequests.current.get(params.threadId)?.add(res.message.message_id);
@@ -5028,7 +5036,7 @@ export function App() {
   const handleStartNewTaskThread = async (
     params: StartTaskParams,
     draft: StartTaskParams = params,
-  ): Promise<string | null> => {
+  ): Promise<"sent" | "private" | null> => {
     const taskGen = sessionGenerationRef.current;
     if (!meRef.current) {
       const authErr = new Error("请先登录账号后再创建任务");
@@ -5043,6 +5051,7 @@ export function App() {
     };
     homeAttempts.current.set(draft, attempt);
     let threadId: string;
+    let privateReceipt = false;
     try {
       const files = params.files ?? [];
       validateUploadSizes(files);
@@ -5063,6 +5072,7 @@ export function App() {
         body: params.body,
         reuseLocalId: attempt.messageId,
         main_agent: true,
+        onPrivateReceipt: () => { privateReceipt = true; },
         ...(attachments.length > 0 ? { attachments } : {}),
       });
     } catch (err) {
@@ -5080,18 +5090,19 @@ export function App() {
     handleSelectThread(threadId);
     void refreshMessages(threadId, taskGen).catch(() => undefined);
     void refreshCommercialRoi(taskGen).catch(() => undefined);
-    return threadId;
+    return privateReceipt ? "private" : "sent";
   };
 
   const handleFirstRunSubmitTask = async (
     params: FirstRunSubmitParams,
   ): Promise<void> => {
     try {
-      const threadId = await handleStartNewTaskThread(params);
-      if (!threadId) return;
+      const outcome = await handleStartNewTaskThread(params);
+      if (!outcome) return;
       markFirstRunDone();
       setManualFirstRunOpen(false);
       setFirstRunOpen(false);
+      if (outcome === "private") return;
       setCoachBarState({ ...INACTIVE_COACH_STATE, active: true });
       showToast("🚀 已交给助手开工，成果卡生成后可直接打开划词批注");
     } catch {
@@ -5105,11 +5116,11 @@ export function App() {
     if (sendingHomeTask || !me || me.actor_id !== meRef.current?.actor_id) return;
     setSendingHomeTask(params);
     try {
-      const threadId = await handleStartNewTaskThread(params, homeTaskDraft?.draft ?? params);
-      if (!threadId) return;
+      const outcome = await handleStartNewTaskThread(params, homeTaskDraft?.draft ?? params);
+      if (!outcome) return;
       // Keep any edits made after submission, including after a page switch.
       setHomeTaskDraft((current) => current === homeTaskDraft ? null : current);
-      showToast("🚀 已创建新任务并交给助手，成果卡生成后会出现在对话里");
+      if (outcome === "sent") showToast("🚀 已创建新任务并交给助手，成果卡生成后会出现在对话里");
     } finally {
       setSendingHomeTask((current) => current === params ? null : current);
     }

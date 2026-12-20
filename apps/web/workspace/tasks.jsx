@@ -2,7 +2,7 @@ import { useForward, artifactURL } from "./forward.jsx";
 import { restartRequest } from "./search-time.jsx";
 import { SaveSpecialist } from "./specialists.jsx";
 import { ScheduleLink } from "./schedules.jsx";
-import { draftVersions } from "./draft-diff.js";
+import { draftVersions, firstRevisionPair } from "./draft-diff.js";
 import { DraftCompare } from "./draft-compare.jsx";
 import { useConversationTools } from "./message-actions.jsx";
 import { useMessageFocus } from "./chat-history.jsx";
@@ -483,6 +483,10 @@ export function Tasks({ agent, children, onClose, route }) {
   const [selected, select] = useState(() => detailRoute(agent));
   const [editing, edit] = useState(null);
   const [pair, compare] = useState(null);
+  useLayoutEffect(() => {
+    const next = firstRevisionPair(pair, rooms);
+    if (next) compare(next);
+  }, [pair, rooms]);
   const [error, warn] = useState("");
   const [files, attach] = useState([]);
   const [actions, setActions] = useState({});
@@ -638,7 +642,7 @@ export function Tasks({ agent, children, onClose, route }) {
       if (result.error) return warn(result.error);
       update({ quote: null });
       attach([]);
-      agent.write("");
+      agent.write((current) => (current === text ? "" : current));
       ask(null);
       nearEnd.current = true;
       focus.latest();
@@ -896,7 +900,7 @@ export function Tasks({ agent, children, onClose, route }) {
           </Sheet>
         )}
 
-        {pair && <DraftCompare {...pair} close={() => compare(null)} />}
+        {pair && <DraftCompare key={pair.target.artifacts[0].artifact_id} {...pair} close={() => compare(null)} />}
       </div>
     </main>
   );
