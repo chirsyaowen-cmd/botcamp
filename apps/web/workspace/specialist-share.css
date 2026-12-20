@@ -1,0 +1,116 @@
+.sp-share {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+  font-size: 14px;
+}
+.sp-share p {
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.6;
+}
+.sp-share p[role="alert"] {
+  color: #b33a42;
+}
+.sp-share button:not(.tp-action),
+.sp-share-open {
+  color: #1d5dda;
+  font-size: 14px;
+  min-height: 38px;
+  padding-inline: 6px;
+  font-weight: 550;
+}
+.sp-share-open {
+  background: #f0f5ff;
+  display: block;
+  border-radius: 10px;
+  margin-top: 8px;
+  padding-inline: 12px;
+}
+.sp-share button:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+.sp-share label {
+  display: grid;
+  gap: 6px;
+  font-weight: 550;
+}
+.sp-share label.sp-check,
+.sp-share-row,
+.sp-share-choice {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.sp-share-row {
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+.sp-share-choice + .sp-share-choice {
+  margin-top: 6px;
+}
+.sp-share-choice button,
+.sp-share-row button {
+  flex: none;
+}
+.sp-share input:not([type="checkbox"]),
+.sp-share select,
+.sp-share textarea {
+  display: block;
+  min-width: 0;
+  width: 100%;
+  font: inherit;
+  background: #f8faff;
+  color: var(--ink);
+  border: 1px solid #ccd8e8;
+  outline-color: var(--blue);
+  border-radius: 11px;
+  padding: 9px 11px;
+  min-height: 42px;
+  margin: 0;
+  line-height: 1.55;
+}
+.sp-share textarea {
+  resize: vertical;
+}
+.sp-share input[type="checkbox"] {
+  width: 18px;
+  height: 18px;
+  accent-color: var(--blue);
+  flex: none;
+}
+.sp-share .tp-action,
+.sp-share .sp-share-open {
+  margin: 0;
+}
+.sp-share-row .tp-action {
+  width: auto;
+}
+.sp-payload {
+  background: #f4f7fe;
+  padding: 18px;
+  border-radius: 16px;
+}
+.sp-payload p {
+  white-space: pre-wrap;
+  margin-top: 5px;
+  color: #415779;
+}
+.sp-payload section {
+  border-top: 1px solid #dde6f4;
+  padding-top: 12px;
+  margin-top: 12px;
+}
+.sp-payload h3 {
+  font-size: 18px;
+}
+@media (max-width: 600px) {
+  .sp-share input:not([type="checkbox"]),
+  .sp-share select,
+  .sp-share textarea {
+    font-size: 16px;
+  }
+}

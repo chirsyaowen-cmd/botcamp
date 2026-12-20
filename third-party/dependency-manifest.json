@@ -3,7 +3,7 @@
   "project": "botcamp",
   "projectLicense": "Apache-2.0",
   "lockfile": "pnpm-lock.yaml",
-  "lockfileSha256": "d1498bf6cb8135cb645eb92447c31a955cd396a62eb7660bbd1e3854793cf6b3",
+  "lockfileSha256": "4fff5549ba50f04f690d6c7761990b080bdd4afbcf00670a166a38314bc37614",
   "summary": {
     "totalLockedPackages": 409,
     "installedPackages": 380,
