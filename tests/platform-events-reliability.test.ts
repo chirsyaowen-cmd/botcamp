@@ -295,3 +295,29 @@ it("never broadcasts private events when audience resolution is empty or unavail
   expect(seen).toHaveLength(0);
   expect(hub.getEventsSince(0,"anyone")).toHaveLength(0);
 });
+
+it("honors post visibility and silent group projections supplied at construction on live and replay", () => {
+  const hub = create({
+    canReadPost: () => false,
+    isBlockedBetween: () => true,
+    quietGroupMessage: () => ({silent:true}),
+  });
+  const delivered: unknown[] = [];
+  hub.subscribe("reader", event => delivered.push(event.payload));
+  hub.publish({type:"social.post.created", payload:{post:{post_id:"hidden"}}});
+  hub.publish(message);
+  expect(delivered).toEqual([{silent:true}]);
+  expect(hub.getEventsSince(0,"reader").map(event => event.payload)).toEqual(delivered);
+});
+
+it("forgets streaming body deltas that only carry the top-level message ID", () => {
+  const hub = create();
+  const delta = {type:"im.message.updated", threadId:"room", targetActorIds:["reader"]} as const;
+  hub.publish({...delta, payload:{update_kind:"stream_delta", message_id:"draft", body:"discarded bytes"}});
+  hub.publish({...delta, payload:{update_kind:"stream_delta", message_id:"kept", body:"other text"}});
+  hub.publish({...delta, payload:{update_kind:"retracted", message_id:"draft"}});
+  expect(hub.getEventsSince(0,"reader").map(e => e.payload)).toEqual([
+    {update_kind:"stream_delta", message_id:"kept", body:"other text"},
+    {update_kind:"retracted", message_id:"draft"},
+  ]);
+});

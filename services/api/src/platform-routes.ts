@@ -2767,8 +2767,8 @@ export async function handlePlatformRoute(
                 ctx.store.isBlockedEitherDirection(actorA, actorB),
               resolveActorIdByHandle: (handle) =>
                 ctx.store.resolveActorByHandle(handle)?.actor_id ?? null,
-              canAccessThread: (tid, aid) =>
-                ctx.store.canActorAccessThreadForSse(tid, aid),
+              canAccessThread: (tid, aid, allowPublic) =>
+                ctx.store.canActorAccessThreadForSse(tid, aid, allowPublic),
             },
           )
         : [];
@@ -12077,8 +12077,8 @@ export function handlePlatformSseHttpRequest(params: {
         ctx.store.isBlockedEitherDirection(actorA, actorB),
       resolveActorIdByHandle: (handle) =>
         ctx.store.resolveActorByHandle(handle)?.actor_id ?? null,
-      canAccessThread: (tid, aid) =>
-        ctx.store.canActorAccessThreadForSse(tid, aid),
+      canAccessThread: (tid, aid, allowPublic) =>
+        ctx.store.canActorAccessThreadForSse(tid, aid, allowPublic),
     });
 
     req.on("close", cleanup);

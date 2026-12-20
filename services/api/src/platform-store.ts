@@ -6481,8 +6481,8 @@ export class PlatformStore {
     return thread?.thread_kind==="group" && !thread.is_screening_thread && this.getActorRowById(sender)?.kind==="human";
   }
 
-  canActorAccessThreadForSse(threadId: string, actorId: string): boolean {
-    return this.canReadThread(threadId, actorId, true);
+  canActorAccessThreadForSse(threadId: string, actorId: string, allowPublicChannelRead = true): boolean {
+    return this.canReadThread(threadId, actorId, allowPublicChannelRead);
   }
 
   requireCanViewThread(threadId: string, actorId: string): void {

@@ -32,12 +32,13 @@ export interface PlatformRealtimeEvent<T = unknown> {
 }
 
 export interface PlatformEventAccessChecks {
+  readonly canReplayMessage?: (room: string, viewer: string, event: PlatformRealtimeEvent) => boolean;
   readonly quietGroupMessage?: (room: string, viewer: string, sender: string, event: PlatformRealtimeEvent, blocked: boolean) => unknown | null;
   readonly canReadPost?: (postId:string, viewer:string) => boolean;
   readonly projectThreadMessage?: (threadId: string, messageId: string, viewerActorId: string) => unknown | null;
   readonly isBlockedBetween?: (actorA: string, actorB: string) => boolean;
   readonly resolveActorIdByHandle?: (handle: string) => string | null;
-  readonly canAccessThread?: (threadId: string, actorId: string) => boolean;
+  readonly canAccessThread?: (threadId: string, actorId: string, allowPublicChannelRead?: boolean) => boolean;
 }
 
 interface StoredRealtimeEvent<T = unknown> {
@@ -270,13 +271,13 @@ export class PlatformEventHub {
   private readonly externalBus: ExternalEventBusAdapter | null;
   private externalBusUnsubscribe: (() => void) | null = null;
   private sharedHeartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  private canReplayMessage?: PlatformEventAccessChecks["canReplayMessage"];
   private quietGroupMessage?: PlatformEventAccessChecks["quietGroupMessage"];
   private isBlockedBetween: ((actorA: string, actorB: string) => boolean) | null =
     null;
   private resolveActorIdByHandle: ((handle: string) => string | null) | null =
     null;
-  private canAccessThread: ((threadId: string, actorId: string) => boolean) | null =
-    null;
+  private canAccessThread: PlatformEventAccessChecks["canAccessThread"];
   private canReadPost?: PlatformEventAccessChecks["canReadPost"];
   private projectThreadMessage: PlatformEventAccessChecks["projectThreadMessage"];
   private droppedSlowTotal = 0;
@@ -303,10 +304,7 @@ export class PlatformEventHub {
       "BOTCAMP_SSE_MAX_SUBSCRIBERS_PER_ACTOR",
       DEFAULT_MAX_SUBSCRIBERS_PER_ACTOR,
     );
-    this.projectThreadMessage = options?.projectThreadMessage;
-    this.isBlockedBetween = options?.isBlockedBetween ?? null;
-    this.resolveActorIdByHandle = options?.resolveActorIdByHandle ?? null;
-    this.canAccessThread = options?.canAccessThread ?? null;
+    if (options) this.configureAccessChecks(options);
     this.externalBus = options?.externalBus ?? null;
     if (this.externalBus) {
       this.externalBusUnsubscribe = this.externalBus.subscribe((envelope) => {
@@ -347,6 +345,7 @@ export class PlatformEventHub {
   }
 
   configureAccessChecks(checks: PlatformEventAccessChecks): void {
+    if (checks.canReplayMessage !== undefined) this.canReplayMessage = checks.canReplayMessage;
     if (checks.quietGroupMessage !== undefined) this.quietGroupMessage=checks.quietGroupMessage;
     if (checks.canReadPost) this.canReadPost = checks.canReadPost;
     if (checks.projectThreadMessage !== undefined) {
@@ -469,6 +468,10 @@ export class PlatformEventHub {
     payload: unknown,
     explicitThreadId?: string | null,
   ): string | null {
+    if (type === "workspace.task.updated") {
+      const taskThread = (payload as {task?: {thread_id?: unknown}} | null)?.task?.thread_id;
+      if (typeof taskThread === "string" && taskThread.length > 0) return taskThread;
+    }
     if (explicitThreadId !== undefined) {
       return explicitThreadId ?? null;
     }
@@ -516,6 +519,7 @@ export class PlatformEventHub {
     stored: StoredRealtimeEvent,
     actorId: string,
     checks?: PlatformEventAccessChecks,
+    delayed = true,
   ): PlatformRealtimeEvent | null {
     if (this.invalidated.has(stored)) return null;
     if (stored.targetActorIds !== null && !stored.targetActorIds.has(actorId)) {
@@ -527,7 +531,11 @@ export class PlatformEventHub {
     const threadChecker = checks?.canAccessThread ?? this.canAccessThread;
     const { threadId, event } = stored;
     try {
-      if (threadId && threadChecker && !threadChecker(threadId, actorId)) return null;
+      // Public channels only expose a redacted task to non-members. A cached
+      // full task cannot be reused after its original recipient has left.
+      const fullTask = event.type === "workspace.task.updated" || (!stored.transformForSubscriber &&
+        !!(event.payload as {message?: {task_card?: unknown}} | null)?.message?.task_card);
+      if (threadId && threadChecker && !threadChecker(threadId, actorId, !fullTask)) return null;
       const sender = stored.senderActorId ?? this.resolveSenderActorId(undefined, event.actor_handle, checks);
       if (sender && sender !== actorId && blockChecker) {
         const blocked = blockChecker(actorId, sender);
@@ -537,6 +545,11 @@ export class PlatformEventHub {
         }
         if (quietPayload === null || (blocked && !quietPayload)) return null;
       }
+      // A peer can withdraw a message without this node receiving the event.
+      // Projections already read the store. Recheck cached snapshots as well.
+      const canReplay = checks?.canReplayMessage ?? this.canReplayMessage;
+      if (delayed && threadId && canReplay && !quietPayload && !stored.transformForSubscriber &&
+          event.type.startsWith("im.") && !canReplay(threadId, actorId, event)) return null;
       const canReadPost=checks?.canReadPost ?? this.canReadPost;
       if (sender !== actorId && event.type.startsWith("social.") && canReadPost) {
         const data=event.payload as {post?:{post_id?:string};post_id?:string;update_kind?:string}|null;
@@ -593,7 +606,8 @@ export class PlatformEventHub {
     }
     const sub = next.value;
     if (!this.subscribers.has(sub)) return;
-    const event = this.resolveDeliveryForActor(pending.stored, sub.actorId, sub.checks);
+    const event = this.resolveDeliveryForActor(pending.stored, sub.actorId, sub.checks,
+      this.externalBus !== null || this.subscribers.size > SSE_FANOUT_SYNC_THRESHOLD);
     if (!event || this.closed || !this.subscribers.has(sub)) return;
     try {
       // Serialized projections are never shared between recipients.
@@ -665,12 +679,12 @@ export class PlatformEventHub {
     type Reference = { message_id?: string };
     const invalidate = (entry: StoredRealtimeEvent) => {
       if (!entry.event.type.startsWith("im.")) return false;
-      const data = entry.event.payload as {
+      const data = entry.event.payload as Reference & {
         message?: Reference & { forwarded_message?: Reference; reply_to?: Reference };
         pinned_message?: Reference;
       } | null;
       const message = data?.message;
-      if (![message, message?.forwarded_message, message?.reply_to, data?.pinned_message]
+      if (![data, message, message?.forwarded_message, message?.reply_to, data?.pinned_message]
         .some(ref => ref?.message_id && ids.has(ref.message_id))) return false;
       this.invalidated.add(entry);
       return true;
@@ -1017,7 +1031,7 @@ export class PlatformEventHub {
     readonly isSessionStillValid?: () => boolean;
     readonly isBlockedBetween?: (actorA: string, actorB: string) => boolean;
     readonly resolveActorIdByHandle?: (handle: string) => string | null;
-    readonly canAccessThread?: (threadId: string, actorId: string) => boolean;
+    readonly canAccessThread?: (threadId: string, actorId: string, allowPublicChannelRead?: boolean) => boolean;
   }): () => void {
     const {
       res,

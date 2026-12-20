@@ -157,3 +157,69 @@ it("skips a frame when a membership lookup cannot authorize it", () => {
   expect(seen).toHaveLength(0);
   expect(events.getEventsSince(0, "member")).toHaveLength(0);
 });
+
+it("does not replay a stale message, edit or pin after a different gateway retracts it offline", async () => {
+  const { api, login, request, gateway } = fixture();
+  const owner = await login("alice");
+  const reader = await login("bob");
+  const peer = gateway();
+  const room = await request(owner, "/im/threads", {
+    thread_kind: "group", title: "群聊", member_handles: ["bob"],
+  });
+  expect(room.status).toBe(201);
+  const threadId = (room.body as {thread:{thread_id:string}}).thread.thread_id;
+  const route = "/im/threads/" + threadId;
+  const create = await request(owner, route + "/messages", {body:"earlier text from another node"});
+  const {message} = create.body as {message:PlatformMessageView};
+  const edit = await api.dispatch({
+    method:"PATCH", path:"/v1/platform/im/messages/" + message.message_id,
+    headers:{authorization:"Bearer " + owner.session_token}, body:{body:"last version of this text"},
+  });
+  expect(edit.status).toBe(200);
+  expect((await request(owner, route + "/pin-message", {message_id:message.message_id})).status).toBe(200);
+  const replay = () => JSON.stringify(api.platformEvents.getEventsSince(0, reader.actor.actor_id));
+  expect(replay()).toContain("last version of this text");
+  // A Redis notification can be lost, or carry only a sync hint with no ID.
+  peer.platformStore.retractMessage({actorId:owner.actor.actor_id, messageId:message.message_id});
+  expect(replay()).not.toMatch(/earlier text from another node|last version of this text/u);
+  expect((await request(owner, route + "/messages", {body:"still available"})).status).toBe(201);
+  expect(replay()).toContain("still available");
+});
+
+it("rechecks workspace task membership before replaying an earlier full task snapshot", async () => {
+  const { api, login, request, gateway } = fixture();
+  const owner = await login("alice");
+  const member = await login("bob");
+  const peer = gateway();
+  const room = await request(owner, "/im/threads", {
+    thread_kind: "group", title: "评审", member_handles: ["bob", "maya"],
+  });
+  expect(room.status).toBe(201);
+  const threadId = (room.body as {thread:{thread_id:string}}).thread.thread_id;
+  const store = api.platformStore;
+  const task = store.createWorkspaceTask({
+    threadId, requestedByActorId:owner.actor.actor_id, assignedBotActorId:store.ensureGuideBotRow().actor_id,
+    title:"内部评审", goal:"private team deliverable", status:"delivered",
+  });
+  api.platformEvents.publish({
+    type:"workspace.task.updated", targetActorIds:store.getTaskEventTargetActorIds(task),
+    payload:{action:"delivered", task},
+  });
+  const replay = (hub:PlatformEventHub, user:AuthSessionResult) => JSON.stringify(hub.getEventsSince(0, user.actor.actor_id));
+  const snapshot = async () => {
+    const result = await api.dispatch({
+      method:"GET", path:"/v1/platform/events?since=0", headers:{authorization:"Bearer " + member.session_token},
+    });
+    expect(result.status).toBe(200);
+    return String(result.body);
+  };
+  expect(await snapshot()).toContain(task.goal);
+  for (const hub of [api.platformEvents, peer.platformEvents]) expect(replay(hub,member)).toContain(task.goal);
+  expect((await request(owner, "/im/threads/" + threadId + "/members/bob", {}, "DELETE")).status).toBe(200);
+  expect(() => store.assertCanReadWorkspaceTask(task.task_id, member.actor.actor_id)).toThrow();
+  expect(await snapshot()).not.toContain(task.goal);
+  for (const hub of [api.platformEvents, peer.platformEvents]) {
+    expect(replay(hub,member)).not.toContain(task.goal);
+    expect(replay(hub,owner)).toContain(task.goal);
+  }
+});

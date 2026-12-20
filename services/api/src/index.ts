@@ -1727,6 +1727,24 @@ export class BotCampApiGateway {
         })
       : undefined;
     this.platformEvents.configureAccessChecks({
+      canReplayMessage: (room, viewer, event) => {
+        const data = event.payload as {
+          message?: { message_id?: string; updated_at?: string };
+          message_id?: string;
+          update_kind?: string;
+          pinned_message?: { message_id: string; body_preview: string };
+        } | null;
+        if (data?.pinned_message) {
+          const pin = this.platformStore.getThreadSummaryForActor(room, viewer).pinned_message;
+          if (pin?.message_id !== data.pinned_message.message_id || pin.body_preview !== data.pinned_message.body_preview) return false;
+        }
+        const id = data?.message?.message_id ?? data?.message_id;
+        if (!id || data?.update_kind === "retracted" || data?.update_kind === "message_retracted") return true;
+        const current = this.platformStore.getDatabaseHandle().prepare(
+          "SELECT updated_at FROM im_messages WHERE message_id=? AND thread_id=? AND retracted_at IS NULL",
+        ).get(id, room);
+        return !!current && (!data?.message?.updated_at || data.message.updated_at === current.updated_at);
+      },
       canReadPost: (id,viewer) => this.platformStore.getSocialPostById(id,viewer)!==null,
       quietGroupMessage: (room, viewer, sender, event, blocked) => {
         const data = event.payload as {reason?:string; message?:{message_id?:string}; update_kind?:string};
@@ -1756,8 +1774,8 @@ export class BotCampApiGateway {
         this.platformStore.isBlockedEitherDirection(actorA, actorB),
       resolveActorIdByHandle: (handle) =>
         this.platformStore.resolveActorByHandle(handle)?.actor_id ?? null,
-      canAccessThread: (threadId, actorId) =>
-        this.platformStore.canActorAccessThreadForSse(threadId, actorId),
+      canAccessThread: (threadId, actorId, allowPublic) =>
+        this.platformStore.canActorAccessThreadForSse(threadId, actorId, allowPublic),
     });
     this.cloudLlmDriver =
       options?.cloudLlmDriver ??
