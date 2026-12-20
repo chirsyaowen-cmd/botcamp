@@ -125,15 +125,16 @@ export class PostgresTasks {
       // Never retain a row lock across an event-loop turn. A legacy writer
       // can synchronously wait for a row while this pool needs the very same
       // event loop to COMMIT. One autocommitted statement avoids that cycle.
-      const names=["__bc_post_quota","__bc_sse_ticket","__bc_feed_snapshot","br_intents"];
+      const names=["__bc_post_quota","__bc_sse_ticket","__bc_feed_snapshot","br_intents","__bc_private_turn"];
       const ctes=names.map((name,i)=>{
         const table='"'+this.schema+'".'+name;
         // Tuple addresses are local to one relation. Different partitions
         // can contain a live row and an expired row with identical ctids.
         const partitioned=name==="__bc_post_quota";
+        const cutoff=name==="__bc_private_turn"?"statement_timestamp()":"$1";
         return `expired${i} AS (
           DELETE FROM ${table} WHERE ${partitioned?"(tableoid,ctid)":"ctid"} IN
-          (SELECT ${partitioned?"tableoid,ctid":"ctid"} FROM ${table} WHERE expires<=$1 ${name==="br_intents"?"AND status='draft' AND fingerprint=''":""}
+          (SELECT ${partitioned?"tableoid,ctid":"ctid"} FROM ${table} WHERE expires<=${cutoff} ${name==="br_intents"?"AND status='draft' AND fingerprint=''":""}
             ORDER BY expires LIMIT 250 FOR UPDATE SKIP LOCKED) RETURNING 1)`;
       });
       const sum=names.map((_,i)=>`(SELECT count(*) FROM expired${i})`).join("+");

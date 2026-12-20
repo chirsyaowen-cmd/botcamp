@@ -48,7 +48,7 @@ const readers:Record<string,string>={
   workspace_task_reviews:workspace,
   platform_task_scoped_grants:"false",
 };
-export const protectedTables=[...Object.keys(readers),"__bc_sse_ticket","__bc_feed_snapshot","br_intents","br_privacy","br_exchange","br_identity","br_personal","br_personal_links","br_preference_receipts","br_recommendation_rules","br_recommendation_receipts","br_sync_inbox","br_sync_sources"];
+export const protectedTables=[...Object.keys(readers),"__bc_sse_ticket","__bc_feed_snapshot","__bc_private_turn","br_intents","br_privacy","br_exchange","br_identity","br_personal","br_personal_links","br_preference_receipts","br_recommendation_rules","br_recommendation_receipts","br_sync_inbox","br_sync_sources"];
 
 // Only new sites opt into owner partitioning. Existing quota windows must
 // survive rolling upgrades, configuration changes and gateway restarts.
@@ -97,7 +97,14 @@ export function initSharedState(db:DatabaseSync,quotaPartitions=1,importedTables
     CREATE TABLE IF NOT EXISTS __bc_feed_snapshot(
       id text PRIMARY KEY,owner text NOT NULL,filter_key text NOT NULL,ids text NOT NULL,expires bigint NOT NULL);
     CREATE INDEX IF NOT EXISTS __bc_feed_expiry ON __bc_feed_snapshot(expires);
+    CREATE UNLOGGED TABLE IF NOT EXISTS __bc_private_turn(
+      id uuid PRIMARY KEY, destination text NOT NULL, caller text NOT NULL,
+      request text, reply text, expires timestamptz NOT NULL);
+    CREATE INDEX IF NOT EXISTS __bc_turn_pending ON __bc_private_turn(destination,expires) WHERE request IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS __bc_turn_expiry ON __bc_private_turn(expires);
+    DELETE FROM __bc_private_turn WHERE expires<=clock_timestamp();
     ${policies}
+    ${policy("__bc_private_turn","false","false")}
     ${policy("__bc_sse_ticket","false","false")}
     ${policy("__bc_feed_snapshot",own,own)}`);
 }

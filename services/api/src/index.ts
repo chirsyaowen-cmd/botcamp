@@ -4676,6 +4676,11 @@ export class BotCampApiGateway {
           capabilities["scoped_review"] === true,
           capabilities["assistant_request"] === true,
         );
+        if (!claimed.job && !isClaimBootstrapDevice && ownerKey === claims.owner_principal_id &&
+            capabilities["v55_text_only"] === true && isPostgres(this.platformStore.getDatabaseHandle())) {
+          const job = await this.platformStore.v55Execution.claimRemote(ownerKey,claims.device_id);
+          return {status:200,body:{job,paused:false,control_directives:controlDirectives}};
+        }
         if (claimed.job?.job_kind === "memory_pulse") {
           try {
             this.cliMemoryService.handleMemoryPulseJobClaimed(claimed.job);
@@ -4808,7 +4813,14 @@ export class BotCampApiGateway {
           taskGrantHeader,
         );
         const jobId = safeDecodeUriSegment(runnerJobStatusMatch[1]);
-        const job = this.platformStore.getRunnerBotJob(jobId);
+        const job = this.platformStore.getRunnerBotJob(jobId, claims);
+        if (job.job_kind === "v55_text") {
+          const status = await this.platformStore.v55Execution.privateControl({
+            jobId,action:"status",owner:claims.owner_principal_id,deviceId:claims.device_id,epoch:job.lease_epoch,
+          });
+          if (status) return {status:200,body:{...status,
+            control_directives:this.drainRunnerControlDirectives(this.resolveOwnerKey(claims.owner_principal_id))}};
+        }
         if (job.claimed_by_device_id !== claims.device_id ||
             (this.platformStore.isAssistantRequestJob(job) && job.owner_actor_id !== claims.owner_principal_id)) {
           throw new BotCampApiError(
@@ -4843,7 +4855,7 @@ export class BotCampApiGateway {
           "report_runner_status",
         );
         const jobId = safeDecodeUriSegment(runnerJobActionMatch[1]);
-        const existingJob = this.platformStore.getRunnerBotJob(jobId);
+        const existingJob = this.platformStore.getRunnerBotJob(jobId, claims);
         const assistantRequest = this.platformStore.isAssistantRequestJob(existingJob);
         if (existingJob.claimed_by_device_id !== claims.device_id ||
             (assistantRequest && existingJob.owner_actor_id !== claims.owner_principal_id)) {
@@ -4875,6 +4887,12 @@ export class BotCampApiGateway {
               ? Number.parseInt(headerLeaseEpochRaw, 10)
               : undefined;
 
+        if (existingJob.job_kind === "v55_text") {
+          const response = await this.platformStore.v55Execution.privateControl({
+            jobId,action,owner:claims.owner_principal_id,deviceId:claims.device_id,epoch:parsedLeaseEpoch ?? -1,
+          },payload);
+          if (response) return {status:200,body:response};
+        }
         if (action === "stopped") {
           const partialText =
             typeof payload["partial_text"] === "string"

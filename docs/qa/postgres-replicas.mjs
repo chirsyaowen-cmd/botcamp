@@ -1,7 +1,7 @@
 // Two independently launched gateway CLIs, an isolated non-admin database,
 // no shared in-process stores. Run after building @botcamp/api.
 import {strict as assert} from "node:assert";
-import {spawn} from "node:child_process";
+import {fork,spawn} from "node:child_process";
 import {once} from "node:events";
 import {randomBytes} from "node:crypto";
 import {mkdtempSync,rmSync} from "node:fs";
@@ -14,6 +14,7 @@ import console from "node:console";
 import {createInterface} from "node:readline";
 import {postgresSandbox} from "./postgres-sandbox.mjs";
 import {openPostgres,pgNative} from "../../services/api/dist/storage/postgres.js";
+import {PlatformStore} from "../../services/api/dist/platform-store.js";
 import {PostgresTasks} from "../../services/api/dist/storage/pg-async.js";
 import {rankContext} from "../../services/api/dist/storage/pg-runtime.js";
 import {atomic} from "../../services/api/dist/botrank/store.js";
@@ -67,6 +68,61 @@ async function ticketStatus(node,ticket){
     headers:{accept:"text/event-stream"},signal:globalThis.AbortSignal.timeout(8000)});
   await res.body?.cancel();
   return res.status;
+}
+async function privateTurns(first,second,ownerActorId,sql) {
+  const store=new PlatformStore({postgres:site.options,autoSeed:false,cleanWorkspaceBootstrap:true});
+  const startOwner=()=>{
+    const proc=fork(new URL("./postgres-private-owner.mjs",import.meta.url),[],{
+      cwd:root,env:{PATH:process.env.PATH,HOME:root},execArgv:[],
+    });
+    children.add(proc);
+    proc.once("exit",()=>children.delete(proc));
+    const send=async input=>{
+      const message=once(proc,"message",{signal:globalThis.AbortSignal.timeout(15000)});
+      proc.send(input);
+      return (await message)[0];
+    };
+    return {proc,send};
+  };
+  try {
+    const bot=store.createBotActor({ownerActorId,displayName:"本机",botEngine:"local_oar",oarRuntimeFamily:"codex"});
+    const device=store.exchangeRunnerPairCode({shortCode:store.createRunnerPairIntent({ownerActorId}).short_code});
+    const binding={init:site.options,input:{ownerActorId,botActorId:bot.actor_id,deviceId:device.device_id}};
+    const job=(node,path,body,status)=>node.call("/v1/runner/jobs/"+path,device.credential_token,body,status);
+    const claim=async node=>(await job(node,"claim",{v55_text_only:true})).job;
+    const origin=startOwner();
+    const turn=await origin.send(binding);
+    const received=await claim(first);
+    assert.equal(received.job_id,turn.id);
+    assert.equal(received.prompt,"replica private prompt");
+    assert.equal((await job(second,turn.id+"/status")).status,"claimed");
+    assert.equal((await job(second,turn.id+"/complete",{lease_epoch:received.lease_epoch,assistant_text:"private result"})).ok,true);
+    assert.equal((await origin.send({op:"read"})).text,"private result");
+    const canceled=await origin.send({op:"next"});
+    assert.equal((await claim(second)).job_id,canceled.id);
+    await origin.send({op:"revoke"});
+    assert.equal((await job(first,canceled.id+"/status")).stop_requested,true);
+    const orphan=await origin.send({op:"next"});
+    await stop(origin.proc,"SIGKILL");
+    const replacement=startOwner();
+    const live=await replacement.send(binding);
+    assert.equal(await claim(first),null);
+    assert.equal((await claim(first)).job_id,live.id);
+    assert.equal(store.getRunnerBotJob(orphan.id).status,"queued");
+    await stop(replacement.proc,"SIGKILL");
+    await job(second,live.id+"/complete",{lease_epoch:1,assistant_text:"no callback"},503);
+    assert.equal(store.getRunnerBotJob(live.id).status,"claimed");
+    assert.equal(sql("SELECT id FROM __bc_private_turn").length,0);
+    sql("UPDATE v55_execution_jobs SET expires_at='2000-01-01T00:00:00.000Z' WHERE job_id IN ($1,$2)",[orphan.id,live.id]);
+    assert.equal(await claim(second),null);
+    assert.equal(store.getRunnerBotJob(orphan.id).status,"stopped");
+    assert.equal(store.getRunnerBotJob(live.id).status,"stop_requested");
+    assert.ok(sql("SELECT prompt,output_text FROM runner_bot_jobs JOIN v55_execution_jobs USING(job_id)").every(
+      r=>r.prompt==="" && r.output_text===null));
+    sql("INSERT INTO __bc_private_turn VALUES(gen_random_uuid(),'test','test','expired',null,clock_timestamp())");
+    await tasks.cleanup();
+    assert.equal(sql("SELECT id FROM __bc_private_turn").length,0);
+  } finally {store.close();}
 }
 const register=(node,handle)=>node.call(auth+"register",null,{handle,display_name:handle,
   password:randomBytes(24).toString("hex")+"Aa9!"},201);
@@ -125,6 +181,7 @@ try{
   assert.equal(await ticketStatus(first,cross),401);
   const onceOnly=await ticket();
   assert.deepEqual((await Promise.all([first,second].map(n=>ticketStatus(n,onceOnly)))).sort(),[200,401]);
+  await privateTurns(first,second,A,sql);
   const pending=await ticket();
   await stop(first.proc,"SIGKILL");
   const third=await start();
@@ -151,7 +208,7 @@ try{
   assert.ok(deleted[0]+deleted[1]>=1);
   assert.equal(sql("SELECT id FROM __bc_feed_snapshot WHERE id='expired'").length,0);
   site.verify();
-  console.log(JSON.stringify({processes:3,accounts:2,duplicatePublishes:offers.length,activeOffers:1,
+  console.log(JSON.stringify({processes:5,privateTurns:true,accounts:2,duplicatePublishes:offers.length,activeOffers:1,
     confirmedMatches:deal.cards.length,rls:true,sharedPostLimit:true,sharedFeedCursor:true,singleUseTicket:true,revocation:true,
     crashRecovery:true,exclusiveSchedule:true,rollback:true,concurrentExpiry:true}));
 }finally{

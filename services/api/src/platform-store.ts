@@ -6282,6 +6282,7 @@ export class PlatformStore {
     this.sessionLastTouchMs.clear();
     this.sseTickets.clear();
     this.recentPostTimestampsByActor.clear();
+    this.v55Execution.close();
     this.feed.close();
     try {
       this.cloudSync.close();
@@ -23619,8 +23620,12 @@ export class PlatformStore {
     return this.requireRunnerBotJob(jobId);
   }
 
-  getRunnerBotJob(jobId: string): RunnerBotJobView {
+  getRunnerBotJob(jobId: string, runner?: {device_id:string; owner_principal_id:string}): RunnerBotJobView {
     const job = this.requireRunnerBotJob(jobId);
+    if (runner && job.job_kind === "v55_text" &&
+        (job.claimed_by_device_id !== runner.device_id || job.owner_actor_id !== runner.owner_principal_id)) {
+      throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,403,"设备未领取本次任务。");
+    }
     // A status check may race the periodic lease sweep. Never let a stale
     // worker proceed with an authorized local read while waiting for it.
     if ((job.status === "claimed" || job.status === "running") &&
@@ -23636,7 +23641,7 @@ export class PlatformStore {
     }
     if (job.job_kind === "v55_text" &&
         (job.status === "queued" || job.status === "claimed" || job.status === "running") &&
-        !this.v55Execution.activeGrant(job)) {
+        !this.v55Execution.foreignTurn(jobId) && !this.v55Execution.activeGrant(job)) {
       this.v55Execution.cancel(jobId);
       return this.requireRunnerBotJob(jobId);
     }
@@ -23963,6 +23968,7 @@ export class PlatformStore {
     onExpired?: (jobs: ReturnType<PlatformStore["sweepExpiredRunnerJobLeases"]>) => void,
     supportsScopedReview = true,
     supportsAssistantRequest = false,
+    privateJobId?: string,
   ): {
     readonly job: RunnerBotJobView | null;
     readonly task: WorkspaceTaskView | null;
@@ -23970,8 +23976,10 @@ export class PlatformStore {
   } {
     // Sweep once for both direct and HTTP callers. Notify after reconciliation
     // commits, even if the following claim is empty or fails validation.
-    const expired = this.sweepExpiredRunnerJobLeases();
-    if (expired.length) onExpired?.(expired);
+    if (!privateJobId) {
+      const expired = this.sweepExpiredRunnerJobLeases();
+      if (expired.length) onExpired?.(expired);
+    }
     const resolvedOwnerActorId = ownerPrincipalId
       ? this.resolveRunnerOwnerActorId(ownerPrincipalId)
       : null;
@@ -24010,7 +24018,10 @@ export class PlatformStore {
                  WHERE j.status = 'queued'
                    ${capabilityFilter}
                    AND (j.target_device_id IS NULL OR j.target_device_id = ?)
-                   AND (j.job_kind <> 'v55_text' OR (? = 1 AND j.target_device_id IS NOT NULL))
+                   AND (? = '' OR j.job_id = ?)
+                   AND (j.job_kind <> 'v55_text' OR (? = 1 AND j.target_device_id IS NOT NULL AND NOT EXISTS (
+                     SELECT 1 FROM v55_execution_jobs v WHERE v.job_id=j.job_id AND v.execution_key LIKE 'private-turn:%'
+                       AND v.execution_key NOT LIKE ? AND v.expires_at > ?)))
                    AND (
                      COALESCE(j.owner_actor_id, t.requested_by_actor_id, b.owner_actor_id) = ?
                      OR (
@@ -24022,7 +24033,8 @@ export class PlatformStore {
                  ORDER BY j.created_at ASC
                  LIMIT 1`,
               )
-              .get(deviceId, Number(canClaimText), resolvedOwnerActorId) as RunnerBotJobRow | undefined)
+              .get(deviceId, privateJobId ?? "", privateJobId ?? "", Number(canClaimText),
+                this.v55Execution.privatePrefix+"%", new Date().toISOString(), resolvedOwnerActorId) as RunnerBotJobRow | undefined)
         : (this.db
             .prepare(
               `SELECT j.* FROM runner_bot_jobs j
@@ -24226,9 +24238,10 @@ export class PlatformStore {
           this.db.exec("SAVEPOINT sp_claim_a2a_job");
         }
         try {
-          const leaseExpiresAt = new Date(
-            nowMs + DEFAULT_ATTEMPT_LEASE_TTL_MS,
-          ).toISOString();
+          // Private turns have one bounded execution window. A heartbeat on
+          // another node cannot extend the original caller's deadline.
+          const leaseExpiresAt = textGrant?.prompt !== undefined ? textGrant.expiresAt :
+            new Date(nowMs + DEFAULT_ATTEMPT_LEASE_TTL_MS).toISOString();
           const claimUpd = this.db
             .prepare(
               `UPDATE runner_bot_jobs
@@ -24451,6 +24464,7 @@ export class PlatformStore {
             permissionProfile: row.permission_profile,
             allowedUploadIds,
             ...(project?.assistant ? {deadline: project.deadline} : {}),
+            ...(textGrant?.prompt !== undefined ? {deadline:textGrant.expiresAt} : {}),
           });
 
           if (mainDraft && row.bot_message_id) {
@@ -24494,7 +24508,8 @@ export class PlatformStore {
             } : {}),
             ...(mainDraft ? {main_draft: true} : {}),
             ...(textGrant
-              ? { v55_expires_at: textGrant.expiresAt, v55_provider: textGrant.provider } : {}),
+              ? { v55_expires_at: textGrant.expiresAt, v55_provider: textGrant.provider,
+                prompt: textGrant.prompt ?? baseClaimed.prompt } : {}),
             // Strip raw bytes from input_files_json so /claim strictly exposes manifests + scoped grant
             input_files_json: "[]",
             task_grant_token: issuedGrant.raw_token,
@@ -24563,7 +24578,12 @@ export class PlatformStore {
   private assertRunnerJobLeaseValid(
     job: RunnerBotJobView,
     leaseEpoch?: number,
+    emergencyStop = false,
   ): void {
+    if (!emergencyStop && job.job_kind === "v55_text" && (job.status === "claimed" || job.status === "running") &&
+        this.v55Execution.foreignTurn(job.job_id)) {
+      throw new BotCampApiError(API_ERROR_CODES.RUNNER_OFFLINE,503,"请由发起任务的网关核验授权。",true);
+    }
     if (leaseEpoch === undefined && (job.job_kind === "v55_text" || this.isAssistantRequestJob(job))) {
       throw new BcLedgerError(BC_LEDGER_ERROR_CODES.STALE_ATTEMPT_LEASE, 409,
         "项目回执缺少执行租约。");
@@ -24632,6 +24652,8 @@ export class PlatformStore {
        WHERE device_id = ? AND revoked_at IS NULL`,
     ).run(nowIso, params.deviceId);
 
+    const renewable = `AND (job_kind <> 'v55_text' OR NOT EXISTS (
+      SELECT 1 FROM v55_execution_jobs v WHERE v.job_id=runner_bot_jobs.job_id AND v.execution_key LIKE 'private-turn:%'))`;
     if (params.activeJobs !== undefined) {
       let renewed = 0;
       for (const item of params.activeJobs) {
@@ -24650,7 +24672,7 @@ export class PlatformStore {
                      AND claimed_by_device_id = ?
                      AND status IN ('claimed', 'running', 'stop_requested')
                      AND lease_epoch = ?
-                     AND (lease_expires_at IS NULL OR lease_expires_at > ?)`,
+                     AND (lease_expires_at IS NULL OR lease_expires_at > ?) ${renewable}`,
                 )
                 .run(
                   nextLeaseExpiresAt,
@@ -24667,7 +24689,7 @@ export class PlatformStore {
                    WHERE job_id = ?
                      AND claimed_by_device_id = ?
                      AND status IN ('claimed', 'running', 'stop_requested')
-                     AND (lease_expires_at IS NULL OR lease_expires_at > ?)`,
+                     AND (lease_expires_at IS NULL OR lease_expires_at > ?) ${renewable}`,
                 )
                 .run(
                   nextLeaseExpiresAt,
@@ -24694,7 +24716,7 @@ export class PlatformStore {
         `SELECT job_id, job_kind FROM runner_bot_jobs
          WHERE claimed_by_device_id = ?
            AND status IN ('claimed', 'running', 'stop_requested')
-           AND (lease_expires_at IS NULL OR lease_expires_at > ?)`,
+           AND (lease_expires_at IS NULL OR lease_expires_at > ?) ${renewable}`,
       )
       .all(params.deviceId, nowIso) as {
       readonly job_id: string;
@@ -24706,7 +24728,7 @@ export class PlatformStore {
          SET lease_expires_at = ?, updated_at = ?
          WHERE claimed_by_device_id = ?
            AND status IN ('claimed', 'running', 'stop_requested')
-           AND (lease_expires_at IS NULL OR lease_expires_at > ?)`,
+           AND (lease_expires_at IS NULL OR lease_expires_at > ?) ${renewable}`,
       )
       .run(nextLeaseExpiresAt, nowIso, params.deviceId, nowIso);
     for (const r of eligibleRows) {
@@ -25040,7 +25062,9 @@ export class PlatformStore {
       const updateRes = this.db
         .prepare(
           `UPDATE runner_bot_jobs
-           SET status = 'running', lease_expires_at = ?, updated_at = ?
+           SET status = 'running', lease_expires_at = CASE WHEN EXISTS (
+             SELECT 1 FROM v55_execution_jobs v WHERE v.job_id=runner_bot_jobs.job_id AND v.execution_key LIKE 'private-turn:%'
+           ) THEN lease_expires_at ELSE ? END, updated_at = ?
            WHERE job_id = ?
              AND status IN ('claimed', 'running')
              AND COALESCE(lease_epoch, 0) = ?`,
@@ -25368,7 +25392,7 @@ export class PlatformStore {
         );
       }
       const job = mapRunnerBotJobRow(rawRow);
-      this.assertRunnerJobLeaseValid(job, params.leaseEpoch);
+      this.assertRunnerJobLeaseValid(job, params.leaseEpoch, params.stopMarker !== undefined);
 
       const receiptSha256 = computeRunnerJobStoppedReceiptSha256({
         leaseEpoch: job.lease_epoch,
