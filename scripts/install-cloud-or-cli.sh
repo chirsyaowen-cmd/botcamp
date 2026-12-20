@@ -467,7 +467,12 @@ install_cli() {
     node "$addon/apps/runner/dist/cli.js" --help >/dev/null
   elif [[ "$profile" == core && ( -f "$INSTALL_DIR/apps/runner/dist/cli.js" ||
           -f "$INSTALL_DIR/extensions/runner/apps/runner/dist/cli.js" ) ]]; then
+    # A cloud-paired Runner need not have started a local workstation.
+    # Check the same pairing locations as resolveRunnerStartupConfig.
+    local pair_file="${BOTCAMP_RUNNER_PAIR_FILE:-}"
     if [[ "$CORE_ONLY" != 1 && ( -f "$HOME/.botcamp-data/workstation-runner.secret" ||
+          -f "$HOME/.botcamp/runner-pairing.json" || -f "$HOME/.botcamp-runner-device.json" ||
+          -f "$pair_file" || ( "$pair_file" != /* && -f "$INSTALL_DIR/$pair_file" ) ||
           -f "$INSTALL_DIR/extensions/runner/apps/runner/dist/cli.js" ||
           -f "${BOTCAMP_DATA_DIR:-$HOME/.botcamp-data}/workstation-runner.secret" ) ]]; then
       echo "Error: Runner already configured. Include the matching --runner-tarball or explicitly choose --core-only. Existing installation unchanged." >&2

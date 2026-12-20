@@ -184,3 +184,29 @@ it("keeps help available during installation and advertises only installed compo
   expect(JSON.parse(run("profile"))).toEqual({ core: true, runner: false });
   expect(() => run("runner")).toThrow(/--runner-tarball/);
 });
+
+it.each(["default", "legacy", "custom"])("keeps a paired %s Runner on upgrade unless core-only is explicit", source => {
+  const { dir, env, app, bin, caller, install } = fixture();
+  install();
+  const previous = fs.realpathSync(app);
+  const runner = path.join(previous, "apps/runner/dist/cli.js");
+  fs.mkdirSync(path.dirname(runner), { recursive: true });
+  fs.writeFileSync(runner, "console.log('runner')");
+  const pairing = source === "default" ? path.join(dir, ".botcamp/runner-pairing.json")
+    : source === "legacy" ? path.join(dir, ".botcamp-runner-device.json") : path.join(dir, "custom pairing.json");
+  fs.mkdirSync(path.dirname(pairing), { recursive: true });
+  fs.writeFileSync(pairing, "paired");
+  fs.writeFileSync(path.join(dir, "fixture/RUNTIME_PROFILE"), "core\n");
+  const archive = path.join(dir, "core.tar.gz");
+  execFileSync("tar", ["-czf", archive, "-C", dir, "fixture"], { env });
+  const upgrade = (...args: string[]) => execFileSync("/bin/bash",
+    [installer, "--tarball", archive, "--install-dir", app, "--bin-dir", bin, ...args], {
+      cwd: caller, stdio: "pipe", env: { ...env, ...(source === "custom" ? { BOTCAMP_RUNNER_PAIR_FILE: pairing } : {}) },
+    });
+  expect(() => upgrade()).toThrow(/Runner already configured/u);
+  expect(fs.realpathSync(app)).toBe(previous);
+  upgrade("--core-only");
+  expect(fs.existsSync(path.join(app, "apps/runner/dist/cli.js"))).toBe(false);
+  expect(fs.existsSync(runner)).toBe(true);
+  expect(fs.readFileSync(pairing, "utf8")).toBe("paired");
+}, 15_000);
