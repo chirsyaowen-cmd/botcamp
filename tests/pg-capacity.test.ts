@@ -5,7 +5,8 @@ import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { BotCampApiGateway } from "../services/api/src/index.js";
 import { PostgresTasks } from "../services/api/src/storage/pg-async.js";
-import { initSharedState, postgresSize } from "../services/api/src/storage/pg-runtime.js";
+import { matchedImWrite } from "../services/api/src/botrank/store.js";
+import { initSharedState, postgresSize, rankContext } from "../services/api/src/storage/pg-runtime.js";
 import { openPostgres, pgNative, postgresFromEnv } from "../services/api/src/storage/postgres.js";
 
 const url = process.env.BOTCAMP_TEST_POSTGRES_URL;
@@ -196,4 +197,32 @@ it.runIf(url)("retains old quota data, indexes session cleanup and falls back on
   expect(pgNative(db,query,["2026-01-03"]).rows).toHaveLength(3);
   const plan=JSON.stringify(pgNative(db,"EXPLAIN (FORMAT JSON) "+query,["2026-01-03"]).rows);
   for(const suffix of ["expiry","legacy","revoked"])expect(plan).toContain("__bc_session_"+suffix);
+},60000);
+
+it.runIf(url)("limits notification writes to the checked participant and scope and restores request policies",()=>{
+  const {db}=appWithQuota(1);
+  const mode=()=>pgNative(db,"SELECT current_setting('botcamp.mode') AS name").rows[0]?.name;
+  db.exec("BEGIN");
+  try {
+    rankContext(db,"h1","circle:team",()=>{
+      const write=vi.fn(()=>{
+        expect(mode()).toBe("backend");
+        db.prepare("INSERT INTO im_notice_settings VALUES(?,?,?,?,?)").run("h1","Asia/Shanghai",60,"09:00",1);
+        return undefined;
+      });
+      expect(()=>matchedImWrite(db,["h1"],write)).toThrow();
+      expect(()=>matchedImWrite(db,["h1"],write,"circle:other")).toThrow();
+      expect(()=>matchedImWrite(db,["h2"],write,"circle:team")).toThrow();
+      expect(write).not.toHaveBeenCalled();
+      matchedImWrite(db,["h1"],write,"circle:team");
+      expect(mode()).toBe("request");
+      expect(db.prepare("SELECT owner FROM im_notice_settings WHERE owner=?").get("h1")?.owner).toBe("h1");
+      expect(()=>matchedImWrite(db,["h1"],()=>{throw Error("interrupted");},"circle:team")).toThrow("interrupted");
+      expect(mode()).toBe("request");
+    });
+    rankContext(db,"h2","circle:team",()=>{
+      expect(db.prepare("SELECT owner FROM im_notice_settings WHERE owner=?").get("h1")).toBeUndefined();
+    });
+    expect(mode()).toBe("backend");
+  } finally {db.exec("ROLLBACK");}
 },60000);

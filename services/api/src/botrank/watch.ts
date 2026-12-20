@@ -12,7 +12,7 @@ import { visibleDiscovery } from "./peer-discovery.js";
 import { prechats } from "./prechat.js";
 import { currentIdentity, profileConsent } from "./privacy-policy.js";
 import { active, assertAllowed, resolveMatch } from "./recommend.js";
-import { access, blocked, decode, denied, digest, pairKey, table, unavailable } from "./store.js";
+import { access, blocked, decode, denied, digest, matchedImWrite, pairKey, table, unavailable } from "./store.js";
 
 type Watch = {
   id:string; owner:string; mine:string; peer:string; other:string; scope:string; match_id:string;
@@ -134,13 +134,15 @@ function observe(store:PlatformStore,w:Watch,reset=false) {
   if(changes.length && (w.favorite || (w.delegation && w.delegation===delegationKey(store,w)))){
     // The event normally originates in the sender's transaction. Only
     // evaluate the interested recipient's policy in that recipient's scope.
-    const allowed=rankContext(db,w.owner,w.scope,()=>{
-      try{assertAllowed(db,current.mine,current.peer);return true;}
-      catch(error){if(error instanceof BotCampApiError)return false;throw error;}
+    rankContext(db,w.owner,w.scope,()=>{
+      try{assertAllowed(db,current.mine,current.peer);}
+      catch(error){if(error instanceof BotCampApiError)return;throw error;}
+      const main=store.projectReviews.main(w.owner);
+      if(main)matchedImWrite(db,[w.owner],()=>{
+        store.notices.change(w.owner,main.actor_id,w.id,JSON.stringify(changes));
+        return undefined;
+      },w.scope);
     });
-    if(!allowed)return;
-    const main=store.projectReviews.main(w.owner);
-    if(main)store.notices.change(w.owner,main.actor_id,w.id,JSON.stringify(changes));
   }
 }
 
@@ -165,7 +167,12 @@ export function watchState(store:PlatformStore,owner:string,matchId:string,
     if(!favorite && !delegated){
       db.prepare("DELETE FROM br_watches WHERE id=? AND owner=?").run(w.id,owner);
     }else{
-      if(!saved)store.notices.settings(owner,{initialize:true});
+      // PostgreSQL allows the request to read settings but only the server
+      // can initialize the owner's private inbox for this confirmed match.
+      if(!saved)matchedImWrite(db,[owner],()=>{
+        store.notices.settings(owner,{initialize:true});
+        return undefined;
+      },g.scope);
       db.prepare(`INSERT INTO br_watches(id,owner,mine,peer,other,scope,match_id,favorite,delegation,basis)
         VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(owner,mine,peer) DO UPDATE SET
         favorite=excluded.favorite,delegation=excluded.delegation`)

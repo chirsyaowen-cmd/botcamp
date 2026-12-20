@@ -13,6 +13,7 @@ import { PlatformStore } from "../../services/api/dist/platform-store.js";
 import { RegionRelay } from "../../services/api/dist/a2a/region-relay.js";
 import { botRankFor } from "../../services/api/dist/botrank/service.js";
 import { openPostgres, pgNative } from "../../services/api/dist/storage/postgres.js";
+import { protectedTables } from "../../services/api/dist/storage/pg-runtime.js";
 import { migrate } from "../../scripts/postgres-migrate.mjs";
 
 const url = process.env.BOTCAMP_TEST_POSTGRES_URL;
@@ -154,7 +155,37 @@ try {
   assert.ok(imported.tableCount > 100 && imported.sequences > 100);
   assert.ok(imported.tables.some(t => t.name === "br_matches" && t.count === 1));
   assert.equal(imported.inventory.files, 1);
-  assert.equal(imported.protectedTables, 18);
+  assert.equal(imported.protectedTables, protectedTables.length);
+  // Pre-workspace sources have no quiet group, notice or collaboration tables.
+  // Import their exact catalog, then let the gateway upgrade it on first open.
+  const older = join(dir, "older.sqlite");
+  const legacy = { ...options, namespace: namespace + "_old", blobs: join(dir, "old-blobs"), bundle: join(dir, "old") };
+  cpSync(join(bundle, "botcamp.sqlite"), older);
+  cpSync(join(bundle, "botcamp.sqlite.blobs"), older + ".blobs", { recursive: true });
+  const oldDb = new DatabaseSync(older);
+  const omitted = protectedTables.filter(name => /^im_(group_quiet|notice_|collaboration)/.test(name));
+  try {
+    oldDb.exec("PRAGMA foreign_keys=OFF; DROP TABLE br_watches");
+    for (const name of omitted) oldDb.exec("DROP TABLE " + name);
+  } finally { oldDb.close(); }
+  PlatformStore.backupExistingDbFileToDir(older, legacy.bundle);
+  const oldInput = { ...legacy, trusted: manifest(legacy.bundle) };
+  const previous = migrate({ ...oldInput, mode: "import" });
+  const legacyOptions = { url, schema: legacy.namespace, blobDirectory: legacy.blobs, createSchema: false };
+  const staged = openPostgres({ ...legacyOptions, bootstrap: false });
+  try {
+    assert.equal(previous.protectedTables, protectedTables.length - omitted.length);
+    assert.equal(migrate({ ...oldInput, mode: "verify" }).dataSha256, previous.dataSha256);
+    const upgraded = new PlatformStore({ ...synthetic, postgres: legacyOptions });
+    try {
+      await verifyUser(upgraded, fixture);
+      const restored = pgNative(staged, `SELECT relname FROM pg_class
+        WHERE relnamespace=current_schema()::regnamespace AND relrowsecurity AND relforcerowsecurity`);
+      assert.deepEqual(restored.rows.map(row => row.relname).sort(), [...protectedTables].sort());
+    } finally { upgraded.close(); }
+  } finally {
+    try { pgNative(staged, 'DROP SCHEMA "' + legacy.namespace + '" CASCADE'); } finally { staged.close(); }
+  }
   for (const table of ["br_sync_inbox","br_sync_sources"]) {
     assert.ok(imported.tables.some(t => t.name === table && t.count === 1));
   }

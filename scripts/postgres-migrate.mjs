@@ -192,16 +192,17 @@ function sqliteToPg({ mode, url, namespace, bundle, blobs, trusted }) {
       // Install triggers only after loading their effects from the snapshot.
       for (const def of model.rest) pg.exec(def.ddl);
       vectors = rebuildPgVectors(pg);
-      initSharedState(pg);
+      const importedTables = new Set(model.tables.map(t => t.name));
+      initSharedState(pg, 1, importedTables);
       // Preserve the exact catalog of pre-mobile bundles until the first gateway start.
       const personal = model.tables.filter(t => ["br_personal","br_personal_links"].includes(t.name));
-      const hasRank = model.tables.some(t => t.name === "br_intents");
+      const hasRank = importedTables.has("br_intents");
       assert.ok(!personal.length || (hasRank && personal.length === 2), "Incomplete personal archive");
       const sync = model.tables.filter(t => ["br_sync_inbox","br_sync_sources"].includes(t.name));
       assert.ok(!sync.length || (personal.length === 2 && sync.length === 2), "Incomplete memory sync schema");
       if (hasRank) initRankPolicies(pg,personal.length === 2,sync.length === 2,
-        model.tables.some(t=>t.name==="br_preference_receipts"),model.tables.some(t=>t.name==="br_privacy"),
-        model.tables.some(t=>t.name==="br_recommendation_rules"));
+        importedTables.has("br_preference_receipts"),importedTables.has("br_privacy"),
+        importedTables.has("br_recommendation_rules"));
       analyzeRankImport(pg);
     }
     const protectedTables = checkPolicies(run);

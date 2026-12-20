@@ -22,11 +22,7 @@ const requesting="current_setting('botcamp.mode',true)='request'";
 const membership=`thread_id IN (SELECT m.thread_id FROM im_members m WHERE m.actor_id=${actor})`;
 const thread=`thread_id IN (SELECT t.thread_id FROM im_threads t)`;
 const workspace=`task_id IN (SELECT w.task_id FROM workspace_tasks w)`;
-const readers:Record<string,string>={
-  platform_sessions:`actor_id=${actor}`,
-  im_members:`actor_id=${actor}`,
-  im_threads:`(thread_kind='channel' AND is_public=1) OR ${membership}`,
-  im_messages:thread,
+const collaborationReaders = {
   im_group_quiet:`viewer=${actor}`,
   im_notice_settings:`owner=${actor}`,
   im_notice_items:`owner=${actor}`,
@@ -39,6 +35,13 @@ const readers:Record<string,string>={
   im_collaborations:"false",
   im_collaboration_updates:"false",
   im_collaboration_windows:"false",
+};
+const readers:Record<string,string>={
+  platform_sessions:`actor_id=${actor}`,
+  im_members:`actor_id=${actor}`,
+  im_threads:`(thread_kind='channel' AND is_public=1) OR ${membership}`,
+  im_messages:thread,
+  ...collaborationReaders,
   platform_uploads:`uploader_actor_id=${actor} OR ${membership}`,
   workspace_tasks:`requested_by_actor_id=${actor} OR ${membership}`,
   workspace_artifacts:workspace,
@@ -65,7 +68,12 @@ function quotaTable(parts:number){
     $bc$;`;
 }
 
-export function initSharedState(db:DatabaseSync,quotaPartitions=1) {
+export function initSharedState(db:DatabaseSync,quotaPartitions=1,importedTables?:ReadonlySet<string>) {
+  // The offline importer preserves the snapshot catalog until first startup.
+  // Never skip a baseline policy, or any table present in the source snapshot.
+  const policies = Object.entries(readers)
+    .filter(([table]) => !importedTables || !Object.hasOwn(collaborationReaders,table) || importedTables.has(table))
+    .map(([table,read]) => policy(table,`${requesting} AND (${read})`,"false")).join("\n");
   pgNative(db,`
     ${quotaTable(quotaPartitions)}
     DO $bc$
@@ -89,7 +97,7 @@ export function initSharedState(db:DatabaseSync,quotaPartitions=1) {
     CREATE TABLE IF NOT EXISTS __bc_feed_snapshot(
       id text PRIMARY KEY,owner text NOT NULL,filter_key text NOT NULL,ids text NOT NULL,expires bigint NOT NULL);
     CREATE INDEX IF NOT EXISTS __bc_feed_expiry ON __bc_feed_snapshot(expires);
-    ${Object.entries(readers).map(([table,read])=>policy(table,`${requesting} AND (${read})`,"false")).join("\n")}
+    ${policies}
     ${policy("__bc_sse_ticket","false","false")}
     ${policy("__bc_feed_snapshot",own,own)}`);
 }
