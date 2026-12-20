@@ -1,6 +1,8 @@
-import { API_ERROR_CODES, BotCampApiError, draftSelection } from "@botcamp/contracts";
+import { createHash } from "node:crypto";
+import { API_ERROR_CODES, BotCampApiError, compactTimelineRoom, draftSelection } from "@botcamp/contracts";
 import type { PlatformStore, PublicActorView } from "./platform-store.js";
-import { AgentTimeline } from "./agent-timeline.js";
+import { AgentTimeline, type TimelineRoom } from "./agent-timeline.js";
+import { timelineCheckpoint } from "./storage/timeline-checkpoint.js";
 import { resolveAgentIntent } from "./agent-intent.js";
 
 type Input = Record<string, unknown>;
@@ -26,11 +28,32 @@ export function timelineRequest(store:PlatformStore,owner:string,input:Input){
     return {ok:true};
   }
   if(input["action"]!=="read")forbidden();
-  const page=service.read();
-  // Only the owner reads account-wide history. Never disclose other activity to a room delegate.
-  if(thread===undefined)return {...page,has_confirmed_schedule:store.managedSchedules.hasConfirmed(owner)};
-  const room=page.rooms.find(r=>r.thread.thread_id===thread);
-  if(!room)forbidden();
+  if (thread === undefined) {
+    const {limit, if_version, compact} = input;
+    if ((limit !== undefined && (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > 100)) ||
+        (if_version !== undefined && (typeof if_version !== "string" || if_version.length > 128)) ||
+        (compact !== undefined && typeof compact !== "boolean")) {
+      throw new BotCampApiError(API_ERROR_CODES.VALIDATION_FAILED,400,"请核对任务数量和时间线版本。");
+    }
+    const has_confirmed_schedule = store.managedSchedules.hasConfirmed(owner);
+    if (limit === undefined && if_version === undefined && !compact) return {...service.read(),has_confirmed_schedule};
+    const scope = JSON.stringify([owner,main.actor_id,limit,!!compact,has_confirmed_schedule]);
+    const checkpoint = timelineCheckpoint(store.getDatabaseHandle(), scope, if_version);
+    if (if_version && checkpoint?.unchanged) return {unchanged:true, version:if_version};
+    const page = service.page(limit);
+    const view = {...page, rooms: compact ? page.rooms.map(compactTimelineRoom) : page.rooms, has_confirmed_schedule};
+    // Validate the actual authorized projection, not just a thread timestamp.
+    // A retracted reference, expired approval or changed reaction can leave it untouched.
+    const version = createHash("sha256").update(scope).update(JSON.stringify(view)).digest("hex");
+    // Time-limited approvals, notices and external references require a fresh
+    // projection even if the underlying SQLite database has not been written.
+    if (checkpoint && page.rooms.every(room => room.messages.every(m =>
+      !m.review_consent && !m.review_target && !m.suggestion && !m.recovery &&
+      !m.forwarded_message && !m.forwarded_post && !m.message_id.startsWith("msg_notice_")
+    ))) checkpoint.remember(version);
+    return version === if_version ? {unchanged:true, version} : {...view, version};
+  }
+  const room = service.readTask(thread);
   // A single-room delegation cannot follow links to another private context.
   const messages=room.messages.map(message=>({...message, forwarded_message:null, forwarded_post:null}));
   return {rooms:[{...room,messages}],moves:{}};
@@ -48,32 +71,36 @@ export function planAgentTurn(store:PlatformStore,owner:string,main:PublicActorV
   const check=(route:Route)=>{
     const room=store.getThreadSummaryForActor(route.thread_id,owner);
     if(route.kind==="legacy"){
-      if(!index.read().rooms.some(r=>r.thread.thread_id===room.thread_id&&room.thread_kind==="group"&&
-        room.members.some(m=>m.actor_id===main.actor_id)))forbidden();
+      if(room.thread_kind!=="group" || !room.members.some(m=>m.actor_id===main.actor_id))forbidden();
+      index.readTask(room.thread_id);
     }else if(room.thread_kind!=="direct" || room.peer_actor?.actor_id!==main.actor_id ||
         (route.kind==="chat"?room.thread_id!==dm:!room.is_agent_task))forbidden();
     if(files!==undefined)index.checkUploads(files,route.thread_id);
     return route;
   };
   if(replay)return check(replay);
-  const {rooms,moves}=index.read();
+  // New drafts and ordinary chat don't need to load historical messages.
+  // Confirmed selections always validate the chosen room, even for a new turn.
   const confirmed=input["confirm_thread_id"];
-  const candidates=confirmed===undefined?rooms:rooms.filter(r=>r.thread.thread_id===confirmed);
-  if(confirmed!==undefined&&candidates.length!==1)forbidden();
-  // A correction changes matching on the owner side only. Keep source
-  // messages, delivery proofs and the execution context in their original rooms.
-  const labels=Object.entries(moves).flatMap(([id,target])=>{
-    if(!target)return [];
-    const message=store.getMessageByIdForViewer(id,owner);
-    return message?.sender.actor_id===owner?[{target,message}]:[];
-  });
-  const search=candidates.map(room=>({
-    ...room,
-    messages:[...room.messages.filter(m=>!Object.hasOwn(moves,m.message_id)),
-      ...labels.filter(l=>l.target===room.thread.thread_id).map(l=>l.message)]
-      .sort((a,b)=>a.created_at.localeCompare(b.created_at)),
-  }));
-  const intent=resolveAgentIntent(body,search,Array.isArray(files)&&files.length>0);
+  let candidates: TimelineRoom[] = [];
+  const search = () => {
+    const {rooms,moves}=index.read();
+    candidates=confirmed===undefined?rooms:rooms.filter(r=>r.thread.thread_id===confirmed);
+    if(confirmed!==undefined&&candidates.length!==1)forbidden();
+    // A correction changes matching only. Execution keeps the original room.
+    const labels=Object.entries(moves).flatMap(([id,target])=>{
+      if(!target)return [];
+      const message=store.getMessageByIdForViewer(id,owner);
+      return message?.sender.actor_id===owner?[{target,message}]:[];
+    });
+    return candidates.map(room=>({
+      ...room,
+      messages:[...room.messages.filter(m=>!Object.hasOwn(moves,m.message_id)),
+        ...labels.filter(l=>l.target===room.thread.thread_id).map(l=>l.message)]
+        .sort((a,b)=>a.created_at.localeCompare(b.created_at)),
+    }));
+  };
+  const intent=resolveAgentIntent(body,confirmed === undefined ? search : search(),Array.isArray(files)&&files.length>0);
   if(intent.kind==="clarify")return intent;
   if(intent.kind==="chat")return check({kind:"chat",thread_id:dm});
   if(intent.kind==="materials")return check(intent);

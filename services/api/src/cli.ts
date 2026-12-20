@@ -607,6 +607,9 @@ async function collabCommand(args: readonly string[], stdinFd: number) {
     usage: "collab timeline --api-url URL --json - (BOTCAMP_SESSION_TOKEN)",
     read: {action:"read", main_id:"…"},
     scope: "Add thread_id to read just that task with its original messages and versions.",
+    recent: "For owner reads, set limit to 1–100 recent tasks. Raise the limit or omit it for all tasks. Check has_more.",
+    refresh: "Send if_version as an empty string initially and then the returned version. An unchanged result keeps the same page. Discard on access loss.",
+    compact: "Set compact to true to receive task_cards once per room. Resolve task, draft and message task_card by ID within that room.",
     move: {action:"move", main_id:"…", message_id:"…", thread_id:"…"},
     correction: "Set thread_id to null to remove a message from the directory. Classifications leave messages, versions and permissions unchanged.",
   };

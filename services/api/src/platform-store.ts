@@ -2026,6 +2026,14 @@ export interface WorkspaceTaskView {
   readonly updated_at: string;
 }
 
+interface ThreadMessageQuery {
+  readonly threadId: string;
+  readonly viewerActorId: string;
+  readonly limit?: number;
+  readonly afterSeq?: number;
+  readonly beforeSeq?: number;
+}
+
 export interface PlatformMessageView {
   readonly notice?: PrivateNotice;
   readonly review_target?: ReviewTarget;
@@ -10540,6 +10548,7 @@ export class PlatformStore {
   private hydrateMessageRow(
     row: MessageRow,
     viewerActorId: string | null,
+    ownerCards?: ReadonlyMap<string, WorkspaceTaskView>,
   ): PlatformMessageView {
     const senderSnap = row.sender_snapshot_json
       ? safeJsonParse<PublicActorView | null>(row.sender_snapshot_json, null)
@@ -10763,7 +10772,11 @@ export class PlatformStore {
       readonly handle: string;
     }[];
 
-    let taskCard = row.task_id ? this.getWorkspaceTaskOrNull(row.task_id) : null;
+    // A missing entry in a scoped projection is not permission to follow a
+    // cross-room task reference, even when the viewer owns both rooms.
+    let taskCard = row.task_id
+      ? ownerCards ? ownerCards.get(row.task_id) ?? null : this.getWorkspaceTaskOrNull(row.task_id)
+      : null;
     if (
       taskCard &&
       viewerActorId &&
@@ -11003,13 +11016,7 @@ export class PlatformStore {
     };
   }
 
-  listThreadMessages(params: {
-    readonly threadId: string;
-    readonly viewerActorId: string;
-    readonly limit?: number;
-    readonly afterSeq?: number;
-    readonly beforeSeq?: number;
-  }): {
+  listThreadMessages(params: ThreadMessageQuery): {
     readonly thread: PlatformThreadSummary;
     readonly messages: readonly PlatformMessageView[];
     readonly tasks: readonly WorkspaceTaskView[];
@@ -11021,6 +11028,67 @@ export class PlatformStore {
       true,
     );
 
+    const { messages, has_older } = this.visibleMessagePage(params);
+    const isThreadMember =
+      this.getMemberRow(params.threadId, params.viewerActorId) !== null;
+    const rawTasks = this.listWorkspaceTasks({ threadId: params.threadId });
+    const tasks = isThreadMember
+      ? rawTasks
+      : Object.freeze(
+          rawTasks.map((t) =>
+            t.requested_by.actor_id === params.viewerActorId ||
+            t.assigned_bot.actor_id === params.viewerActorId
+              ? t
+              : this.redactTaskForPublicChannelViewer(t),
+          ),
+        );
+
+    return Object.freeze({
+      thread: this.hydrateThreadSummary(thread, params.viewerActorId),
+      messages,
+      tasks,
+      has_older,
+    });
+  }
+
+  // Private task history is an owner projection. Load each permitted task
+  // (including its revisions) once per request, never once per message or page.
+  listAgentRoomMessages(params: {
+    readonly threadId: string;
+    readonly viewerActorId: string;
+  }) {
+    const { threadId, viewerActorId } = params;
+    const { thread: row } = this.requireThreadMembership(threadId, viewerActorId);
+    const thread = this.hydrateThreadSummary(row, viewerActorId);
+    const viewer = thread.members.find(member => member.actor_id === viewerActorId);
+    const bot = thread.members.find(member => member.kind === "bot");
+    const personal = thread.thread_kind === "direct" && thread.is_agent_task;
+    const legacy = thread.thread_kind === "group" && viewer?.role === "owner" && thread.description === "personal-task-v1";
+    if ((!personal && !legacy) || thread.is_public || thread.is_saved_messages || thread.is_screening_thread ||
+        thread.members.length !== 2 || viewer?.kind !== "human" || !bot ||
+        (legacy && this.isBlockedEitherDirection(viewerActorId, bot.actor_id)) ||
+        (!(bot.actor_id === "act_bot_doc_writer" && bot.bot_engine === "builtin") &&
+          this.getBotOwnerActorId(bot.actor_id) !== viewerActorId)) {
+      throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403, "无法访问该私人任务。");
+    }
+
+    const tasks = this.listWorkspaceTasks({ threadId, requestedByActorId: viewerActorId });
+    const cards = new Map(tasks.map(task => [task.task_id, task]));
+    const query = { threadId, viewerActorId, limit: 300 };
+    let page = this.visibleMessagePage(query, cards);
+    const pages = [page.messages];
+    while (page.has_older && page.messages[0]) {
+      this.requireThreadMembership(threadId, viewerActorId);
+      page = this.visibleMessagePage({ ...query, beforeSeq: page.messages[0].seq }, cards);
+      pages.push(page.messages);
+    }
+    return Object.freeze({ thread, messages: Object.freeze(pages.reverse().flat()), tasks });
+  }
+
+  private visibleMessagePage(
+    params: ThreadMessageQuery,
+    ownerCards?: ReadonlyMap<string, WorkspaceTaskView>,
+  ) {
     const limit = Math.min(Math.max(params.limit ?? 120, 1), 300);
     const clauses: string[] = [
       "thread_id = ?",
@@ -11090,29 +11158,8 @@ export class PlatformStore {
       }
     }
 
-    const messages = rows.map((row) =>
-      this.hydrateMessageRow(row, params.viewerActorId),
-    );
-    const isThreadMember =
-      this.getMemberRow(params.threadId, params.viewerActorId) !== null;
-    const rawTasks = this.listWorkspaceTasks({ threadId: params.threadId });
-    const tasks = isThreadMember
-      ? rawTasks
-      : Object.freeze(
-          rawTasks.map((t) =>
-            t.requested_by.actor_id === params.viewerActorId ||
-            t.assigned_bot.actor_id === params.viewerActorId
-              ? t
-              : this.redactTaskForPublicChannelViewer(t),
-          ),
-        );
-
-    return Object.freeze({
-      thread: this.hydrateThreadSummary(thread, params.viewerActorId),
-      messages: Object.freeze(messages),
-      tasks,
-      has_older: hasOlder,
-    });
+    const messages = rows.map(row => this.hydrateMessageRow(row, params.viewerActorId, ownerCards));
+    return { messages: Object.freeze(messages), has_older: hasOlder };
   }
 
   draftAgents(ownerId: string) {
@@ -18544,6 +18591,7 @@ export class PlatformStore {
 
   listWorkspaceTasks(params?: {
     readonly threadId?: string;
+    readonly requestedByActorId?: string;
     readonly status?: WorkspaceTaskStatus;
   }): readonly WorkspaceTaskView[] {
     const clauses: string[] = [];
@@ -18551,6 +18599,10 @@ export class PlatformStore {
     if (params?.threadId) {
       clauses.push("thread_id = ?");
       args.push(params.threadId);
+    }
+    if (params?.requestedByActorId !== undefined) {
+      clauses.push("requested_by_actor_id = ?");
+      args.push(params.requestedByActorId);
     }
     if (params?.status) {
       clauses.push("status = ?");

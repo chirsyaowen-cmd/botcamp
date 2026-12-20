@@ -76,3 +76,5 @@ export * from "./agent-timing.js";
 export { extract as extractStyles, learn as learnStyle, mergeStyle, type StyleDecision } from "./specialist-learning.js";
 export * from "./schedule.js";
 export * from "./botrank-prechat.js";
+
+export * from "./agent-timeline.js";

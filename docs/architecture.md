@@ -37,6 +37,18 @@ node services/api/dist/cli.js collab assistant-requests --api-url "$BOTCAMP_URL"
 
 升级后，之前用普通云端助手生成简报的定时计划需要本人重新确认。更换云端账号或更新服务配置后也要重新确认。部署多个网关时请检查[本地助手路由](postgres/README.md#多网关下的本地助手)。
 
+### 读取主 Agent 时间线
+
+工作区先显示最近 8 个任务，按需展开。本人可通过同一接口在无界面环境中读取。将下例的 `main_id` 换成已选主 Agent 的标识。
+
+```bash
+echo '{"action":"read","main_id":"act_bot_doc_writer","limit":8,"compact":true,"if_version":""}' | node services/api/dist/cli.js collab timeline --api-url "$BOTCAMP_URL" --json -
+```
+
+`limit` 可取 1 到 100。当 `has_more` 为真时，增大上限可扩展当前列表，省略上限会读取全部任务。`compact` 模式下，按同一房间的 `task_cards` 解析任务、稿件和消息中的任务标识。后续请求带上次返回的 `version` 作为 `if_version`，只有收到同一版本的 `unchanged: true` 才复用页面。访问失败、切换账号或主 Agent 后应丢弃旧内容。单任务委托仍需指定 `thread_id`，MCP 不提供全账户历史。
+
+SQLite 在可核对写入状态时短暂保留版本号。PostgreSQL 每次重新核对授权范围内的页面。构建后运行 [时间线基准](qa/agent-timeline.mjs)（`node docs/qa/agent-timeline.mjs`）可以比较完整列表、单任务、首屏和无变化刷新的读取及 JSON 序列化开销。
+
 ## 从手机到可见机会
 
 ```mermaid

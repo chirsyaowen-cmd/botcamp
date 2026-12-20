@@ -1,5 +1,7 @@
 import { API_ERROR_CODES, BotCampApiError } from "@botcamp/contracts";
 import { canonicalizeLedgerJson, computeIntentFingerprint } from "./bc-task-ledger.js";
+import { visibleThread } from "./contact-visibility.js";
+import { visibleSender } from "./group-interactions.js";
 import type { PlatformMessageView, PlatformStore, PlatformThreadSummary, WorkspaceTaskView } from "./platform-store.js";
 
 export interface TimelineRoom {
@@ -35,6 +37,8 @@ function receipt(route: Record<string, unknown>) {
       revision: source.revision, expected_revision: source.expected_revision}} : {})});
 }
 
+const initialized = new WeakSet<PlatformStore>();
+
 /** Owner-side projection only. Never use merged or reclassified messages as model inputs. */
 export class AgentTimeline {
   private readonly store: PlatformStore;
@@ -46,6 +50,7 @@ export class AgentTimeline {
     this.owner = owner;
     this.main = main;
     this.authorize();
+    if (initialized.has(store)) return;
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS im_agent_categories (
         owner_id TEXT NOT NULL, message_id TEXT NOT NULL REFERENCES im_messages(message_id) ON DELETE CASCADE,
@@ -56,6 +61,8 @@ export class AgentTimeline {
         fingerprint TEXT NOT NULL, route TEXT NOT NULL, PRIMARY KEY(owner_id,main_id,client_id)
       );
     `);
+    // A lazy initialization inside an outer transaction may still roll back.
+    if (!this.db.isTransaction) initialized.add(store);
   }
 
   private get db() { return this.store.getDatabaseHandle(); }
@@ -91,53 +98,97 @@ export class AgentTimeline {
     }
   }
 
-  read() {
-    this.authorize();
-    const rooms: TimelineRoom[] = [];
+  // Select and order eligible room IDs before reading messages, attachments
+  // or revision bodies. Activity on an older message or task can put a room
+  // back at the top without changing im_threads.last_message_at.
+  private directory() {
+    const rows = this.db.prepare(`SELECT t.thread_id, t.thread_kind, t.direct_pair_key,
+      t.last_message_at, a.actor_id AS bot, a.owner_actor_id AS bot_owner, a.bot_engine,
+      (SELECT MAX(msg.updated_at) FROM im_messages msg WHERE msg.thread_id=t.thread_id
+        AND msg.message_kind<>'system' AND ${visibleSender("msg")}) AS message_time,
+      (SELECT MAX(w.updated_at) FROM workspace_tasks w WHERE w.thread_id=t.thread_id
+        AND w.requested_by_actor_id=m.actor_id) AS task_time
+      FROM im_members m JOIN im_threads t ON m.thread_id=t.thread_id
+      JOIN im_members p ON p.thread_id=t.thread_id AND p.actor_id<>m.actor_id
+      JOIN platform_actors a ON a.actor_id=p.actor_id AND a.kind='bot'
+      WHERE m.actor_id=? AND t.is_public=0 AND t.is_saved_messages=0 AND t.is_screening_thread=0
+        AND (t.thread_kind='direct' OR
+          (t.thread_kind='group' AND m.role='owner' AND t.description='personal-task-v1'))
+        AND NOT EXISTS (SELECT 1 FROM im_members other WHERE other.thread_id=t.thread_id
+          AND other.actor_id<>p.actor_id AND other.actor_id<>m.actor_id)
+        AND ${visibleThread}`).all(this.owner, this.owner, this.owner);
     const sources = new Set<string>();
-    const destinations = new Set<string>();
-    for (const thread of this.store.listThreadsForActor(this.owner)) {
-      const kind = this.roomKind(thread);
-      if (!kind) continue;
-      const threadId = thread.thread_id;
-      sources.add(threadId);
-      // Daily chat has its own history reader (including group draft privacy checks).
-      if (kind === "chat") continue;
-      const params = {threadId, viewerActorId: this.owner, limit: 300};
-      let page = this.store.listThreadMessages(params);
-      const pages = [page.messages];
-      while (page.has_older && page.messages[0]) {
-        page = this.store.listThreadMessages({...params, beforeSeq: page.messages[0].seq});
-        pages.push(page.messages);
+    const tasks: {id: string; last: string}[] = [];
+    const blocked = new Map<string, boolean>();
+    for (const row of rows) {
+      const bot = String(row.bot);
+      if (bot !== this.main && row.bot_owner !== this.owner &&
+          !(bot === "act_bot_doc_writer" && row.bot_engine === "builtin")) continue;
+      if (!blocked.has(bot)) blocked.set(bot, this.store.isBlockedEitherDirection(this.owner, bot));
+      if (blocked.get(bot)) continue;
+      const id = String(row.thread_id);
+      if (row.thread_kind === "direct" && !String(row.direct_pair_key).startsWith("agent-task:")) {
+        if (bot === this.main) sources.add(id);
+        continue;
       }
-      const tasks = page.tasks.filter(t => t.thread_id === threadId && t.requested_by.actor_id === this.owner);
-      const task = tasks[0];
-      const draft = tasks.find(t => t.artifacts.length || t.revision_history?.length);
-      // Older rooms could contain references to other work. Such a reference is
-      // not authority to include that task's artifacts in a delegated room read.
-      const permitted = new Set(tasks.map(t => t.task_id));
-      const messages = pages.reverse().flat().filter(m => m.message_kind !== "system")
-        .map(m => m.task_card && !permitted.has(m.task_card.task_id) ? {...m, task_card: null} : m);
-      if (!messages.length && !task) continue;
-      const last = messages.reduce((time, m) => m.updated_at > time ? m.updated_at : time,
-        task && task.updated_at > thread.last_message_at ? task.updated_at : thread.last_message_at);
-      // A later failed task or a revision in progress does not undo a prior delivery.
-      const has_delivery = tasks.some(t => t.status === "delivered" || t.status === "accepted" ||
-        t.revision_history?.some(v => v.revision < t.revision && v.artifacts.length));
-      rooms.push({thread: {...thread, last_message_at: last}, messages, has_delivery, ...(task && {task}), ...(draft && {draft})});
-      destinations.add(threadId);
+      sources.add(id);
+      if (row.message_time === null && row.task_time === null) continue;
+      const last = [row.last_message_at, row.message_time, row.task_time].map(t => String(t ?? "")).sort();
+      tasks.push({id, last: last[2] ?? ""});
     }
-    rooms.sort((a, b) => b.thread.last_message_at.localeCompare(a.thread.last_message_at) ||
-      a.thread.thread_id.localeCompare(b.thread.thread_id));
+    tasks.sort((a,b) => b.last.localeCompare(a.last) || a.id.localeCompare(b.id));
+    return {sources, tasks};
+  }
+
+  private loadRoom(id: string): TimelineRoom | undefined {
+    const page = this.store.listAgentRoomMessages({threadId: id, viewerActorId: this.owner});
+    const {thread, tasks} = page;
+    if (this.roomKind(thread) !== "task") denied();
+    const task = tasks[0];
+    const draft = tasks.find(t => t.artifacts.length || t.revision_history?.length);
+    const messages = page.messages.filter(m => m.message_kind !== "system");
+    if (!messages.length && !task) return;
+    const last = messages.reduce((time, m) => m.updated_at > time ? m.updated_at : time,
+      task && task.updated_at > thread.last_message_at ? task.updated_at : thread.last_message_at);
+    const has_delivery = tasks.some(t => t.status === "delivered" || t.status === "accepted" ||
+      t.revision_history?.some(v => v.revision < t.revision && v.artifacts.length));
+    return {thread: {...thread, last_message_at: last}, messages, has_delivery, ...(task && {task}), ...(draft && {draft})};
+  }
+
+  readTask(id: unknown): TimelineRoom {
+    this.authorize();
+    if (typeof id !== "string" || this.requireRoom(id) !== "task") denied();
+    const room = this.loadRoom(id);
+    this.authorize();
+    return room ?? denied();
+  }
+
+  page(limit?: number) {
+    this.authorize();
+    const {sources, tasks} = this.directory();
+    const rooms: TimelineRoom[] = [];
+    for (const {id} of tasks) {
+      if (limit !== undefined && rooms.length >= limit) break;
+      const room = this.loadRoom(id);
+      if (room) rooms.push(room);
+    }
+    const destinations = new Set(tasks.map(t => t.id));
     const moves: Record<string, string | null> = {};
     const indices = this.db.prepare(`SELECT c.message_id, m.thread_id, c.target_id FROM im_agent_categories c
-      JOIN im_messages m ON m.message_id=c.message_id WHERE c.owner_id=? AND m.retracted_at IS NULL`).all(this.owner);
+      JOIN im_messages m ON m.message_id=c.message_id WHERE c.owner_id=? AND m.retracted_at IS NULL
+      ORDER BY c.message_id`).all(this.owner);
     for (const row of indices) {
       const target = row.target_id === null ? null : String(row.target_id);
       if (sources.has(String(row.thread_id)) && (target === null || destinations.has(target))) {
         moves[String(row.message_id)] = target;
       }
     }
+    this.authorize();
+    return {rooms, moves, has_more: tasks.length > rooms.length};
+  }
+
+  read() {
+    const {rooms, moves} = this.page();
     return {rooms, moves};
   }
 

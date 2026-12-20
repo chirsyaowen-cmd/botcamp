@@ -7,6 +7,10 @@ export default defineConfig({
     ...base.test, setupFiles:["tests/postgres.setup.ts"],maxWorkers:2, testTimeout:90000, hookTimeout:120000,
     include:[
       "tests/mobile-*.test.ts",
+      "tests/agent-timeline.test.ts",
+      "tests/agent-room-messages.test.ts",
+      "tests/agent-timeline-clients.test.ts",
+      "tests/agent-timeline-window.test.ts",
       "tests/botrank-{service,offline-http,commerce,policy,plaza,sampling}.test.ts",
       "tests/circle-{governance,hub,matching-edge,public-matching,scenarios}.test.ts",
       "tests/v09-step{1,2,3}-*.test.ts","tests/v5{2,3}-*.test.ts",

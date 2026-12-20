@@ -61,6 +61,15 @@ it("keeps delegated timeline reads, corrections and private turns within their o
     expect(await invoke(bridge({timeline:read},other.session_token))).toHaveProperty("error");
     expect(await cli("timeline", correction, other.session_token)).toMatchObject({ok:false});
 
+    const recent = {...all, limit:1, compact:true};
+    const page = await cli("timeline", recent);
+    if (!page.ok) throw Error("Missing page");
+    const http = await gateway.dispatch({method:"POST",path:"/v1/platform/im/main-agent/timeline",
+      headers:{authorization:"Bearer "+token,"content-type":"application/json"},body:recent});
+    expect(page.data).toEqual(http.body);
+    const {version} = page.data as {version:string};
+    expect(await cli("timeline",{...recent,if_version:version})).toEqual({ok:true,data:{unchanged:true,version}});
+    expect(await invoke(reader,"personal.timeline",{limit:8})).toHaveProperty("error");
     const before = await cli("timeline", read);
     expect(before).toMatchObject({ok:true, data:{rooms:[{thread:{thread_id}, has_delivery:true, draft:{revision:1}}], moves:{}}});
     if (!before.ok) throw Error("Missing task");

@@ -3914,7 +3914,7 @@ export async function handlePlatformRoute(
         threadId = asOptionalString(input["task_thread_id"]) ?? "";
         const task = ctx.store.getThreadSummaryForActor(threadId, me.actor_id);
         const legacy = task.thread_kind==="group" && input["draft_source"] && task.members.some(m=>m.actor_id===main.actor_id)
-          && new AgentTimeline(ctx.store,me.actor_id,main.actor_id).read().rooms.some(r=>r.thread.thread_id===threadId);
+          && new AgentTimeline(ctx.store,me.actor_id,main.actor_id).readTask(threadId).thread.thread_kind === "group";
         if (!legacy && (!task.is_agent_task || task.peer_actor?.actor_id !== main.actor_id)) {
           throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403, "只能继续本人和当前主 Agent 的私人任务。");
         }

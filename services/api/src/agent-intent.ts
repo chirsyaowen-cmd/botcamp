@@ -110,11 +110,12 @@ function attachmentIntent(body: string, rooms: readonly Room[], now: number): Ag
 }
 
 export function resolveAgentIntent(
-  text: string, rooms: readonly Room[], hasFiles: boolean, now = Date.now(),
+  text: string, history: readonly Room[] | (() => readonly Room[]), hasFiles: boolean, now = Date.now(),
 ): AgentIntent {
   const body = text.trim();
   const chat = { kind: "chat" } as const;
-  if (hasFiles) return attachmentIntent(body, rooms, now);
+  const load = () => typeof history === "function" ? history() : history;
+  if (hasFiles) return attachmentIntent(body, load(), now);
   if (!body || preferencePlan(body, []) || collaborationTurn(body) ||
       /^(?:请|帮我|麻烦你?)?(?:查找|搜索|找回|找找|搜搜?|提醒|取消提醒|每天|每周|每月|定时|以后每)/u.test(body) ||
       /(?:开会|会议).{0,8}(?:改为|改到|改成|调整|取消)|(?:他|她|同事|朋友)说[：:,，]|^(?:“|「|如果|假如)/u.test(body)) return chat;
@@ -140,7 +141,7 @@ export function resolveAgentIntent(
   if (!mention && !selection && (discussing || finance) && !/稿件|原稿|文章|稿子|文案/u.test(plain)) {
     const title = titleOf(body, true);
     const label = finance ? "融资" : topic.exec(body)?.[0];
-    const existing = rooms.filter(r => !r.draft && (normalize(r.thread.title) === normalize(title) ||
+    const existing = load().filter(r => !r.draft && (normalize(r.thread.title) === normalize(title) ||
       (label && r.thread.title.includes(label))));
     if (existing.length > 1) return clarify(existing);
     const current = existing[0];
@@ -158,6 +159,7 @@ export function resolveAgentIntent(
   const literal = !mention ? quoted : undefined;
   const query = body.replace(/[「“"][^」”"]*[」”"]/gu, (v, i: number) =>
     quoted || /改为|改成|替换为|换成|补充|加上/u.test(body.slice(0, i)) ? "" : v);
+  const rooms = load();
   const { matches, explicit } = narrow(rooms.filter(r => r.draft), query, now, literal);
   if (!matches.length && !mention && !selection && !edit && !explicit) return chat;
   let revision: number | undefined;
