@@ -57,7 +57,7 @@ function inspectionState(snapshot: Snapshot, family: Family, probe?: State): Sta
 // establishes a connection. Neither of these grants access to a project.
 export class AssistantConnections {
   private readonly store: PlatformStore;
-  private readonly probes = new Map<string, {id: string; expires: number; sent: boolean}>();
+  private readonly probes = new Map<string, {id: string; expires: number; retryAt: number}>();
   inspect: (owner: string, device: string) => Snapshot = () => ({online: false, paused: false, inspections: []});
 
   constructor(store: PlatformStore) {
@@ -151,7 +151,7 @@ export class AssistantConnections {
     const target = this.view(owner).assistant_devices.find(d => d.device_id === device);
     if (!target) denied();
     if (!target.online) return false;
-    if (!target.checking) this.probes.set(device, {id: randomUUID(), expires: Date.now() + 45_000, sent: false});
+    if (!target.checking) this.probes.set(device, {id: randomUUID(), expires: Date.now() + 45_000, retryAt: 0});
     return true;
   }
 
@@ -159,14 +159,18 @@ export class AssistantConnections {
   // acknowledgement of this device's deep probe can make that result usable.
   heartbeat(device: string, receipt: unknown, succeeded: boolean) {
     const pending = this.probes.get(device);
-    if (!pending || pending.expires <= Date.now()) return;
-    if (!pending.sent) {
-      pending.sent = true;
-      return pending.id;
-    }
-    if (receipt === pending.id) {
+    const now = Date.now();
+    if (!pending || pending.expires <= now) return;
+    if (pending.retryAt && receipt === pending.id) {
       if (succeeded) this.probes.delete(device);
       else pending.expires = 0;
+      return;
+    }
+    // A restart or a dropped heartbeat response can lose the directive.
+    // Reuse its device-scoped ID and original expiry. Never resubmit a task.
+    if (now >= pending.retryAt) {
+      pending.retryAt = now + 5_000;
+      return pending.id;
     }
   }
 

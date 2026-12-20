@@ -169,3 +169,35 @@ it("keeps a chosen main agent, reuses an existing bot and retires only the disco
   expect(store.projectReviews.settings(id).scopes).toEqual([]);
   expect(store.projectReviews.main(id)?.actor_id).toBe(main.actor_id);
 });
+
+it("redelivers a lost device check without extending the deadline or accepting a cached inspection", async () => {
+  const { api, pair } = fixture();
+  const { device_id, heartbeat } = pair("Laptop");
+  vi.useFakeTimers({ toFake: ["Date"] });
+  const start = Date.now();
+  await heartbeat();
+  const check = () => api("control", { action: "reprobe", device_id });
+  const state = async () => (await api("status")).assistant_devices[0]?.states.codex;
+  await check();
+  const first = await heartbeat();
+  expect(first.reprobe_id).toBeTruthy();
+  // A restart can discard the heartbeat response carrying the directive.
+  expect((await heartbeat()).reprobe_id).toBeUndefined();
+  vi.setSystemTime(start + 6_000);
+  const again = await heartbeat();
+  expect(again.control_directives).toContain("reprobe");
+  expect(again.reprobe_id).toBe(first.reprobe_id);
+  expect(await state()).toBe("checking");
+  await heartbeat([runtime()], { reprobe_id: again.reprobe_id, reprobe_ok: true });
+  expect(await state()).toBe("available");
+
+  await check();
+  const second = await heartbeat();
+  expect(second.reprobe_id).not.toBe(first.reprobe_id);
+  vi.setSystemTime(start + 45_000);
+  expect((await heartbeat()).reprobe_id).toBe(second.reprobe_id);
+  vi.setSystemTime(start + 52_000);
+  const late = await heartbeat([runtime()], { reprobe_id: second.reprobe_id, reprobe_ok: true });
+  expect(late.reprobe_id).toBeUndefined();
+  expect(await state()).toBe("unavailable");
+});
