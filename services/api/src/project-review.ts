@@ -157,6 +157,23 @@ export class ProjectReviews {
       .run(scope.grant_id, owner, main, bot, scope.family, device, directory, new Date(expires).toISOString());
   }
 
+  // Called in the same transaction as the owner's selection. A later return
+  // to this assistant must not revive a queued read or a pending approval.
+  retireOtherMains(owner: string, selected: string) {
+    this.db.prepare("DELETE FROM im_review_scopes WHERE owner_id=? AND main_id<>?").run(owner, selected);
+    const jobs = this.db.prepare(`SELECT j.job_id, j.task_id FROM runner_bot_jobs j
+      JOIN im_review_consents c ON c.task_id=j.task_id
+      JOIN im_review_reservations r ON r.job_id=j.job_id AND r.consent_id=c.consent_id
+      WHERE c.owner_id=? AND c.main_id<>? AND j.status IN ('queued','claimed','running')`)
+      .all(owner, selected);
+    for (const job of jobs) {
+      this.db.prepare(`UPDATE im_assistant_requests SET state='revoked', revision=revision+1
+        WHERE job_id=? AND owner_id=? AND state='queued'`).run(String(job.job_id), owner);
+      this.consents.end(String(job.task_id));
+      this.store.requestStopRunnerJob({jobId: String(job.job_id), runnerOnline: false});
+    }
+  }
+
   revoke(owner: string, grant: string) {
     if (!this.db.prepare("DELETE FROM im_review_scopes WHERE grant_id = ? AND owner_id = ?").run(grant, owner).changes) throw denied();
   }

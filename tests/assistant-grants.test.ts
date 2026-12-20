@@ -184,3 +184,18 @@ it.each(["expired", "revoked", "disconnected", "unpaired"])("blocks late executi
   expect(db.prepare("SELECT 1 FROM im_messages WHERE body LIKE '%无效回执%'").get()).toBeUndefined();
   if (reason !== "unpaired") expect(await claim()).toBeNull();
 });
+
+it("retires a one-time read on main-agent replacement even when the original is selected again", async () => {
+  const {store, owner, main, connection, states, allow, decide, claim} = await fixture();
+  if (!main) throw Error("Missing main agent");
+  const queued = await decide(allow);
+  store.openDraftAgent(owner, main);
+  expect(states()).toMatchObject([{state: "queued"}]);
+  store.openDraftAgent(owner, connection.bot_id);
+  store.openDraftAgent(owner, main);
+  expect(await claim()).toBeNull();
+  expect(states()).toMatchObject([{state: "revoked", revision: queued.revision + 1}]);
+  await decide(allow, 409);
+  await decide({...allow, revision: queued.revision + 1});
+  expect((await claim())?.prompt).toBe(question);
+});

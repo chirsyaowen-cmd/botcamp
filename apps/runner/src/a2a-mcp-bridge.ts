@@ -3,7 +3,7 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { redactSensitiveDiagnostics } from "@botcamp/agent-adapter";
 import {
-  introductionCommand, isRecommendationFeedbackTurn, preferencePlan, importMemory, reconcileMemory, syncSources, syncModes, reviewMemory, personalPrompt, parsePersonalSummary, collaborationEndpoint, draftComparisonEndpoint, scheduleRunEndpoint, isForwardArtifact, isConfirmedPost, type ConfirmedPostInput,
+  introductionCommand, isRecommendationFeedbackTurn, preferencePlan, importMemory, reconcileMemory, syncSources, syncModes, reviewMemory, personalPrompt, parsePersonalSummary, collaborationEndpoint, draftComparisonEndpoint, draftComparisonResult, scheduleRunEndpoint, isForwardArtifact, isConfirmedPost, type ConfirmedPostInput,
   isSyncWriteKey, previewMemorySupplement, previewMemorySync, syncInboxReceipt, syncInboxRequest, syncTemplate,
   personalKinds, memorySyncStatementLimit, memorySyncPacketLimit, memorySyncItemLimit,
   matchesCollaborationRecord, contactAnswer, type PreferenceResult, isMessageSelection, readSelectedMessage,
@@ -1255,8 +1255,10 @@ class CollaborationTools {
       if (tool_name === "personal.compare_drafts") {
         const selection = this.#scope.personal?.compareDrafts;
         const path = selection && draftComparisonEndpoint(selection);
-        if (!path) throw humanOnly();
-        return done(await this.#request(path) as Record<string, unknown>);
+        if (!selection || !path) throw humanOnly();
+        const pair = draftComparisonResult(selection, await this.#request(path));
+        if (!pair) throw new ReverseMcpError("Unexpected draft versions.", 502, "INVALID_UPSTREAM_RESPONSE");
+        return done(pair);
       }
       if (tool_name === "personal.specialist_turn") {
         const turn=this.#scope.personal?.specialistTurn;

@@ -130,3 +130,77 @@ it("sends the pinned upload and returns a clarification without disclosing other
   expect(result).toMatchObject({result:{structuredContent:{status:"clarify"}}});
   expect(JSON.stringify(result)).not.toContain("private");
 });
+
+it("limits draft comparisons to the two selected deliveries across HTTP, CLI and MCP, including revocation", async () => {
+  const gateway = new BotCampApiGateway({
+    platformDbPath:":memory:", autoSeedPlatform:false, allowDevImpersonation:false, defaultBrowserPrincipalId:null,
+  });
+  const server = gateway.createNodeHttpServer();
+  try {
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const address = server.address();
+    if (!address || typeof address === "string") throw Error("Missing port");
+    const apiUrl = "http://127.0.0.1:" + address.port;
+    const store = gateway.platformStore;
+    const create = (handle: string) => store.registerHumanAccount({handle,display_name:handle,password:"Test-1234-Secret"});
+    const owner = create("pair_author"), reader = create("pair_reader");
+    const bot = store.createBotActor({ownerActorId:owner.actor.actor_id, displayName:"Editor", botEngine:"builtin"});
+    const {task_id} = store.createWorkspaceTask({threadId:null, title:"稿件", goal:"修改",
+      requestedByActorId:owner.actor.actor_id, assignedBotActorId:bot.actor_id, status:"running"});
+    const deliver = (revision:number, text:string) => {
+      if (revision > 1) store.beginWorkspaceTaskRevision({
+        taskId:task_id, actorId:owner.actor.actor_id, feedback:"修改", skipInsertingUserMessage:true,
+      });
+      const file = store.completeWorkspaceTaskDelivery({taskId:task_id, expectedRevision:revision, summary:"已交付",
+        artifacts:[{filename:"test.md", language:"markdown", content:text}]}).task.artifacts[0];
+      if (!file) throw Error("Missing delivery");
+      return file.artifact_id;
+    };
+    const from_artifact_id = deliver(1,"原文");
+    deliver(2,"中间版本");
+    const to_artifact_id = deliver(3,"定稿");
+    const compareDrafts = {task_id, from_artifact_id, to_artifact_id};
+    const sessionToken = reader.session_token;
+    const bridge = new LocalReverseMcpBridge({apiUrl,collaboration:{sessionToken, projectIds:[],personal:{compareDrafts}}});
+    const mcp = () => invoke(bridge, "personal.compare_drafts");
+    const cli = () => runCollabCli(["compare-drafts", "--api-url", apiUrl, "--token", sessionToken,
+      "--json", JSON.stringify(compareDrafts)]);
+    const manage = (path:string,body:object) => gateway.dispatch({method:"POST",path:"/v1/platform/ledger/grants"+path,
+      headers:{authorization:"Bearer "+owner.session_token},body});
+    expect(await cli()).toMatchObject({ok:false});
+    expect(await mcp()).toHaveProperty("error");
+    const grant = await manage("",{resource_kind:"task",resource_id:task_id,grantee_actor_id:reader.actor.actor_id,scope:"read"});
+    expect(grant.status).toBe(201);
+    const http = await gateway.dispatch({method:"GET", headers:{authorization:"Bearer "+sessionToken},
+      path:"/v1/platform/workspace/tasks/"+task_id+"/compare?"+new URLSearchParams({from_artifact_id,to_artifact_id})});
+    expect(http.status).toBe(200);
+    expect(JSON.stringify(http.body)).not.toContain("中间版本");
+    expect(await cli()).toEqual({ok:true,data:http.body});
+    expect(await mcp()).toMatchObject({result:{structuredContent:http.body}});
+    expect(await invoke(bridge,"personal.compare_drafts",{to_artifact_id:"other"})).toHaveProperty("error");
+    const id = (grant.body as {grant:{grant_id:string}}).grant.grant_id;
+    expect((await manage("/"+id+"/revoke",{})).status).toBe(200);
+    expect(await mcp()).toHaveProperty("error");
+    expect(await cli()).toMatchObject({ok:false});
+  } finally {
+    server.close();
+    gateway.close();
+  }
+});
+
+it("rejects mismatched comparison receipts and strips unselected history before dispatch to MCP", async () => {
+  const compareDrafts = {task_id:"task", from_artifact_id:"first", to_artifact_id:"last"};
+  const from = {artifact_id:"first",revision:1,filename:"file.md",content:"first"};
+  const to = {...from,artifact_id:"last",revision:3,content:"last"};
+  const pair = {task_id:"task",from,to,unified_diff:null};
+  const read = (payload: object) => invoke(new LocalReverseMcpBridge({
+    apiUrl:"https://example.invalid", collaboration:{sessionToken:"test",projectIds:[],personal:{compareDrafts}},
+    fetchImpl:async () => Response.json(payload),
+  }),"personal.compare_drafts");
+  expect(await read({...pair,task_id:"other"})).toHaveProperty("error");
+  expect(await read({...pair,to:{...to,artifact_id:"second"}})).toHaveProperty("error");
+  const result = await read({...pair,from:{...from,notes:"private"},revision_history:["private"]});
+  expect(result).toMatchObject({result:{structuredContent:pair}});
+  expect(JSON.stringify(result)).not.toContain("private");
+});

@@ -11157,10 +11157,11 @@ export class PlatformStore {
   }
 
   openDraftAgent(ownerId: string, botId: string) {
-    if (!this.inbox.enabled) return this.selectDraftAgent(ownerId,botId);
     return this.runInTransaction(() => {
       const changed = this.projectReviews.main(ownerId)?.actor_id !== botId;
       const thread = this.selectDraftAgent(ownerId,botId);
+      if (changed) this.projectReviews.retireOtherMains(ownerId, botId);
+      if (!this.inbox.enabled) return thread;
       if (changed) {
         this.collaborationEvents.revoke(ownerId);
         rotateVisitorAccess(this, ownerId);
@@ -23927,10 +23928,14 @@ export class PlatformStore {
     if (canClaimText) this.v55Execution.notePoll(deviceId);
     // Older workers would copy a whole workspace. Skip these jobs while
     // selecting a candidate so unrelated work on that device can still run.
-    const canClaimAssistant = supportsScopedReview && supportsAssistantRequest &&
-      !allowBotOwnerMatchForDevBootstrap && !!ownerPrincipalId && resolvedOwnerActorId === ownerPrincipalId;
-    const assistantFilter = canClaimAssistant ? "" :
-      "AND NOT EXISTS (SELECT 1 FROM im_assistant_grants g WHERE g.job_id=j.job_id)";
+    const canClaimScoped = supportsScopedReview && !allowBotOwnerMatchForDevBootstrap &&
+      !!ownerPrincipalId && resolvedOwnerActorId === ownerPrincipalId;
+    const canClaimAssistant = canClaimScoped && supportsAssistantRequest;
+    const capabilityFilter = [
+      canClaimScoped ? "" : "AND NOT EXISTS (SELECT 1 FROM im_main_drafts d WHERE d.job_id=j.job_id)",
+      canClaimScoped ? "" : "AND NOT EXISTS (SELECT 1 FROM im_review_jobs r WHERE r.job_id=j.job_id)",
+      canClaimAssistant ? "" : "AND NOT EXISTS (SELECT 1 FROM im_assistant_grants g WHERE g.job_id=j.job_id)",
+    ].join(" ");
     const selectNextQueuedJob = (): RunnerBotJobRow | undefined =>
       resolvedOwnerActorId
         ? allowBotOwnerMatchForDevBootstrap
@@ -23938,7 +23943,7 @@ export class PlatformStore {
               .prepare(
                 `SELECT j.* FROM runner_bot_jobs j
                  WHERE j.status = 'queued'
-                   ${assistantFilter}
+                   ${capabilityFilter}
                    AND j.job_kind <> 'v55_text'
                    AND (j.target_device_id IS NULL OR j.target_device_id = ?)
                  ORDER BY j.created_at ASC
@@ -23951,7 +23956,7 @@ export class PlatformStore {
                  LEFT JOIN workspace_tasks t ON t.task_id = j.task_id
                  LEFT JOIN platform_actors b ON b.actor_id = j.bot_actor_id
                  WHERE j.status = 'queued'
-                   ${assistantFilter}
+                   ${capabilityFilter}
                    AND (j.target_device_id IS NULL OR j.target_device_id = ?)
                    AND (j.job_kind <> 'v55_text' OR (? = 1 AND j.target_device_id IS NOT NULL))
                    AND (
@@ -23970,7 +23975,7 @@ export class PlatformStore {
             .prepare(
               `SELECT j.* FROM runner_bot_jobs j
                WHERE status = 'queued'
-                 ${assistantFilter}
+                 ${capabilityFilter}
                  AND job_kind <> 'v55_text'
                  AND (target_device_id IS NULL OR target_device_id = ?)
                ORDER BY created_at ASC

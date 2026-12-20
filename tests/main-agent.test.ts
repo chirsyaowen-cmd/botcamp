@@ -1425,3 +1425,76 @@ it("ranks friends and followed humans together on request, with narrowly delegat
     expect(await cli()).toMatchObject({ok:false});
   } finally {server.closeAllConnections();server.close();}
 });
+
+it("lets an older Runner take ordinary work behind a scoped review without claiming the review", async () => {
+  const {online, authorize, send, allow, store, mine, codex, device, complete} = await setup();
+  await online();
+  await authorize();
+  await send(goal);
+  await allow();
+  const owner = mine.actor.actor_id;
+  const ordinary = store.enqueueRunnerBotJob({
+    ownerActorId: owner, botActorId: codex.actor_id, targetDeviceId: device.device_id,
+    botHandle: codex.handle, oarRuntimeFamily: "codex", permissionProfile: "read_only_probe", prompt: "普通任务",
+  });
+  const legacyClaim = () => store.claimNextRunnerBotJob(device.device_id, owner, false, false, undefined, false).job;
+  expect(legacyClaim()?.job_id).toBe(ordinary.job_id);
+  expect(legacyClaim()).toBeNull();
+  expect((await complete()).draft_activity?.review).toBe("verified");
+});
+
+it("does not reactivate a project read when switching back to the previous main agent", async () => {
+  const {client, online, authorize, send, pending, allow, claim, codex, writer, store, mine} = await setup();
+  await online();
+  await authorize();
+  await send(goal);
+  const consent = await pending();
+  await allow();
+  const select = (bot_actor_id: string) => client("im/draft-agent", {bot_actor_id});
+  await select(writer.actor_id);
+  expect(store.projectReviews.settings(mine.actor.actor_id).scopes).toHaveLength(1);
+  await select(codex.actor_id);
+  await select(writer.actor_id);
+  expect(store.projectReviews.settings(mine.actor.actor_id).scopes).toHaveLength(0);
+  expect(claim()).toBeNull();
+  expect(await client("im/review-consent", {action:"status", message_id:consent.message_id}))
+    .toMatchObject({consent:{status:"expired"}});
+  await gateway.botOrchestrator.waitForIdle();
+});
+
+it("uses the same owner session and review scope through the CLI and HTTP", async () => {
+  const {client, mine, peer, online, grant, writer, codex} = await setup();
+  const server = gateway.createNodeHttpServer();
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  try {
+    const addr = server.address();
+    if (!addr || typeof addr === "string") throw Error("Missing port");
+    const apiUrl = "http://127.0.0.1:" + addr.port;
+    const cli = (cmd: string, data?: object, session = mine.session_token) =>
+      runCollabCli([cmd, "--api-url", apiUrl, "--token", session, ...(data ? ["--json", JSON.stringify(data)] : [])]);
+    await online();
+    const scopes = "project-reviews";
+    const agents = "draft-agent";
+    expect(await cli(agents)).toEqual({ok:true, data:await client("im/draft-agent")});
+    expect(await cli(agents, {bot_actor_id:writer.actor_id}, peer.session_token)).toMatchObject({ok:false});
+    expect(await cli(scopes, grant, peer.session_token)).toMatchObject({ok:false});
+    expect(await cli(scopes, {...grant,confirmed:false})).toMatchObject({ok:false});
+    expect(await cli(scopes)).toMatchObject({ok:true,data:{scopes:[]}});
+    const created = await cli(scopes, grant);
+    const settings = await client<{scopes:{grant_id:string}[]}>("im/project-reviews");
+    expect(created).toEqual({ok:true,data:settings});
+    expect(settings.scopes).toHaveLength(1);
+    const revoke = {action:"revoke",grant_id:settings.scopes[0]?.grant_id};
+    expect(await cli(scopes,revoke,peer.session_token)).toMatchObject({ok:false});
+    expect(await cli(scopes,revoke)).toMatchObject({ok:true,data:{scopes:[]}});
+    await client("im/project-reviews", revoke, 403);
+    expect(await cli(agents,{bot_actor_id:codex.actor_id})).toMatchObject({ok:true});
+    expect(await client("im/draft-agent")).toMatchObject({selected:codex.actor_id});
+    gateway.platformStore.revokeSessionToken(mine.session_token);
+    expect(await cli(scopes)).toMatchObject({ok:false});
+    expect(await cli(agents,{bot_actor_id:writer.actor_id})).toMatchObject({ok:false});
+  } finally {
+    server.close();
+  }
+});

@@ -3809,18 +3809,32 @@ export async function handlePlatformRoute(
       assertJsonContentTypeForAuth(headers, req.rawBody);
       const input = asObject(req.body);
       const field = (key: string) => asOptionalString(input[key])?.trim() ?? "";
+      const allowed = input["action"] === "revoke" ? ["action", "grant_id"]
+        : ["action", "main_id", "bot_id", "device_id", "directory", "expires_at"];
+      if (Object.keys(input).some(key => !allowed.includes(key))) {
+        throw new BotCampApiError(API_ERROR_CODES.VALIDATION_FAILED, 400, "请核对项目授权范围。");
+      }
       if (input["action"] === "revoke") service.revoke(me.actor_id, field("grant_id"));
       else if (input["action"] === "grant") service.set(me.actor_id, field("main_id"), field("bot_id"),
         field("device_id"), normalizeAndValidateSourceProjectDir(field("directory")) ?? "", field("expires_at"));
       else throw new BotCampApiError(API_ERROR_CODES.VALIDATION_FAILED, 400, "未知的授权操作。");
     }
-    return { status: 200, body: service.settings(me.actor_id) };
+    return { status: 200, headers: {"cache-control":"private, no-store"}, body: service.settings(me.actor_id) };
   }
 
   if (pathname === "/v1/platform/im/draft-agent") {
-    if (method === "GET") return { status: 200, body: ctx.store.draftAgents(me.actor_id) };
+    const token = resolvePlatformSessionToken({method, headers, bearerToken, searchParams});
+    if (me.kind !== "human" || searchParams.size || !token || ctx.store.resolveActorBySessionToken(token)?.actor_id !== me.actor_id) {
+      throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403, "请使用本人登录会话选择主 Agent。");
+    }
+    if (method === "GET") return { status: 200, headers: {"cache-control":"private, no-store"}, body: ctx.store.draftAgents(me.actor_id) };
     if (method === "POST") {
-      const botId = asOptionalString(asObject(req.body)["bot_actor_id"]) ?? "";
+      assertJsonContentTypeForAuth(headers, req.rawBody);
+      const input = asObject(req.body);
+      if (Object.keys(input).some(key => key !== "bot_actor_id")) {
+        throw new BotCampApiError(API_ERROR_CODES.VALIDATION_FAILED, 400, "请只选择一位主 Agent。");
+      }
+      const botId = asOptionalString(input["bot_actor_id"]) ?? "";
       return { status: 200, body: { thread: ctx.store.openDraftAgent(me.actor_id, botId) } };
     }
   }

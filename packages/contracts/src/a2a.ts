@@ -589,6 +589,26 @@ export function draftComparisonEndpoint(input: Partial<DraftComparisonInput>): s
   return "/v1/platform/workspace/tasks/" + encodeURIComponent(task_id) + "/compare?" + query;
 }
 
+/** Only the two requested deliveries may leave the authenticated client.
+ * Never forward a server's entire task or unrelated revision history. */
+export function draftComparisonResult(selection: Partial<DraftComparisonInput>, response: unknown) {
+  if (!draftComparisonEndpoint(selection) || !response || typeof response !== "object") return;
+  const {task_id, from, to, unified_diff} = response as Record<string, unknown>;
+  if (typeof task_id !== "string" || task_id !== selection.task_id ||
+      (unified_diff !== null && typeof unified_diff !== "string")) return;
+  function delivery(value: unknown, expected: string | undefined) {
+    if (!value || typeof value !== "object") return;
+    const {artifact_id, revision, filename, content} = value as Record<string, unknown>;
+    if (typeof artifact_id !== "string" || artifact_id !== expected || typeof revision !== "number" ||
+        !Number.isSafeInteger(revision) || revision < 1 || typeof filename !== "string" || typeof content !== "string") return;
+    return {artifact_id, revision, filename, content};
+  }
+  const left = delivery(from, selection.from_artifact_id);
+  const right = delivery(to, selection.to_artifact_id);
+  if (!left || !right || left.revision === right.revision || left.artifact_id === right.artifact_id) return;
+  return {task_id, from:left, to:right, unified_diff};
+}
+
 /** A dedicated route prevents an old server from silently treating a circle action as global. */
 export function collaborationEndpoint(options: {
   circleId?: string | undefined;
