@@ -8054,6 +8054,13 @@ label.group-person:has(:disabled) {
 .work-heading .work-recent small:before {
   display: none;
 }
+.work-older {
+  display: block;
+  margin: 4px auto 16px;
+  padding: 8px 16px;
+  color: #1759ce;
+  font-size: 13px;
+}
 .work-heading .work-recent .work-all {
   color: #1759ce;
   text-align: center;

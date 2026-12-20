@@ -2,13 +2,13 @@ import { useForward, artifactURL } from "./forward.jsx";
 import { restartRequest } from "./search-time.jsx";
 import { SaveSpecialist } from "./specialists.jsx";
 import { ScheduleLink } from "./schedules.jsx";
-import { draftVersions, firstRevisionPair } from "./draft-diff.js";
+import { draftVersions, firstRevisionPair, resolveArtifact } from "./draft-diff.js";
 import { DraftCompare } from "./draft-compare.jsx";
 import { useConversationTools } from "./message-actions.jsx";
 import { useMessageFocus } from "./chat-history.jsx";
 import { ReviewPermission } from "./task-review.jsx";
 import { DraftLine } from "../src/client/components/DraftLine.tsx";
-import { useState, useRef, useEffect, useLayoutEffect } from "react";
+import { useState, useRef, useEffect, useLayoutEffect, useMemo } from "react";
 import { AgentFace } from "./agent-face.jsx";
 import { signIn, selectComposerFiles, validateUploadSizes, download } from "./task-api.js";
 
@@ -191,7 +191,20 @@ function DraftText({ revision, delivery, children }) {
   );
 }
 
-function TaskMessage({ data, m, i, profile, refresh, reply, onCompare, actions, warn }) {
+// Reuse the room's lookup tables across renders and both copies of the log.
+function taskRows(room) {
+  const byId = new Map();
+  const lastBot = new Map();
+  for (const m of room.messages) {
+    byId.set(m.message_id, m);
+    if (m.sender.kind === "bot" && m.task_card && !m.draft_activity?.contributors.some((c) => c.role === "summary"))
+      lastBot.set(m.task_card.task_id, m.message_id);
+  }
+  const data = { ...room, byId, lastBot };
+  return room.messages.map((m) => ({ data, m, id: m.message_id, time: Date.parse(m.created_at) }));
+}
+
+function TaskMessage({ data, m, profile, refresh, reply, onCompare, actions, warn }) {
   const forward = useForward(false);
   function forwardButton(card, v, file) {
     const start = forward?.(card, v, file);
@@ -261,35 +274,19 @@ function TaskMessage({ data, m, i, profile, refresh, reply, onCompare, actions, 
     );
   }
   const mine = m.sender.kind === "human";
-  const request =
-    !mine && data.messages.find((r) => r.message_id === m.reply_to?.message_id && r.sender.kind === "human");
-  const original =
-    mine &&
-    !m.body.startsWith("🔄 ") &&
-    (m.review_target || m.reply_to) &&
-    data.messages.find(
-      (item) =>
-        item.message_id === (m.review_target?.delivery_id ?? m.reply_to?.message_id) && item.draft_activity,
-    );
+  const parent = data.byId.get(m.reply_to?.message_id);
+  const request = !mine && parent?.sender.kind === "human" && parent;
+  const origin = data.byId.get(m.review_target?.delivery_id ?? m.reply_to?.message_id);
+  const original = mine && !m.body.startsWith("🔄 ") && origin?.draft_activity ? origin : undefined;
   const quoted = original?.task_card?.revision_history?.find(
     (v) => v.revision === original.draft_activity.revision,
   );
   const card = m.task_card;
   const finalRevision = card?.final_revision;
-  const isSummary = m.draft_activity?.contributors.some((c) => c.role === "summary");
   const latest =
-    !mine &&
     card &&
-    !isSummary &&
-    (!m.draft_activity || m.draft_activity.revision === card.revision) &&
-    !data.messages
-      .slice(i + 1)
-      .some(
-        (next) =>
-          next.sender.kind === "bot" &&
-          !next.draft_activity?.contributors.some((c) => c.role === "summary") &&
-          next.task_card?.task_id === card.task_id,
-      );
+    data.lastBot.get(card.task_id) === m.message_id &&
+    (!m.draft_activity || m.draft_activity.revision === card.revision);
   const delivered = latest && m.streaming_state === "final" && !m.draft_activity?.progress;
   const version = (v) =>
     data.messages.find(
@@ -314,12 +311,7 @@ function TaskMessage({ data, m, i, profile, refresh, reply, onCompare, actions, 
         {quoted && (
           <button
             className="quoted-message"
-            onClick={() =>
-              reply.locate(
-                original?.message_id ??
-                  data.messages.find((item) => item.revision === quoted.revision)?.message_id,
-              )
-            }
+            onClick={() => reply.locate(original.message_id)}
           >
             V{quoted.revision} · {m.review_target?.selection?.text || m.excerpt || quoted.artifacts[0].content}
           </button>
@@ -428,7 +420,7 @@ function summary(room) {
   return draft?.artifacts[0]?.filename || room.messages.at(-1)?.body || status(room.task);
 }
 
-function Directory({ rooms, open, close }) {
+function Directory({ rooms, open, close, remote }) {
   const [all, expand] = useState(false);
   const box = useRef();
   useEffect(() => {
@@ -455,11 +447,15 @@ function Directory({ rooms, open, close }) {
           </time>
         </button>
       ))}
-      {!all && !!rooms.length && (
-        <button className="work-all" onClick={() => expand(true)}>
+      {!all && (rooms.length > 3 || remote.page?.has_more) && (
+        <button className="work-all" onClick={() => {
+          expand(true);
+          if (remote.page?.has_more) remote.loadAll();
+        }}>
           查看全部任务
         </button>
       )}
+      {all && remote.expanding && <p role="status">正在读取全部任务…</p>}
     </div>
   );
 }
@@ -472,7 +468,9 @@ function detailRoute(agent) {
 // Entries keep their original room for execution, permission checks and draft lineage.
 // Changing a directory association never changes the context passed to an assistant.
 export function Tasks({ agent, children, onClose, route }) {
-  const remote = useAgentHistory(agent);
+  const [selected, select] = useState(() => detailRoute(agent));
+  const [editing, edit] = useState(null);
+  const remote = useAgentHistory(agent, !!(detailRoute(agent) || agent.focusMessageId || selected || editing));
   const { actor, page } = remote;
   const rooms = page?.rooms || [];
   const moves = page?.moves || {};
@@ -480,8 +478,6 @@ export function Tasks({ agent, children, onClose, route }) {
   const sending = useRef(false);
   const nearEnd = useRef(true);
   const [open, show] = useState(false);
-  const [selected, select] = useState(() => detailRoute(agent));
-  const [editing, edit] = useState(null);
   const [pair, compare] = useState(null);
   useLayoutEffect(() => {
     const next = firstRevisionPair(pair, rooms);
@@ -497,20 +493,36 @@ export function Tasks({ agent, children, onClose, route }) {
     picker = useRef();
   const savedTop = useRef(null);
   const [highlight, mark] = useState(null);
-  const rows = agent.thread.map((m, i) => {
-    const id = m.message_id || "chat-" + i;
-    return { id, m, i, time: Date.parse(m.created_at) || i };
-  });
-  for (const data of rooms) {
-    data.messages.forEach((m, i) =>
-      rows.push({ data, m, i, id: m.message_id, time: Date.parse(m.created_at) }),
-    );
-  }
-  rows.sort((a, b) => a.time - b.time);
+  const tasks = useMemo(() => rooms.flatMap(taskRows), [rooms]);
+  const rows = useMemo(() => {
+    const daily = agent.thread.map((m, i) => {
+      const id = m.message_id || "chat-" + i;
+      return { id, m, i, time: Date.parse(m.created_at) || i };
+    });
+    return daily.concat(tasks).sort((a, b) => a.time - b.time);
+  }, [agent.thread, tasks]);
+  // Only expand daily chat for a missing message moved into this task.
+  // Opening a recent delivery must not start polling the entire daily history.
+  useEffect(() => {
+    if (!selected || remote.expanding || !agent.hasOlderChat || !page) return;
+    const loaded = new Set(rows.map((r) => r.id));
+    if (Object.entries(moves).some(([id, target]) => target === selected && !loaded.has(id)))
+      agent.showChatPages(Infinity);
+  }, [selected, remote.expanding, agent.hasOlderChat, page, rows, moves, agent.showChatPages]);
   const focus = useMessageFocus("latest", 0);
   const update = (patch) => setActions((prev) => ({ ...prev, ...patch }));
   const { quote } = actions;
-  const room = rooms.find((r) => r.thread.thread_id === selected);
+  const quoteMissing = quote?.thread && !quote.invalid && !rooms.some((r) => {
+    if (r.thread.thread_id !== quote.thread) return false;
+    const delivery = r.messages.find((m) => m.message_id === quote.id && !m.is_retracted);
+    const file = resolveArtifact(delivery?.task_card, { ...quote.source, thread_id: quote.thread });
+    return typeof file?.content === "string" &&
+      (quote.start == null ? file.content === quote.text : file.content.startsWith(quote.text, quote.start));
+  });
+  useEffect(() => {
+    if (quoteMissing && page?.has_more) remote.loadAll();
+  }, [quoteMissing, page?.has_more]);
+  const room = !remote.expanding && rooms.find((r) => r.thread.thread_id === selected);
   const patchRoute = () => {
     if (detailRoute(agent)) location.replace("#agent");
   };
@@ -625,7 +637,7 @@ export function Tasks({ agent, children, onClose, route }) {
     }
   }
   async function send(text, confirm) {
-    if (quote?.invalid || sending.current || busy) return;
+    if (quoteMissing || quote?.invalid || sending.current || busy) return;
     if (quote && files.length) return warn("引用稿件时请先移除附件。");
     warn("");
     mark(null);
@@ -657,7 +669,7 @@ export function Tasks({ agent, children, onClose, route }) {
     input,
     busy,
     send,
-    quote,
+    quote: quoteMissing ? { invalid: true } : quote,
     attachment: (
       <>
         <input
@@ -688,7 +700,12 @@ export function Tasks({ agent, children, onClose, route }) {
     },
     preview: (
       <>
-        {tools.preview}
+        {quoteMissing ? (
+          <div className="chat-citation">
+            <span>引用稿件暂不可用，已保留输入。</span>
+            <button aria-label="取消引用" onClick={() => update({ quote: null })}>×</button>
+          </div>
+        ) : tools.preview}
         {clarify && (
           <div className="work-confirm">
             <p>{clarify.body}</p>
@@ -767,7 +784,7 @@ export function Tasks({ agent, children, onClose, route }) {
     return (
       <TaskMessage
         key={id}
-        {...{ data, i, m, actions, warn }}
+        {...{ data, m, actions, warn }}
         profile={agent.profile}
         onCompare={compareVersion}
         refresh={remote.refresh}
@@ -775,11 +792,12 @@ export function Tasks({ agent, children, onClose, route }) {
       />
     );
   }
-  const hasDelivery = rooms.some((room) => room.has_delivery);
+  const hasDirectory = rooms.length > 0;
+  const expanding = remote.expanding || agent.expandingChat;
   const bar = (
     <section className="work-bar">
       <div className="work-heading">
-        {hasDelivery && (
+        {hasDirectory && (
           <button className="work-toggle" aria-expanded={open} onClick={() => show(!open)}>
             最近在做
             <svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16">
@@ -793,8 +811,9 @@ export function Tasks({ agent, children, onClose, route }) {
             <span>@{actor.handle}</span> · 退出
           </button>
         )}
-        {hasDelivery && open && (
+        {hasDirectory && open && (
           <Directory
+            remote={remote}
             rooms={rooms}
             open={(id) => {
               select(id);
@@ -827,6 +846,19 @@ export function Tasks({ agent, children, onClose, route }) {
             tools.onScroll(e);
           }}
         >
+          {(page?.has_more || agent.hasOlderChat) && (
+            <button
+              className="work-older"
+              disabled={expanding}
+              onClick={() => {
+                nearEnd.current = false;
+                if (page?.has_more) remote.loadMore();
+                if (agent.hasOlderChat) agent.showChatPages((n) => n + 1);
+              }}
+            >
+              {expanding ? "正在读取…" : "查看更早的记录"}
+            </button>
+          )}
           {rows.map((row) => render(row, plain, false))}
           {extra}
           <div ref={focus.end} />
@@ -855,7 +887,7 @@ export function Tasks({ agent, children, onClose, route }) {
               {room ? (
                 rows.filter((row) => group(row) === selected).map((row) => render(row, plain, true))
               ) : (
-                <p className="work-loading">{page ? "原稿已不可用或无权访问" : "正在查找原任务…"}</p>
+                <p className="work-loading">{remote.error || (page && !remote.expanding ? "原稿已不可用或无权访问" : "正在查找原任务…")}</p>
               )}
             </div>
           </Sheet>

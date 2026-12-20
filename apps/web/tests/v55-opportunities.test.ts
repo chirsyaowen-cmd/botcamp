@@ -358,6 +358,7 @@ class Host {
   showModal = noop;
   close = noop;
   scrollTo = noop;
+  scrollIntoView = noop;
   nodes(): Host[] { return [this, ...this.children.flatMap((node) => node.nodes())]; }
   find(tag: string, label = "") {
     const node = this.nodes().find((item) => item.tagName === tag.toUpperCase() &&
@@ -415,6 +416,117 @@ describe("V55 — mounted client state", () => {
     await act(async () => root.render(element));
     return container;
   }
+  describe("workspace timeline", () => {
+    afterEach(() => { vi.useRealTimers(); });
+
+    const room = (id: string, running = false) => ({
+      thread: { thread_id: id, title: id, last_message_at: at(0) },
+      has_delivery: true,
+      task_cards: [{ task_id: id, thread_id: id, status: running ? "running" : "delivered" }],
+      task: id,
+      messages: [{ message_id: "m-" + id, body: "body-" + id, sender: { kind: "human" },
+        task_card: id, attachments: [], created_at: at(0) }],
+    });
+    async function openTimeline(fetch: typeof globalThis.fetch, extra = {}) {
+      const { Tasks } = await vi.importActual<{
+        Tasks: (props: Record<string, unknown>) => ReturnType<typeof createElement>;
+      }>("../workspace/tasks.jsx");
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      vi.stubGlobal("fetch", fetch);
+      vi.stubGlobal("location", new URL("https://camp.example/#agent"));
+      vi.stubGlobal("requestAnimationFrame", noop);
+      type Node = ReturnType<typeof createElement>;
+      const view = await mount(createElement(Tasks, {
+        agent: { mainId: "bot", account: { actor: me }, thread: [], showChatPages: noop, ...extra },
+        children: (bar: Node, props: { preview: Node }, timeline: () => Node) =>
+          createElement("div", null, bar, props.preview, timeline()),
+      }), true);
+      vi.stubGlobal("navigator", { onLine: true, userAgent: "vitest" });
+      await act(async () => { window.dispatchEvent(new Event("online")); });
+      return view;
+    }
+    const query = (init?: RequestInit) => JSON.parse(String(init?.body)) as Record<string, unknown>;
+    const advance = async (ms: number) => { await act(async () => { await vi.advanceTimersByTimeAsync(ms); }); };
+
+    it("polls the same compact page by version, then reads older rooms and the full directory on demand", async () => {
+      const fetch = vi.fn<typeof globalThis.fetch>()
+        .mockResolvedValueOnce(Response.json({ rooms: [room("first", true)], version: "v1", has_more: true }))
+        .mockResolvedValueOnce(Response.json({ version: "v1", unchanged: true }))
+        .mockResolvedValueOnce(Response.json({ rooms: [room("first"), room("older")], version: "v2", has_more: true }))
+        .mockResolvedValueOnce(Response.json({ rooms: [room("first"), room("older"), room("oldest")], version: "v3" }));
+      const view = await openTimeline(fetch);
+      const first = view.find("p", "body-first");
+      const base = { action: "read", main_id: "bot", compact: true, if_version: "" };
+      expect(query(fetch.mock.calls[0]?.[1])).toEqual({ ...base, limit: 8 });
+      await advance(450);
+      expect(query(fetch.mock.calls[1]?.[1])).toEqual({ ...base, limit: 8, if_version: "v1" });
+      expect(view.find("p", "body-first")).toBe(first);
+      await view.click("查看更早的记录");
+      expect(query(fetch.mock.calls[2]?.[1])).toEqual({ ...base, limit: 16 });
+      expect(view.find("p", "body-older")).toBeDefined();
+      await view.click("最近在做");
+      await view.click("查看全部任务");
+      expect(query(fetch.mock.calls[3]?.[1])).toEqual(base);
+      expect(view.find("button", "oldest")).toBeDefined();
+    });
+
+    it("clears denied history, cancels stale reads and does not reuse a version on refocus", async () => {
+      const late = Promise.withResolvers<Response>();
+      const fetch = vi.fn<typeof globalThis.fetch>()
+        .mockResolvedValueOnce(Response.json({ rooms: [room("private")], version: "v1" }))
+        .mockReturnValueOnce(late.promise)
+        .mockResolvedValueOnce(Response.json({ error: { message: "无权查看" } }, { status: 403 }));
+      const view = await openTimeline(fetch);
+      expect(view.find("p", "body-private")).toBeDefined();
+      await advance(3000);
+      await act(async () => {
+        Object.assign(document, { hidden: true });
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      expect(fetch.mock.calls[1]?.[1]?.signal?.aborted).toBe(true);
+      await act(async () => late.resolve(Response.json({ rooms: [room("stale")], version: "v2" })));
+      await advance(6000);
+      expect(fetch).toHaveBeenCalledTimes(2);
+      expect(view.nodes().some(n => n.textContent.startsWith("body-"))).toBe(false);
+      await act(async () => {
+        Object.assign(document, { hidden: false });
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      expect(query(fetch.mock.calls[2]?.[1]).if_version).toBe("");
+      expect(fetch).toHaveBeenCalledTimes(3);
+      expect(view.nodes().some(n => n.textContent.startsWith("body-"))).toBe(false);
+    });
+
+    it("requests older daily messages only for a missing item moved into the opened task", async () => {
+      const showChatPages = vi.fn();
+      const fetch = vi.fn<typeof globalThis.fetch>()
+        .mockResolvedValueOnce(Response.json({ rooms: [room("work")], version: "v1", moves: {} }))
+        .mockResolvedValueOnce(Response.json({ rooms: [room("work")], version: "v2", moves: { old: "work" } }))
+        .mockResolvedValueOnce(Response.json({}, { status: 403 }));
+      const view = await openTimeline(fetch, { delivery: "work", hasOlderChat: true, showChatPages });
+      expect(query(fetch.mock.calls[0]?.[1])).not.toHaveProperty("limit");
+      expect(view.find("dialog", "work")).toBeDefined();
+      expect(showChatPages).not.toHaveBeenCalled();
+      await advance(3000);
+      expect(showChatPages).toHaveBeenCalledExactlyOnceWith(Infinity);
+      await advance(3000);
+      expect(view.nodes().some(n => n.textContent === "body-work")).toBe(false);
+    });
+
+    it("loads a search target outside the first page and accepts the old full response", async () => {
+      const fetch = vi.fn<typeof globalThis.fetch>()
+        .mockResolvedValueOnce(Response.json({}, { status: 400 }))
+        .mockResolvedValueOnce(Response.json({ rooms: [{
+          thread: { thread_id: "old" },
+          messages: [{ message_id: "hit", body: "早期结果", sender: {kind: "human"}, attachments: [], created_at: at(0) }],
+        }] }));
+      const view = await openTimeline(fetch, { focusMessageId: "hit" });
+      expect(query(fetch.mock.calls[0]?.[1])).not.toHaveProperty("limit");
+      expect(query(fetch.mock.calls[1]?.[1])).toEqual({ action: "read", main_id: "bot" });
+      expect(view.find("p", "早期结果")).toBeDefined();
+    });
+  });
+
   it.each(["close", "cancel", "confirm"] as const)("applies only the confirmed transfer while the private panel is open (%s)", async mode => {
     const { PrivatePanel } = await vi.importActual<{
       PrivatePanel: (props: Record<string, unknown>) => ReturnType<typeof createElement>;

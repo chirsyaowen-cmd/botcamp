@@ -296,7 +296,9 @@ export function AgentChat({ agent: base, onClose, target, post }) {
   const { profile, thread, pending } = agent;
   const [, section] = location.hash.split("/");
   const intro = agent.account && !section && !agent.unavailable ? agent.intro : null;
-  const focus = useMessageFocus(target, thread.length + (intro?.requests.length || 0));
+  // Prepending older daily pages must not scroll the reader back to the bottom.
+  const tail = thread.at(-1);
+  const focus = useMessageFocus(target, [tail?.message_id || tail?.created_at, intro?.requests.length].join(":"));
   const lastSuggestion = thread.at(-1)?.suggestion;
   const pendingId = lastSuggestion?.status === "pending" ? lastSuggestion.id : null;
   const proposal = useRef(null);

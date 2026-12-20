@@ -1,7 +1,7 @@
 import { useState, useEffect } from "react";
 import { getStoredSessionToken, clearStoredSession } from "../src/client/api.ts";
 
-export async function request(path, body, method = body ? "POST" : "GET") {
+export async function request(path, body, method = body ? "POST" : "GET", cancel) {
   const token = getStoredSessionToken();
   if (!token) throw Error("请重新登录");
   // Clear protected views on a stalled authorization check as well as on disconnect.
@@ -16,8 +16,9 @@ export async function request(path, body, method = body ? "POST" : "GET") {
     (method === "GET" && path.startsWith("search?")) ||
     path === "im/main-agent/turn?lookup_only=1" ||
     protectedRead;
-  const timeout = guarded ? 4000 : path === "visitor-questions" ? 75000 : 0;
-  const signal = timeout && AbortSignal.timeout ? AbortSignal.timeout(timeout) : undefined;
+  const timeout = guarded ? 4000 : path === "visitor-questions" ? 75000 : cancel ? 15000 : 0;
+  const deadline = timeout && AbortSignal.timeout ? AbortSignal.timeout(timeout) : undefined;
+  const signal = cancel && deadline && AbortSignal.any ? AbortSignal.any([cancel, deadline]) : cancel || deadline;
   const res = await fetch("/v1/platform/" + path, {
     method,
     signal,
@@ -27,6 +28,7 @@ export async function request(path, body, method = body ? "POST" : "GET") {
     body: body ? JSON.stringify(body) : undefined,
   });
   const data = await res.json().catch(() => null);
+  signal?.throwIfAborted();
   if (token !== getStoredSessionToken()) throw Error("账号已切换");
   if (res.status === 401) {
     clearStoredSession();

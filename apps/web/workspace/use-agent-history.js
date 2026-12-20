@@ -2,6 +2,7 @@ import { useState, useEffect, useRef } from "react";
 import { request } from "./live-api.js";
 import { getStoredSessionToken, submitTurn } from "./task-api.js";
 
+import { expandTimelineRoom } from "../../../packages/contracts/src/agent-timeline.ts";
 import { assistantIntent } from "../../../packages/contracts/src/assistant-intent.ts";
 
 // Keep only an opaque request key across a lost response, reload or sign-in.
@@ -19,7 +20,19 @@ async function pendingKey(owner, main, text) {
 }
 
 const endpoint = "im/main-agent/timeline";
-export function useAgentHistory(agent) {
+const firstPage = 8;
+
+function needsFastRefresh(rooms) {
+  return rooms.some(
+    (r) =>
+      ["running", "queued"].includes(r.task?.status) ||
+      r.messages.some(
+        (m) => m.streaming_state === "streaming" || (m.recovery && m.recovery.state !== "settled"),
+      ),
+  );
+}
+
+export function useAgentHistory(agent, deepLink = false) {
   const account = agent.account;
   const [page, setPage] = useState();
   const [error, warn] = useState("");
@@ -33,54 +46,85 @@ export function useAgentHistory(agent) {
     tick((i) => i + 1);
     agent.reload?.();
   };
+  // A deep link, a move or an ambiguous request can involve any room. Once
+  // expanded, keep those rooms while returning to the chat and locating a row.
+  const [count, setCount] = useState(firstPage);
+  const limit = deepLink ? null : count;
+  const loadAll = () => setCount(null);
+  const loadMore = () => setCount((n) => (n && n < 100 ? Math.min(100, n * 2) : null));
   useEffect(() => {
-    if (!actor || !main || managing) return;
-    let serial = 0,
-      timer;
+    if (deepLink) loadAll();
+  }, [deepLink]);
+  useEffect(() => {
+    if (!actor || !main || !token || managing) {
+      setPage(null);
+      return;
+    }
+    let timer, controller, snapshot, legacy = false;
+    const base = { action: "read", main_id: main };
     async function read() {
-      if (document.hidden) return;
-      const id = ++serial;
+      const { signal } = (controller = new AbortController());
+      const version = snapshot?.version || "";
+      const query = { ...base, compact: true, if_version: version, ...(limit ? { limit } : {}) };
       let wait = 3000;
       try {
-        const data = await request(endpoint, { action: "read", main_id: main });
-        if (id !== serial || token !== getStoredSessionToken()) return;
-        if (
-          data.rooms.some(
-            (r) =>
-              ["running", "queued"].includes(r.task?.status) ||
-              r.messages.some(
-                (m) => m.streaming_state === "streaming" || (m.recovery && m.recovery.state !== "settled"),
-              ),
-          )
-        )
-          wait = 450;
-        setPage({ ...data, main, token });
+        // Older gateways either ignore the two optional fields or reject them.
+        // Never retry a denial with a different request.
+        let data;
+        try {
+          data = await request(endpoint, legacy ? base : query, "POST", signal);
+        } catch (e) {
+          if (legacy || signal.aborted || e.status !== 400) throw e;
+          legacy = true;
+          data = await request(endpoint, base, "POST", signal);
+        }
+        if (signal.aborted || token !== getStoredSessionToken()) return;
+        if (data.unchanged) {
+          if (!version || data.version !== version) throw Error("时间线已变化，请重新读取。");
+        } else {
+          if (!Array.isArray(data.rooms)) throw Error("无法读取任务记录，请重试。");
+          if (!data.version && !data.has_more) legacy = true;
+          const rooms = data.rooms.map(expandTimelineRoom);
+          snapshot = { ...data, rooms, main, token, limit, active: needsFastRefresh(rooms) };
+          setPage(snapshot);
+        }
+        if (snapshot.active) wait = 450;
         warn("");
       } catch (e) {
-        if (id !== serial) return;
-        if ([401, 403].includes(e.status)) setPage(null);
+        if (signal.aborted) return;
+        snapshot = null;
+        setPage(null);
         warn(e.message);
       } finally {
-        if (id === serial) timer = setTimeout(read, wait);
+        if (!signal.aborted && token === getStoredSessionToken()) timer = setTimeout(read, wait);
       }
     }
-    function sync() {
+    function stop() {
       clearTimeout(timer);
-      serial++;
-      read();
+      controller?.abort();
+      snapshot = null;
     }
-    sync();
+    function sync() {
+      stop();
+      setPage(null);
+      if (!document.hidden && navigator.onLine !== false) read();
+    }
+    if (!document.hidden && navigator.onLine !== false) read();
+    else setPage(null);
     document.addEventListener("visibilitychange", sync);
     window.addEventListener("focus", sync);
     window.addEventListener("online", sync);
+    window.addEventListener("offline", sync);
+    window.addEventListener("inbox-invalidated", sync);
     return () => {
-      serial++;
-      clearTimeout(timer);
+      stop();
       document.removeEventListener("visibilitychange", sync);
       window.removeEventListener("focus", sync);
       window.removeEventListener("online", sync);
+      window.removeEventListener("offline", sync);
+      window.removeEventListener("inbox-invalidated", sync);
     };
-  }, [main, actor, token, rev, managing]);
+  }, [main, actor, token, rev, managing, limit]);
   async function send(text, quote, files, confirm) {
     if (!main) throw Error("正在检查主 Agent，请稍候重试。");
     const previous = attempt.current;
@@ -125,6 +169,7 @@ export function useAgentHistory(agent) {
     const result = await submitTurn(current);
     if (token !== getStoredSessionToken()) throw Error("账号已切换");
     if (result.status === "clarify") {
+      loadAll();
       current.clarifying = true;
       return result;
     }
@@ -151,6 +196,9 @@ export function useAgentHistory(agent) {
     move,
     refresh,
     error,
-    page: page?.token === token && page?.main === main ? page : null,
+    loadAll,
+    loadMore,
+    expanding: !!page && page.limit !== limit,
+    page: !managing && page?.token === token && page?.main === main ? page : null,
   };
 }

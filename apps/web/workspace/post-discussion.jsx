@@ -78,9 +78,11 @@ export function usePostTurn(agent, post) {
       }
     }
   }
-  const thread = agent.thread.slice();
-  if (reply && !post?.unavailable && reply.revision === post?.revision)
+  let thread = agent.thread;
+  if (reply && !post?.unavailable && reply.revision === post?.revision) {
+    thread = thread.slice();
     thread.splice(reply.position, 0, ...reply.lines);
+  }
   return {
     ...agent,
     pending: agent.pending || sending,

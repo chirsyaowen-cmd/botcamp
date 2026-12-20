@@ -59,3 +59,22 @@ it("follows V2 only while waiting for the first change to the selected V1 artifa
   expect(firstRevisionPair(pair, rooms("task", "a"))).toMatchObject({ target: { revision: 2, from: 1 } });
   expect(firstRevisionPair({ ...pair, versions: [target, second] }, rooms("task", "a"))).toBeUndefined();
 });
+
+it("loads one daily page by default in chat, and can retrieve older messages in order", async () => {
+  const { historyFor } = await vi.importActual<{
+    historyFor: (room: string, signal: AbortSignal, maxPages?: number) => Promise<unknown>;
+  }>("../workspace/live-social.jsx");
+  const fetch = setup();
+  const page = (seq: number, has_older: boolean) =>
+    Response.json({ thread: { thread_id: "daily" }, messages: [{ seq }], has_older });
+  const { signal } = new AbortController();
+  fetch.mockResolvedValueOnce(page(3, true));
+  await expect(historyFor("daily", signal, 1)).resolves.toEqual({ rows: [{ seq: 3 }], hasOlder: true });
+  expect(fetch).toHaveBeenCalledTimes(1);
+  fetch.mockResolvedValueOnce(page(3, true)).mockResolvedValueOnce(page(2, true)).mockResolvedValueOnce(page(1, false));
+  await expect(historyFor("daily", signal)).resolves.toEqual({ rows: [{ seq: 1 }, { seq: 2 }, { seq: 3 }], hasOlder: false });
+  expect(fetch.mock.calls[2]?.[0]).toBe("/v1/platform/im/threads/daily/messages?before_seq=3");
+  expect(fetch.mock.calls[3]?.[0]).toBe("/v1/platform/im/threads/daily/messages?before_seq=2");
+  fetch.mockResolvedValueOnce(page(3, true)).mockResolvedValueOnce(page(3, true));
+  await expect(historyFor("daily", signal)).rejects.toThrow("历史记录不完整");
+});

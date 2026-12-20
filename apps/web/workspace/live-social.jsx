@@ -950,15 +950,23 @@ export function SocialMessages({ social: s, route, agent, portfolio, matching })
   );
 }
 
-export async function historyFor(room) {
-  const path = "im/threads/" + room + "/messages";
-  let page = await request(path);
-  let rows = page.messages;
-  while (page.has_older && page.messages.length) {
-    page = await request(path + "?before_seq=" + page.messages[0].seq);
-    rows = [...page.messages, ...rows];
+export async function historyFor(room, signal, maxPages = Infinity) {
+  const path = "im/threads/" + encodeURIComponent(room) + "/messages";
+  const pages = [];
+  let before;
+  for (;;) {
+    const url = before ? path + "?before_seq=" + before : path;
+    const page = await request(url, undefined, "GET", signal);
+    if (page.thread?.thread_id !== room || !Array.isArray(page.messages))
+      throw Error("会话已变化，请重新打开。");
+    pages.push(page.messages);
+    if (!page.has_older || pages.length >= maxPages)
+      return { rows: pages.reverse().flat(), hasOlder: !!page.has_older };
+    const next = page.messages[0]?.seq;
+    if (!Number.isSafeInteger(next) || next < 1 || (before && next >= before))
+      throw Error("历史记录不完整，请重试。");
+    before = next;
   }
-  return rows;
 }
 
 function starredText(rooms, visible, recalled) {
@@ -1025,9 +1033,10 @@ function Conversation({ s, t, target, manage, agent, origin, record }) {
   useEffect(() => {
     let active = true,
       timer;
+    const controller = new AbortController();
     async function sync() {
       try {
-        const data = await historyFor(room);
+        const { rows: data } = await historyFor(room, controller.signal);
         if (!active) return;
         set(data.filter((m) => m.message_kind !== "system"));
         reply((old) =>
@@ -1058,6 +1067,7 @@ function Conversation({ s, t, target, manage, agent, origin, record }) {
     sync();
     return () => {
       active = false;
+      controller.abort();
       clearTimeout(timer);
     };
   }, [room, refresh, t.unread_count, s.recalled]);

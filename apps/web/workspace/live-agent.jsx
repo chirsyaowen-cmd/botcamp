@@ -33,7 +33,12 @@ export function useLiveAgent(account, leave, s, portfolio, inChat, matching) {
     };
   }, [s.me]);
   const [draft, write] = useState("");
-  const [thread, set] = useState([]);
+  const [dailyPage, setDailyPage] = useState(null);
+  const [chatPages, showChatPages] = useState(1);
+  // A search hit or a private draft can refer to a much older daily message.
+  const deepLink = location.hash.startsWith("#agent/message/");
+  const pages = discussing || deepLink ? Infinity : chatPages;
+  const thread = dailyPage?.rows || [];
   const [privateTurns, showTurns] = useState([]);
   useEffect(() => {
     showTurns([]);
@@ -59,7 +64,7 @@ export function useLiveAgent(account, leave, s, portfolio, inChat, matching) {
   );
   // Keep preference turns out of persisted transcripts, preserving their
   // position relative to IM messages while this private chat is open.
-  const history = [...thread];
+  const history = privateTurns.length ? [...thread] : thread;
   const restored = new Set();
   for (const turn of privateTurns.slice().reverse()) {
     if (turn.main === current) {
@@ -100,29 +105,39 @@ export function useLiveAgent(account, leave, s, portfolio, inChat, matching) {
   // Refresh private source permissions before showing cached history again.
   useEffect(() => {
     const reset = () => {
-      set((prev) => (prev.some((m) => m.notice) ? prev.filter((m) => !m.notice) : prev));
+      setDailyPage(null);
       tick((n) => n + 1);
     };
-    if (!visible) reset();
+    if (!visible) {
+      setDailyPage(null);
+      showChatPages(1);
+    }
     window.addEventListener("focus", reset);
     window.addEventListener("online", reset);
+    window.addEventListener("offline", reset);
+    window.addEventListener("inbox-invalidated", reset);
     document.addEventListener("visibilitychange", reset);
     return () => {
       window.removeEventListener("focus", reset);
       window.removeEventListener("online", reset);
+      window.removeEventListener("offline", reset);
+      window.removeEventListener("inbox-invalidated", reset);
       document.removeEventListener("visibilitychange", reset);
     };
   }, [visible]);
   useEffect(() => {
     let active = true,
       timer;
+    const controller = new AbortController();
+    const get = (path) => request(path, undefined, "GET", controller.signal);
     async function sync() {
+      if (document.hidden || navigator.onLine === false) return;
       try {
         const [runner, review, agents, { requests }, pair] = await Promise.all([
-          request("runner/status"),
-          request("im/project-reviews"),
-          request("im/draft-agent"),
-          request("im/assistant-requests"),
+          get("runner/status"),
+          get("im/project-reviews"),
+          get("im/draft-agent"),
+          get("im/assistant-requests"),
           readPair(pairId),
         ]);
         if (!active) return;
@@ -135,16 +150,23 @@ export function useLiveAgent(account, leave, s, portfolio, inChat, matching) {
           byMessage: new Map(requests.map((q) => [q.message_id, q])),
         });
         offline(false);
-        if (document.hidden || !visible || !current || current !== review.main?.actor_id) return;
+        if (!current || current !== review.main?.actor_id) {
+          room.current = null;
+          setDailyPage(null);
+          return;
+        }
+        if (document.hidden || !visible) return;
         if (room.current?.peer_actor.actor_id !== current) {
-          const { thread } = await request("im/main-agent", {});
+          const { thread } = await request("im/main-agent", {}, "POST", controller.signal);
           if (!active || thread.peer_actor.actor_id !== current) return;
           room.current = thread;
         }
-        const rows = await historyFor(room.current.thread_id);
+        const { rows, hasOlder } = await historyFor(room.current.thread_id, controller.signal, pages);
         if (active)
-          set(
-            rows
+          setDailyPage({
+            hasOlder,
+            pages,
+            rows: rows
               .filter((m) => m.message_kind !== "system")
               .map((m) => {
                 const link =
@@ -156,10 +178,10 @@ export function useLiveAgent(account, leave, s, portfolio, inChat, matching) {
                   ...(link ? { links: [["查看本期结果", "#agent/schedules/" + link[1] + "/" + link[2]]] } : {}),
                 };
               }),
-          );
+          });
       } catch (e) {
         if (active) {
-          set((prev) => prev.filter((m) => !m.notice));
+          setDailyPage(null);
           configure(null);
           offline(true);
           s.warn(e.message);
@@ -171,12 +193,14 @@ export function useLiveAgent(account, leave, s, portfolio, inChat, matching) {
     sync();
     return () => {
       active = false;
+      controller.abort();
       clearTimeout(timer);
     };
-  }, [visible, managing, current, refresh, pairId]);
+  }, [visible, managing, current, refresh, pairId, pages]);
   // Clear the previous account before the composer accepts the first keystroke.
   useLayoutEffect(() => {
-    set([]);
+    setDailyPage(null);
+    showChatPages(1);
     write("");
     remember(null);
     retry.current = null;
@@ -392,6 +416,9 @@ export function useLiveAgent(account, leave, s, portfolio, inChat, matching) {
     setNotices,
     replyNotice: (text, id) => send(text, null, id),
     thread: displayed,
+    hasOlderChat: dailyPage?.hasOlder,
+    expandingChat: dailyPage?.hasOlder && dailyPage.pages !== pages,
+    showChatPages,
     lastMessageId: last?.message_id,
     draft,
     write,
