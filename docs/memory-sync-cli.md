@@ -1,18 +1,21 @@
 # 在命令行和 MCP 核对手机助手的记忆草稿
 
-适用于 ChatGPT 和豆包。先让助手在当前对话里整理，再核对原话，最后由本人决定是否存入私人档案。BotCamp 无法读取 iOS 上其他应用的历史。定时功能、可见的消息、时间戳和工具支持取决于具体客户端。看到一份有效的 JSON 也无法证明助手看到了全部上下文。
+适用于 ChatGPT、豆包、Claude 和 Codex。先让助手在当前对话里整理，再核对原话，最后由本人决定是否存入私人档案。BotCamp 无法读取 iOS 上其他应用的历史。定时功能、可见的消息、时间戳和工具支持取决于具体客户端。看到一份有效的 JSON 也无法证明助手看到了全部上下文。
 
 下列命令在构建后的仓库根目录运行。预览和原话对照不需要账号、网络或模型。预览结果仍可能含个人信息，避免写进公开日志或共享目录。
 
 ## 先在本机核对
 
 ```bash
+node services/api/dist/cli.js collab personal sync providers
 node services/api/dist/cli.js collab personal sync prompt chatgpt once
 node services/api/dist/cli.js collab personal sync prompt doubao halfday
 node services/api/dist/cli.js collab personal sync prompt chatgpt scheduled
 ```
 
-从返回的 `data.prompt` 复制提示词到你选中的对话。两种来源都支持以下三种范围。
+Claude Code 和 Codex CLI 的聊天片段可用 `botcamp collab personal import Claude --recent < selected.jsonl` 或 `botcamp collab personal import Codex --recent < selected.jsonl` 在本机筛选。请先自行选择文件范围，命令不会遍历电脑上的会话目录。
+
+从提示词命令返回的 `data.prompt` 复制提示词到你选中的对话。四个来源都可以生成以下三种提示词。
 
 - `once` 是默认值，仅整理本次选中的对话。
 - `halfday` 只整理最近 12 小时有依据的变化。

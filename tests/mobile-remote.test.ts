@@ -205,6 +205,14 @@ it("submits a selected draft only with separate mobile consent and never returns
   const prompt=await issue(["personal.prompt"]);
   const denied={error:{code:-32602}};
   expect(await tool(prompt,"personal.sync",{packet})).toMatchObject(denied);
+  for (const source of ["codex","claude"]) {
+    const template=await tool(prompt,"personal.prompt",{source,mode:"scheduled"});
+    expect(template).toMatchObject({result:{structuredContent:{template:expect.stringContaining('"source":"'+source+'"')}}});
+    expect(JSON.stringify(template)).toContain("21:00");
+  }
+  for (const bad of [{mode:"once"},{source:"claude",mode:"hourly"},{source:"codex",mode:"once",confirmed:true}]) {
+    expect(await tool(prompt,"personal.prompt",bad)).toMatchObject(denied);
+  }
   const token=await issue(["personal.sync"]);
   expect(await (await rpc(token,"tools/list")).json()).toMatchObject({
     result:{tools:[{name:"personal.sync",annotations:{readOnlyHint:false}}]},
@@ -224,6 +232,13 @@ it("submits a selected draft only with separate mobile consent and never returns
   expect(receipt).toMatchObject({result:{structuredContent:{status:"pending_owner_review"}}});
   expect(JSON.stringify(receipt)).not.toContain(text);
   expect(service.memorySync(a.id,{kind:"list"}).pending).toMatchObject([{channel:"mcp",item:{text}}]);
+  for (const source of ["codex","claude"]) {
+    const selected=JSON.stringify({...JSON.parse(packet),source});
+    expect(await tool(token,"personal.sync",{packet:selected}))
+      .toMatchObject({result:{structuredContent:{status:"pending_owner_review"}}});
+    expect(service.memorySync(a.id,{kind:"list"}).pending)
+      .toContainEqual(expect.objectContaining({channel:"mcp",source}));
+  }
   expect(service.personal(a.id,{kind:"list"}).items).toEqual([]);
   expect(service.memorySync(b.id,{kind:"list"}).pending).toEqual([]);
   expect((await form("/revoke",{client_id:client.clientId,token})).status).toBe(200);

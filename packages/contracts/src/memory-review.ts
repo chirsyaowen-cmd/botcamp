@@ -1,5 +1,5 @@
 import { confidential } from "./memory-sync-guard.js";
-import { cancelledItinerary, maskMemoryText } from "./memory-import.js";
+import { cancelledItinerary, maskMemoryText, memoryIsConfidential } from "./memory-import.js";
 import type { MemoryReview, MemorySpan } from "./personal-agent.js";
 
 // Order is also the question priority. Neither diagnostics nor derived values
@@ -267,7 +267,7 @@ export function reviewMemory(original: string | undefined, draft: string): Memor
   const codes = new Set<Code>();
   if (draft.length > 800 || (original?.length ?? 0) > 8_000) return result(new Set(["size"]));
   if (!draft.trim()) return result(new Set(["empty"]));
-  if (maskMemoryText(draft)?.count !== 0 || confidential.test(draft.normalize("NFKC")))
+  if (maskMemoryText(draft)?.count !== 0 || memoryIsConfidential(draft))
     return result(new Set(["privacy"]));
   const candidate = extract(fold(draft), codes);
   if (draft.includes("【已隐藏】")) codes.add("redacted");

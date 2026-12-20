@@ -1,7 +1,7 @@
 import {randomBytes, randomUUID} from "node:crypto";
 import type {DatabaseSync} from "node:sqlite";
 import {
-  checkMemorySyncAction, isSyncWriteKey, parseMemorySync, reviewSyncItem,
+  memoryProviderNames, memoryTextKey, syncSources, checkMemorySyncAction, isSyncWriteKey, parseMemorySync, reviewSyncItem,
   type MemorySyncAction, type MemorySyncView, type PersonalAction, type PersonalEntry,
   type SyncDraft, type SyncItem, type SyncPacket, type SyncSource,
 } from "@botcamp/contracts";
@@ -12,7 +12,6 @@ import type {BotRankIndex} from "./retrieval.js";
 import {access, atomic, denied, digest, lockPersonalOwner, stale, table} from "./store.js";
 
 const day = 86_400_000;
-const sources: SyncSource[] = ["chatgpt","doubao"];
 const receipt = Object.freeze({status:"pending_owner_review"} as const);
 type Inbox = {db:DatabaseSync; owner:string; scope:string; now:number};
 type Decision = Extract<MemorySyncAction,{kind:"decide"}>;
@@ -46,8 +45,8 @@ export function sweepMemorySync(db:DatabaseSync,now=Date.now()) {
 function fingerprint(owner:string,scope:string,source:SyncSource,item:SyncItem) {
   // Coverage, timestamps and transport are not part of the claim. Replaying
   // the same claim via a Shortcut and manually must not duplicate the draft.
-  const fold = (s:string) => s.normalize("NFKC").replace(/\s+/gu," ").trim().toLowerCase();
-  return digest(owner,scope,source,item.op,item.kind,item.basis,fold(item.text),fold(item.previous??""),fold(item.quote));
+  return digest(owner,scope,source,item.op,item.kind,item.basis,
+    memoryTextKey(item.text),memoryTextKey(item.previous??""),memoryTextKey(item.quote));
 }
 
 function stage({db,owner,scope,now}:Inbox,packet:SyncPacket,channel:SyncDraft["channel"]) {
@@ -106,7 +105,7 @@ function view({db,owner,scope,now}:Inbox):MemorySyncView {
     .all(owner,scope);
   const pending=db.prepare(`SELECT payload FROM br_sync_inbox WHERE owner=? AND scope=? AND payload IS NOT NULL
     AND expires>? ORDER BY received DESC,id`).all(owner,scope,now).map(row=>JSON.parse(String(row.payload)) as SyncDraft);
-  return {pending,sources:sources.map(source=>{
+  return {pending,sources:syncSources.map(source=>{
     const row=rows.find(r=>r.source===source);
     return {source,...(row?.received!=null?{coverage:row.coverage as SyncPacket["coverage"],receivedAt:Number(row.received)}:{}),
       ...(Number(row?.key_expires)>now?{connectionExpiresAt:Number(row?.key_expires)}:{})};
@@ -123,7 +122,7 @@ function archiveAction(draft:SyncDraft,a:Decision):PersonalAction {
     invalid("请核对修改内容。");
   const text=a.text??item.text;
   if (reviewSyncItem({...item,text}).status==="mismatch") invalid("摘要与引文存在冲突，请对照原话修改。");
-  const entry:PersonalEntry={kind:item.kind,text,source:source==="chatgpt"?"ChatGPT":"豆包",
+  const entry:PersonalEntry={kind:item.kind,text,source:memoryProviderNames[source],
     basis:item.basis,scope:"private",days:30,
     capture:{origin:"summary",observedAt:draft.receivedAt,reviewed:true}};
   if (item.op==="add") return {...common,kind:"save",items:[entry]};

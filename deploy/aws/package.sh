@@ -23,7 +23,8 @@ build_options=()
 if [[ -n "${BOTCAMP_BUILD_CA_FILE:-}" ]]; then
   build_options+=(--secret "id=proxy_ca,src=$BOTCAMP_BUILD_CA_FILE")
 fi
-git archive "$revision" Dockerfile deploy/aws/start-managed.mjs scripts/release-policy.ts package.json pnpm-workspace.yaml pnpm-lock.yaml \
+git archive "$revision" Dockerfile LICENSE NOTICE deploy/aws/start-managed.mjs scripts/release-policy.ts scripts/stage-desktop-runtime.ts \
+  package.json pnpm-workspace.yaml pnpm-lock.yaml \
   tsconfig.base.json tsconfig.json apps packages packages-optional services docs/a2a-openapi-v1.json |
   docker build "${build_options[@]}" --platform linux/amd64 --build-arg BOTCAMP_RELEASE_VERSION --tag "$image" -
 docker pull --platform linux/amd64 "$CADDY_IMAGE"

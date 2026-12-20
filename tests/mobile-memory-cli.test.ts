@@ -235,10 +235,29 @@ it("checks draft delegation and revocation on local MCP while keeping all text o
     items:[{origin:"chat",item:{text, scope:"private", source:"豆包"}}]}}});
   expect(JSON.stringify(preview)).not.toContain("私人条件");
   expect(JSON.stringify(preview)).not.toContain("模型输出");
+  const pair={text:archive,source:"豆包",summary:'{"items":[]}'};
+  const compared=await cli(["reconcile"],JSON.stringify(pair));
+  if (!compared.ok) throw Error("Local reconciliation failed");
+  expect(compared.data).toMatchObject({missing:1,status:pending,items:[{item:{text,scope:"private"}}]});
+  expect(await call("import",pair)).toMatchObject({result:{structuredContent:compared.data}});
+  expect(await call("import",{...pair,known:[text]})).toMatchObject({
+    result:{structuredContent:{items:[],unchanged:1,status:pending}},
+  });
+  expect(await call("import",{...pair,confirmed:true})).toMatchObject(denied);
+  expect((await cli(["reconcile"],JSON.stringify({...pair,confirmed:true}))).ok).toBe(false);
   expect(await call("import", {text:timestampedChat(),recent:true})).toMatchObject({
     result:{structuredContent:{items:[{item:{text}}],skipped:2,status:pending}},
   });
   expect(await call("import", {text:timestampedChat(),recent:"yes"})).toMatchObject({error:{data:{http_status:400}}});
+  for (const [source,event] of [
+    ["Claude",{type:"user",message:{role:"user",content:text}}],
+    ["Codex",{type:"event_msg",payload:{type:"user_message",message:text}}],
+  ] as const) {
+    const excerpt = JSON.stringify({type:"tool",content:"excluded"})+"\n"+JSON.stringify({...event,timestamp:Date.now()});
+    const expected = {status:pending,items:[{item:{text,source,scope:"private"}}],skipped:1};
+    expect(await cli(["import",source,"--recent"],excerpt)).toMatchObject({ok:true,data:expected});
+    expect(await call("import",{source,text:excerpt,recent:true})).toMatchObject({result:{structuredContent:expected}});
+  }
   expect(await call("review", {original:text, draft:text})).toMatchObject({
     result:{structuredContent:{status:pending,review:{status:"ready"}}},
   });

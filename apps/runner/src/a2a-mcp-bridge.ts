@@ -3,7 +3,7 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { redactSensitiveDiagnostics } from "@botcamp/agent-adapter";
 import {
-  introductionCommand, isRecommendationFeedbackTurn, preferencePlan, importMemory, reviewMemory, personalPrompt, parsePersonalSummary, collaborationEndpoint, draftComparisonEndpoint, scheduleRunEndpoint, isForwardArtifact, isConfirmedPost, type ConfirmedPostInput,
+  introductionCommand, isRecommendationFeedbackTurn, preferencePlan, importMemory, reconcileMemory, syncSources, syncModes, reviewMemory, personalPrompt, parsePersonalSummary, collaborationEndpoint, draftComparisonEndpoint, scheduleRunEndpoint, isForwardArtifact, isConfirmedPost, type ConfirmedPostInput,
   isSyncWriteKey, previewMemorySupplement, previewMemorySync, syncInboxReceipt, syncInboxRequest, syncTemplate,
   personalKinds, memorySyncStatementLimit, memorySyncPacketLimit, memorySyncItemLimit,
   matchesCollaborationRecord, contactAnswer, type PreferenceResult, isMessageSelection, readSelectedMessage,
@@ -183,13 +183,13 @@ const collaborationTools: readonly ReverseMcpToolDescriptor[] =
   ]);
 
 const MAX_BRIDGE_BODY_BYTES = 512 * 1024;
-const syncSource = {type:"string", enum:["chatgpt", "doubao"]};
+const syncSource = {type:"string", enum:syncSources};
 const syncPacket = {type:"string", minLength:1, maxLength:memorySyncPacketLimit, description:"botcamp.sync v1 JSON string with selected changes only."};
 const syncStatement = {type:"string", minLength:1, maxLength:memorySyncStatementLimit};
 const personalTools: readonly ReverseMcpToolDescriptor[] = Object.freeze([
-  {name:"personal.sync_prompt", description:"Get a ChatGPT or Doubao memory draft template. Does not schedule a task.",
+  {name:"personal.sync_prompt", description:"Get a memory draft template for the selected assistant. Does not schedule a task.",
     inputSchema:{type:"object",additionalProperties:false,required:["source"],
-      properties:{source:syncSource,mode:{type:"string",enum:["once","halfday","scheduled"]}}}},
+      properties:{source:syncSource,mode:{type:"string",enum:syncModes}}}},
   {name:"personal.sync_preview", description:"Check supplied changes locally. Compare against one independent original per retained change. Does not submit or approve.",
     inputSchema:{type:"object",additionalProperties:false,required:["packet"],
       properties:{packet:syncPacket,originals:{type:"array",maxItems:memorySyncItemLimit,items:{type:"string",maxLength:8000}}}}},
@@ -204,9 +204,10 @@ const personalTools: readonly ReverseMcpToolDescriptor[] = Object.freeze([
   {name:"personal.parse",description:"Locally preview assistant-supplied text for human review. Cannot save, share or publish.",
     inputSchema:{type:"object",additionalProperties:false,required:["text"],
       properties:{text:{type:"string",maxLength:40000},source:{type:"string",maxLength:40}}}},
-  {name:"personal.import",description:"Preview only the supplied chat excerpt locally. Set recent to limit to user messages dated in the last 12 hours. Supply UTF-8 text, never a file path. Does not read, save or disclose profile records.",
+  {name:"personal.import",description:"Preview supplied text locally. Optionally compare a summary to user statements, excluding supplied known statements. Set recent for the last 12 hours. Supply UTF-8 text, never a file path. No archive access.",
     inputSchema:{type:"object",additionalProperties:false,required:["text"],
-      properties:{text:{type:"string",maxLength:MAX_BRIDGE_BODY_BYTES},source:{type:"string",minLength:1,maxLength:40},recent:{type:"boolean"}}}},
+      properties:{text:{type:"string",maxLength:MAX_BRIDGE_BODY_BYTES},source:{type:"string",minLength:1,maxLength:40},recent:{type:"boolean"},
+        summary:{type:"string",maxLength:40000},known:{type:"array",maxItems:300,items:{type:"string",maxLength:800}}}}},
   {name:"personal.review",description:"Compare a draft to an optional supplied excerpt locally. Returns evidence and questions for the owner. Never grants consent.",
     inputSchema:{type:"object",additionalProperties:false,required:["draft"],
       properties:{draft:{type:"string",maxLength:800},original:{type:"string",maxLength:8000}}}},
@@ -1455,6 +1456,7 @@ class CollaborationTools {
           throw new ReverseMcpError("Check the source and supplied excerpt.", 400, "VALIDATION_FAILED");
         }
         try {
+          if ("summary" in args || "known" in args) return done(reconcileMemory({summary:"",...args}));
           return done({ ...importMemory(args.text, source, {recent:args.recent === true}), status: "pending_owner_review" });
         } catch {
           throw new ReverseMcpError("Check the source and supplied excerpt.", 400, "VALIDATION_FAILED");

@@ -3,17 +3,26 @@ import fs from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 
-const WORKSPACE_PACKAGES = [
-  "agent-adapter",
-  "content",
-  "contracts",
-  "oar-host",
-  "policy",
-  "provider-clients",
-  "runtime-extensions",
-  "sync",
-  "task-core",
-] as const;
+// Walk only production edges from the selected entry points.
+// Vite supplies the self-contained browser build separately.
+type RuntimeVariant = "desktop" | "portable" | "full" | "runner";
+
+function runtimeOwners(repo: string, roots: string[]) {
+  const owners = new Set(roots);
+  for (const owner of owners) {
+    const pkg = JSON.parse(fs.readFileSync(path.join(repo, owner, "package.json"), "utf8")) as {
+      dependencies?: Record<string, string>;
+    };
+    for (const [name, spec] of Object.entries(pkg.dependencies ?? {})) {
+      if (!spec.startsWith("workspace:")) continue;
+      if (!/^@botcamp\/[a-z0-9-]+$/.test(name)) {
+        throw new Error("Unknown workspace dependency: " + name);
+      }
+      owners.add("packages/" + name.slice("@botcamp/".length));
+    }
+  }
+  return owners;
+}
 
 function assertMacOsSelfContainedNodeBinary(nodeBinaryPath: string): void {
   if (process.platform !== "darwin") {
@@ -179,87 +188,60 @@ function main(): void {
   }));
 }
 
-// The portable archive and the desktop bundle share the compiled workspace,
-// owner-specific pnpm links, and storage drivers. Only native pruning differs.
-// Keep this file standalone so a portable archive can also be staged offline.
-export function stageRuntimeApplication(repoRoot: string, appOut: string, variant: "portable" | "desktop") {
-  // Copy root legal notices & package manifest
+// Keep this file standalone so all profiles can be staged offline.
+export function stageRuntimeApplication(repoRoot: string, appOut: string, variant: RuntimeVariant) {
+  const server = variant !== "runner";
+  const runner = variant !== "portable";
+  const owners = runtimeOwners(repoRoot, [
+    ...(server ? ["services/api", "services/worker"] : []),
+    ...(runner ? ["apps/runner"] : []),
+  ]);
+  if (!runner && owners.has("packages/oar-host")) {
+    throw new Error("The core server must not depend on the local execution host");
+  }
   for (const rootFile of ["LICENSE", "NOTICE", "package.json"]) {
     fs.copyFileSync(path.join(repoRoot, rootFile), path.join(appOut, rootFile));
   }
+  const scope = path.join(appOut, "node_modules", "@botcamp");
+  fs.mkdirSync(scope, { recursive: true });
+  let workspacePackages = 0;
+  for (const owner of owners) {
+    const dest = path.join(appOut, owner);
+    copySanitizedPackageJson(path.join(repoRoot, owner, "package.json"), path.join(dest, "package.json"));
+    copyDirectoryRequired(path.join(repoRoot, owner, "dist"), path.join(dest, "dist"));
+    if (owner.startsWith("packages/")) {
+      fs.symlinkSync(path.relative(scope, dest), path.join(scope, path.basename(owner)), "dir");
+      workspacePackages++;
+    }
+  }
+  if (server) {
+    const migrationsDir = path.join(repoRoot, "services", "api", "migrations");
+    if (fs.existsSync(migrationsDir)) {
+      copyDirectoryRequired(
+        migrationsDir,
+        path.join(appOut, "services", "api", "migrations"),
+      );
+    }
 
-  // Stage services (`services/api`, `services/worker`)
-  for (const svc of ["api", "worker"] as const) {
     copySanitizedPackageJson(
-      path.join(repoRoot, "services", svc, "package.json"),
-      path.join(appOut, "services", svc, "package.json"),
+      path.join(repoRoot, "apps", "web", "package.json"),
+      path.join(appOut, "apps", "web", "package.json"),
     );
     copyDirectoryRequired(
-      path.join(repoRoot, "services", svc, "dist"),
-      path.join(appOut, "services", svc, "dist"),
+      path.join(repoRoot, "apps", "web", "dist", "client"),
+      path.join(appOut, "apps", "web", "dist", "client"),
     );
-  }
-  const migrationsDir = path.join(repoRoot, "services", "api", "migrations");
-  if (fs.existsSync(migrationsDir)) {
-    copyDirectoryRequired(
-      migrationsDir,
-      path.join(appOut, "services", "api", "migrations"),
-    );
-  }
-
-  // Stage apps (`apps/web`, `apps/runner`)
-  copySanitizedPackageJson(
-    path.join(repoRoot, "apps", "web", "package.json"),
-    path.join(appOut, "apps", "web", "package.json"),
-  );
-  copyDirectoryRequired(
-    path.join(repoRoot, "apps", "web", "dist", "client"),
-    path.join(appOut, "apps", "web", "dist", "client"),
-  );
-  const webPublic = path.join(repoRoot, "apps", "web", "public");
-  if (fs.existsSync(webPublic)) {
-    copyDirectoryRequired(
-      webPublic,
-      path.join(appOut, "apps", "web", "public"),
-    );
-  }
-
-  copySanitizedPackageJson(
-    path.join(repoRoot, "apps", "runner", "package.json"),
-    path.join(appOut, "apps", "runner", "package.json"),
-  );
-  copyDirectoryRequired(
-    path.join(repoRoot, "apps", "runner", "dist"),
-    path.join(appOut, "apps", "runner", "dist"),
-  );
-
-  // Stage internal `@botcamp/*` workspace packages & link root `node_modules/@botcamp/*`
-  const rootBotcampScope = path.join(appOut, "node_modules", "@botcamp");
-  fs.mkdirSync(rootBotcampScope, { recursive: true });
-
-  for (const pkg of WORKSPACE_PACKAGES) {
-    copySanitizedPackageJson(
-      path.join(repoRoot, "packages", pkg, "package.json"),
-      path.join(appOut, "packages", pkg, "package.json"),
-    );
-    copyDirectoryRequired(
-      path.join(repoRoot, "packages", pkg, "dist"),
-      path.join(appOut, "packages", pkg, "dist"),
-    );
-    const linkPath = path.join(rootBotcampScope, pkg);
-    const relTarget = path.relative(
-      rootBotcampScope,
-      path.join(appOut, "packages", pkg),
-    );
-    fs.symlinkSync(relTarget, linkPath, "dir");
+    const webPublic = path.join(repoRoot, "apps", "web", "public");
+    if (fs.existsSync(webPublic)) {
+      copyDirectoryRequired(
+        webPublic,
+        path.join(appOut, "apps", "web", "public"),
+      );
+    }
   }
 
   // Resolve runtime dependencies from each owner, preserving pnpm peer variants.
   const pnpmSrcRoot = fs.realpathSync(path.join(repoRoot, "node_modules", ".pnpm"));
-  const owners = [
-    "services/api", "services/worker", "apps/runner",
-    ...WORKSPACE_PACKAGES.map(pkg => path.join("packages", pkg)),
-  ];
   const virtualDirs = new Set<string>();
   const links: Array<{ owner: string; name: string; target: string }> = [];
   for (const owner of owners) {
@@ -302,6 +284,11 @@ export function stageRuntimeApplication(repoRoot: string, appOut: string, varian
   }
 
   checkLinks(fs.realpathSync(appOut));
+  if (server) verifyStorage(appOut, pnpmDestRoot);
+  return { workspace_packages: workspacePackages, pnpm_prod_virtual_dirs: virtualDirs.size };
+}
+
+function verifyStorage(appOut: string, pnpmDestRoot: string) {
   // A development checkout above the staging dir must not mask missing modules.
   const apiRequire = createRequire(path.join(appOut, "services/api/package.json"));
   const bundledStore = fs.realpathSync(pnpmDestRoot) + path.sep;
@@ -317,7 +304,6 @@ export function stageRuntimeApplication(repoRoot: string, appOut: string, varian
       throw new Error(`Missing bundled storage module ${module}`);
     }
   }
-  return { workspace_packages: WORKSPACE_PACKAGES.length, pnpm_prod_virtual_dirs: virtualDirs.size };
 }
 
 function checkLinks(root: string, dir = root): void {

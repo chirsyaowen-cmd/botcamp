@@ -3,6 +3,7 @@ import { timingPrompt, timingAdvice, type TimingInference } from "./agent-timing
 import {checkDraftAccess, locateDraft, isDraftQuestion, commitDraftReply, type SelectedQuote} from "./draft-excerpt.js";
 import { isEditingRequest, isWritingRequest, asksAboutDraft, explainDraft, startDraft, type DraftRecord } from "./draft-activity.js";
 import { planTurn, type CheckResult } from "./project-review.js";
+import { publishThreadMessage } from "./thread-transport.js";
 import { createHash } from "node:crypto";
 import { builtinDocument, reviseBuiltinDocument, unsupportedDocument } from "./builtin-document.js";
 import {
@@ -5122,11 +5123,7 @@ export class BotOrchestrator {
       threadId: failed.thread_id, botActorId: bot.actor_id, body: error,
       taskId: failed.task_id, replyToMessageId: task.message_id, streamingState: "final", messageKind: "text",
     });
-    this.events.publish({
-      type: "im.message.created", actorHandle: bot.handle, senderActorId: bot.actor_id,
-      targetActorIds: created.memberActorIds,
-      payload: Object.freeze({ thread_id: failed.thread_id, message: created.message }),
-    });
+    publishThreadMessage(this.store, this.events, created);
   }
 
   private solveBuiltinDocument(goal: string, message: PlatformMessageView, privateTask: boolean) {
@@ -5504,32 +5501,7 @@ export class BotOrchestrator {
           streamingState: "final",
           messageKind: "text",
         });
-        this.events.publish({
-          type: "im.message.created",
-          actorHandle: bot.handle,
-          senderActorId: bot.actor_id,
-          targetActorIds: created.memberActorIds,
-          payload: Object.freeze({
-            thread_id: thread.thread_id,
-            message: created.message,
-          }),
-          ...(created.message.reply_to
-            ? {
-                transformForSubscriber: (viewerActorId: string) => {
-                  const hydrated = this.store.getMessageByIdForViewer(
-                    created.message.message_id,
-                    viewerActorId,
-                  );
-                  return hydrated
-                    ? Object.freeze({
-                        thread_id: thread.thread_id,
-                        message: hydrated,
-                      })
-                    : null;
-                },
-              }
-            : {}),
-        });
+        publishThreadMessage(this.store, this.events, created);
       }
       this.events.publish({
         type: "workspace.task.updated",
@@ -6736,50 +6708,7 @@ export class BotOrchestrator {
       messageKind: "text",
     });
 
-    const filteredTargetIds =
-      this.store.filterNonBlockedTargetActorIds(
-        bot.actor_id,
-        created.memberActorIds,
-      ) ?? Object.freeze([]);
-
-    this.events.publish({
-      type: "im.message.created",
-      actorHandle: bot.handle,
-      senderActorId: bot.actor_id,
-      targetActorIds: filteredTargetIds,
-      payload: Object.freeze({
-        thread_id: thread.thread_id,
-        message: created.message,
-      }),
-      ...(created.message.reply_to
-        ? {
-            transformForSubscriber: (viewerActorId: string) => {
-              const hydrated = this.store.getMessageByIdForViewer(
-                created.message.message_id,
-                viewerActorId,
-              );
-              return hydrated
-                ? Object.freeze({
-                    thread_id: thread.thread_id,
-                    message: hydrated,
-                  })
-                : null;
-            },
-          }
-        : {}),
-    });
-    this.events.publish({
-      type: "im.thread.updated",
-      actorHandle: bot.handle,
-      senderActorId: bot.actor_id,
-      targetActorIds: filteredTargetIds,
-      payload: Object.freeze({
-        thread_id: thread.thread_id,
-        last_message_seq: created.message.seq,
-        last_message_at: created.message.created_at,
-        reason: "bot_reply",
-      }),
-    });
+    publishThreadMessage(this.store, this.events, created, "bot_reply");
   }
 
   private buildSystemPromptForBot(bot: PublicActorView): string {
@@ -7648,15 +7577,7 @@ export class BotOrchestrator {
         streamingState: "final",
         messageKind: "text",
       });
-      this.events.publish({
-        type: "im.message.created",
-        actorHandle: bot.handle,
-        targetActorIds: created.memberActorIds,
-        payload: Object.freeze({
-          thread_id: thread.thread_id,
-          message: created.message,
-        }),
-      });
+      publishThreadMessage(this.store, this.events, created);
       this.events.publish({
         type: "workspace.task.updated",
         actorHandle: bot.handle,
@@ -7804,26 +7725,7 @@ export class BotOrchestrator {
         messageKind: "text",
       });
 
-      this.events.publish({
-        type: "im.message.created",
-        actorHandle: bot.handle,
-        targetActorIds: created.memberActorIds,
-        payload: Object.freeze({
-          thread_id: thread.thread_id,
-          message: created.message,
-        }),
-      });
-      this.events.publish({
-        type: "im.thread.updated",
-        actorHandle: bot.handle,
-        targetActorIds: created.memberActorIds,
-        payload: Object.freeze({
-          thread_id: thread.thread_id,
-          last_message_seq: created.message.seq,
-          last_message_at: created.message.created_at,
-          reason: "bot_reply",
-        }),
-      });
+      publishThreadMessage(this.store, this.events, created, "bot_reply");
       this.events.publish({
         type: "workspace.task.updated",
         actorHandle: bot.handle,
@@ -8007,26 +7909,7 @@ export class BotOrchestrator {
         streamingState: "final",
         messageKind: "text",
       });
-      this.events.publish({
-        type: "im.message.created",
-        actorHandle: bot.handle,
-        targetActorIds: created.memberActorIds,
-        payload: Object.freeze({
-          thread_id: thread.thread_id,
-          message: created.message,
-        }),
-      });
-      this.events.publish({
-        type: "im.thread.updated",
-        actorHandle: bot.handle,
-        targetActorIds: created.memberActorIds,
-        payload: Object.freeze({
-          thread_id: thread.thread_id,
-          last_message_seq: created.message.seq,
-          last_message_at: created.message.created_at,
-          reason: "bot_reply",
-        }),
-      });
+      publishThreadMessage(this.store, this.events, created, "bot_reply");
       this.events.publish({
         type: "workspace.task.updated",
         actorHandle: bot.handle,
@@ -8070,50 +7953,7 @@ export class BotOrchestrator {
       streamingState: "final",
       messageKind: "text",
     });
-    const filteredTargetIds =
-      this.store.filterNonBlockedTargetActorIds(
-        bot.actor_id,
-        created.memberActorIds,
-      ) ?? Object.freeze([]);
-
-    this.events.publish({
-      type: "im.message.created",
-      actorHandle: bot.handle,
-      senderActorId: bot.actor_id,
-      targetActorIds: filteredTargetIds,
-      payload: Object.freeze({
-        thread_id: thread.thread_id,
-        message: created.message,
-      }),
-      ...(created.message.reply_to
-        ? {
-            transformForSubscriber: (viewerActorId: string) => {
-              const hydrated = this.store.getMessageByIdForViewer(
-                created.message.message_id,
-                viewerActorId,
-              );
-              return hydrated
-                ? Object.freeze({
-                    thread_id: thread.thread_id,
-                    message: hydrated,
-                  })
-                : null;
-            },
-          }
-        : {}),
-    });
-    this.events.publish({
-      type: "im.thread.updated",
-      actorHandle: bot.handle,
-      senderActorId: bot.actor_id,
-      targetActorIds: filteredTargetIds,
-      payload: Object.freeze({
-        thread_id: thread.thread_id,
-        last_message_seq: created.message.seq,
-        last_message_at: created.message.created_at,
-        reason: "bot_reply",
-      }),
-    });
+    publishThreadMessage(this.store, this.events, created, "bot_reply");
   }
 
   private handleGuideMessage(params: {
@@ -8201,26 +8041,7 @@ export class BotOrchestrator {
           bot: createdBot,
         }),
       });
-      this.events.publish({
-        type: "im.message.created",
-        actorHandle: bot.handle,
-        targetActorIds: createdMsg.memberActorIds,
-        payload: Object.freeze({
-          thread_id: thread.thread_id,
-          message: createdMsg.message,
-        }),
-      });
-      this.events.publish({
-        type: "im.thread.updated",
-        actorHandle: bot.handle,
-        targetActorIds: createdMsg.memberActorIds,
-        payload: Object.freeze({
-          thread_id: thread.thread_id,
-          last_message_seq: createdMsg.message.seq,
-          last_message_at: createdMsg.message.created_at,
-          reason: "guide_bot_created",
-        }),
-      });
+      publishThreadMessage(this.store, this.events, createdMsg, "guide_bot_created");
       return;
     }
 
@@ -8251,26 +8072,7 @@ export class BotOrchestrator {
       streamingState: "final",
       messageKind: "text",
     });
-    this.events.publish({
-      type: "im.message.created",
-      actorHandle: bot.handle,
-      targetActorIds: createdMsg.memberActorIds,
-      payload: Object.freeze({
-        thread_id: thread.thread_id,
-        message: createdMsg.message,
-      }),
-    });
-    this.events.publish({
-      type: "im.thread.updated",
-      actorHandle: bot.handle,
-      targetActorIds: createdMsg.memberActorIds,
-      payload: Object.freeze({
-        thread_id: thread.thread_id,
-        last_message_seq: createdMsg.message.seq,
-        last_message_at: createdMsg.message.created_at,
-        reason: "bot_reply",
-      }),
-    });
+    publishThreadMessage(this.store, this.events, createdMsg, "bot_reply");
   }
 
   // ─── AI Semantic Screening Orchestration (`TASK-V10-STEP1`) ──────────────
@@ -8593,26 +8395,7 @@ export class BotOrchestrator {
       delegationDepth: 0,
     });
 
-    this.events.publish({
-      type: "im.message.created",
-      actorHandle: bot.handle,
-      targetActorIds: placeholder.memberActorIds,
-      payload: Object.freeze({
-        thread_id: thread.thread_id,
-        message: placeholder.message,
-      }),
-    });
-    this.events.publish({
-      type: "im.thread.updated",
-      actorHandle: bot.handle,
-      targetActorIds: placeholder.memberActorIds,
-      payload: Object.freeze({
-        thread_id: thread.thread_id,
-        last_message_seq: placeholder.message.seq,
-        last_message_at: placeholder.message.created_at,
-        reason: "screening_queued",
-      }),
-    });
+    publishThreadMessage(this.store, this.events, placeholder, "screening_queued");
   }
 
   private async runCloudScreeningTurn(params: {
@@ -8657,15 +8440,7 @@ export class BotOrchestrator {
         streamingState: "streaming",
         messageKind: "bot_stream",
       });
-      this.events.publish({
-        type: "im.message.created",
-        actorHandle: bot.handle,
-        targetActorIds: placeholder.memberActorIds,
-        payload: Object.freeze({
-          thread_id: thread.thread_id,
-          message: placeholder.message,
-        }),
-      });
+      publishThreadMessage(this.store, this.events, placeholder);
       return placeholder;
     };
 
@@ -8986,26 +8761,7 @@ export class BotOrchestrator {
       evalData: analyzed.evalData,
     });
 
-    this.events.publish({
-      type: "im.message.created",
-      actorHandle: bot.handle,
-      targetActorIds: created.memberActorIds,
-      payload: Object.freeze({
-        thread_id: thread.thread_id,
-        message: created.message,
-      }),
-    });
-    this.events.publish({
-      type: "im.thread.updated",
-      actorHandle: bot.handle,
-      targetActorIds: created.memberActorIds,
-      payload: Object.freeze({
-        thread_id: thread.thread_id,
-        last_message_seq: created.message.seq,
-        last_message_at: created.message.created_at,
-        reason: "screening_reply",
-      }),
-    });
+    publishThreadMessage(this.store, this.events, created, "screening_reply");
     if (applied.updated) {
       this.events.publish({
         type: "screening.session.updated",
@@ -9358,16 +9114,11 @@ export class BotOrchestrator {
     const refreshedTask = this.store.getWorkspaceTask(task.task_id);
 
     if (thread && placeholderMessage) {
-      if (!params.draftReply) this.events.publish({
-        type: "im.message.created",
-        actorHandle: bot.handle,
-        targetActorIds: memberActorIds,
-        payload: Object.freeze({
-          thread_id: thread.thread_id,
-          message: placeholderMessage,
-        }),
-      });
-      this.events.publish({
+      if (!params.draftReply) publishThreadMessage(this.store, this.events, {
+        message: placeholderMessage,
+        memberActorIds: memberActorIds,
+      }, "bot_queued");
+      else this.events.publish({
         type: "im.thread.updated",
         actorHandle: bot.handle,
         targetActorIds: memberActorIds,
@@ -9529,15 +9280,7 @@ export class BotOrchestrator {
         streamingState: "final",
         messageKind: "text",
       });
-      this.events.publish({
-        type: "im.message.created",
-        actorHandle: bot.handle,
-        targetActorIds: guideMsg.memberActorIds,
-        payload: Object.freeze({
-          thread_id: thread.thread_id,
-          message: guideMsg.message,
-        }),
-      });
+      publishThreadMessage(this.store, this.events, guideMsg);
       return;
     }
 
@@ -9604,15 +9347,7 @@ export class BotOrchestrator {
       return true;
     };
 
-    if (!params.draftReply) this.events.publish({
-      type: "im.message.created",
-      actorHandle: bot.handle,
-      targetActorIds: placeholder.memberActorIds,
-      payload: Object.freeze({
-        thread_id: thread.thread_id,
-        message: placeholder.message,
-      }),
-    });
+    if (!params.draftReply) publishThreadMessage(this.store, this.events, placeholder);
     this.events.publish({
       type: "workspace.task.updated",
       actorHandle: bot.handle,
@@ -10475,26 +10210,10 @@ export class BotOrchestrator {
     reason: "schedule_test_run" | "schedule_auto_run",
   ): void {
     if (res.bot_message && res.member_actor_ids) {
-      this.events.publish({
-        type: "im.message.created",
-        actorHandle: res.bot_message.sender.handle,
-        targetActorIds: res.member_actor_ids,
-        payload: Object.freeze({
-          thread_id: res.schedule.target_thread_id,
-          message: res.bot_message,
-        }),
-      });
-      this.events.publish({
-        type: "im.thread.updated",
-        actorHandle: res.bot_message.sender.handle,
-        targetActorIds: res.member_actor_ids,
-        payload: Object.freeze({
-          thread_id: res.schedule.target_thread_id,
-          last_message_seq: res.bot_message.seq,
-          last_message_at: res.bot_message.created_at,
-          reason,
-        }),
-      });
+      publishThreadMessage(this.store, this.events, {
+        message: res.bot_message,
+        memberActorIds: res.member_actor_ids,
+      }, reason);
     }
     if (res.task) {
       this.events.publish({

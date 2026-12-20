@@ -47,10 +47,38 @@ const readers:Record<string,string>={
 };
 export const protectedTables=[...Object.keys(readers),"__bc_sse_ticket","__bc_feed_snapshot","br_intents","br_privacy","br_exchange","br_identity","br_personal","br_personal_links","br_preference_receipts","br_recommendation_rules","br_recommendation_receipts","br_sync_inbox","br_sync_sources"];
 
-export function initSharedState(db:DatabaseSync) {
+// Only new sites opt into owner partitioning. Existing quota windows must
+// survive rolling upgrades, configuration changes and gateway restarts.
+function quotaTable(parts:number){
+  if(!Number.isInteger(parts)||parts<1||parts>32)throw new Error("Invalid PostgreSQL quota partition count");
+  const table=`CREATE TABLE IF NOT EXISTS __bc_post_quota(
+      owner text NOT NULL REFERENCES platform_actors(actor_id) ON DELETE CASCADE,expires bigint NOT NULL)`;
+  if(parts===1)return table+";";
+  return `DO $bc$
+    BEGIN
+      IF to_regclass(format('%I.__bc_post_quota',current_schema())) IS NULL THEN
+        ${table} PARTITION BY HASH(owner);
+        ${Array.from({length:parts},(_,i)=>`CREATE TABLE __bc_quota_part_${i}
+          PARTITION OF __bc_post_quota FOR VALUES WITH (MODULUS ${parts},REMAINDER ${i});`).join("\n")}
+      END IF;
+    END;
+    $bc$;`;
+}
+
+export function initSharedState(db:DatabaseSync,quotaPartitions=1) {
   pgNative(db,`
-    CREATE TABLE IF NOT EXISTS __bc_post_quota(
-      owner text NOT NULL REFERENCES platform_actors(actor_id) ON DELETE CASCADE,expires bigint NOT NULL);
+    ${quotaTable(quotaPartitions)}
+    DO $bc$
+    BEGIN
+      -- A reverse-compatible import can predate explicit session expiration.
+      IF EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid='platform_sessions'::regclass
+        AND attname='expires_at' AND NOT attisdropped) THEN
+        CREATE INDEX IF NOT EXISTS __bc_session_expiry ON platform_sessions(expires_at) WHERE expires_at IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS __bc_session_legacy ON platform_sessions(created_at) WHERE expires_at IS NULL;
+        CREATE INDEX IF NOT EXISTS __bc_session_revoked ON platform_sessions(revoked_at) WHERE revoked_at IS NOT NULL;
+      END IF;
+    END;
+    $bc$;
     CREATE INDEX IF NOT EXISTS __bc_quota_actor ON __bc_post_quota(owner,expires);
     CREATE INDEX IF NOT EXISTS __bc_quota_expiry ON __bc_post_quota(expires);
     CREATE TABLE IF NOT EXISTS __bc_sse_ticket(
@@ -104,7 +132,10 @@ export function policiesReady(db:DatabaseSync) {
     FROM pg_roles r WHERE r.rolname=current_user`).rows[0]?.ready===1;
 }
 
+// Only aggregate storage usage may be read from a lagging replica.
+export const schemaBytesSql=`SELECT sum(pg_total_relation_size(c.oid))::bigint AS bytes
+  FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+  WHERE n.nspname=coalesce($1::name,current_schema()) AND c.relkind IN ('r','m','S')`;
 export function postgresSize(db:DatabaseSync){
-  return Number(pgNative(db,`SELECT COALESCE(sum(pg_total_relation_size(oid)),0)::bigint AS bytes
-    FROM pg_class WHERE relnamespace=current_schema()::regnamespace AND relkind IN ('r','m','S')`).rows[0]?.bytes);
+  return Number(pgNative(db,schemaBytesSql,[null]).rows[0]?.bytes??0);
 }

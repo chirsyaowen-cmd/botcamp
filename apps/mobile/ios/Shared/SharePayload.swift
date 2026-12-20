@@ -44,6 +44,15 @@ enum SharePayload {
         return hasContent
     }
 
+    // Coalesce only byte-identical, still-queued sync packets. Different
+    // spellings, edits and repeated ordinary messages remain separate drafts.
+    static func alreadyWaiting(_ text: String, in queue: [String]) -> Bool {
+        guard valid(text), queue.contains(where: { text.utf8.elementsEqual($0.utf8) }),
+              let data = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any]
+        else { return false }
+        return data["format"] as? String == "botcamp.sync"
+    }
+
     static func link(site: String, text: String) -> URL? {
         guard let base = origin(site), valid(text),
               let fragment = text.addingPercentEncoding(withAllowedCharacters: allowed) else { return nil }

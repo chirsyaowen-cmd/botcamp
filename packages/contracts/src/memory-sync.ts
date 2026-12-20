@@ -1,12 +1,13 @@
+import { isSyncMode, isSyncSource, memoryProviderNames, type SyncSource, type SyncMode } from "./memory-providers.js";
 import { personalKinds, personalText, type PersonalKind } from "./personal-agent.js";
 import { refusesWithdrawal, reviewMemory } from "./memory-review.js";
-import { containsOtherSpeaker } from "./memory-import.js";
+import { containsOtherSpeaker, memoryIsConfidential } from "./memory-import.js";
 import { halfDayMs, zonedTime } from "./memory-time.js";
-import { confidential, invalidSync, isMemorySyncText, memorySyncPacketLimit, unwrapSync } from "./memory-sync-guard.js";
+import { invalidSync, isMemorySyncText, memorySyncPacketLimit, unwrapSync } from "./memory-sync-guard.js";
 export { isMemorySyncText, memorySyncPacketLimit };
 export const memorySyncItemLimit = 8;
 export const memorySyncStatementLimit = 800;
-export type SyncSource = "chatgpt" | "doubao";
+export type { SyncSource } from "./memory-providers.js";
 export interface SyncItem {
   op: "add" | "update" | "retire";
   kind: PersonalKind;
@@ -69,14 +70,20 @@ const template = `请逐字提取上文中我的发言（user 角色），按原
 类型有 need 需求、offer 供给、ability 能力、preference 偏好、interest 兴趣、boundary 限制。明说用 explicit，归纳用 inferred，禁止推断撤回。
 把尖括号替换为真实内容。text 和 quote 完整复制同一句原话两次，保留最后的「。」等标点，不翻译，不改否定、数字、币种、单位、条件、时间、地点或贡献者。最多 8 条，每段 800 字符以内，全文不超过 4000 字符。只输出一个 JSON，无解释。`;
 
-export function memorySyncPrompt(source:SyncSource,mode:keyof typeof modes="once"):string {
-  if ((source !== "chatgpt" && source !== "doubao") || !Object.hasOwn(modes,mode)) throw new Error("请选择来源和整理范围。");
-  const prompt = template.replaceAll("{{name}}",source === "chatgpt" ? "ChatGPT" : "豆包")
+export function memorySyncPrompt(source:SyncSource,mode:SyncMode="once"):string {
+  if (!isSyncSource(source) || !isSyncMode(mode)) throw new Error("请选择来源和整理范围。");
+  const prompt = template.replaceAll("{{name}}",memoryProviderNames[source])
     .replaceAll("{{source}}",source).replaceAll("{{mode}}",modes[mode])
     .replaceAll("{{now}}",mode==="once" ? "" : ',"now":"<当前时间>"')
     .replaceAll("{{at}}",mode==="once" ? "" : '"at":"<消息时间>",')
     .replaceAll("{{previousAt}}",mode==="once" ? "" : ',"previousAt":"<旧消息时间>"');
-  return mode === "once" ? prompt + "\n最后检查一遍：更正和取消都需要两句不同的原话，previous 来自较早的 user 消息，text 和 quote 来自较晚的 user 消息。不再需要原来的事项时，必须保留一条 retire 变更供本人核对。禁止分享或保存的指令不能记为 boundary，包含这种指令的整条发言都要跳过。如果同一件事先提出再取消，提取的是取消这件事的事实。此时 items 只有一条 retire，不能是空数组。例如先想租相机、后来取消租赁，应记为撤回，不能遗漏。这里只演示分类，禁止把示例写入结果。" : prompt;
+  if (mode !== "once") return prompt;
+  // Only wording varies by adapter. Consent checks below apply to every source.
+  const consent = source === "doubao"
+    ? "先区分两种意思。拒绝保存或分享是拒绝授权，整条消息不得摘录，也不能作为 boundary。只有这种消息时返回 current 和空数组 []。撤回原需求是更新合作状态，必须输出 retire。"
+    : "禁止分享或保存的指令不能记为 boundary，包含这种指令的整条发言都要跳过。";
+  return prompt + "\n最后检查一遍：更正和取消都需要两句不同的原话，previous 来自较早的 user 消息，text 和 quote 来自较晚的 user 消息。不再需要原来的事项时，必须保留一条 retire 变更供本人核对。" +
+    consent + "如果同一件事先提出再取消，提取的是取消这件事的事实。此时 items 只有一条 retire，不能是空数组。例如先想租相机、后来取消租赁，应记为撤回，不能遗漏。这里只演示分类，禁止把示例写入结果。";
 }
 
 function fail(): never {
@@ -109,7 +116,7 @@ function list(raw: unknown): unknown[] {
 }
 
 function sourceOf(value:unknown): SyncSource {
-  return value === "chatgpt" || value === "doubao" ? value : fail();
+  return isSyncSource(value) ? value : fail();
 }
 
 function statement(raw:unknown) {
@@ -213,7 +220,7 @@ export function reviewSyncItem(item:SyncItem,original?:string): {
   // Also applied to older pending drafts and the owner's corrected wording.
   if (refused(item.op,item.text,item.quote)) return {status:"mismatch",warnings:["原话未授权撤回，请核对操作。"]};
   const statements=[item.text,item.quote,item.previous ?? ""];
-  if (statements.some(text => confidential.test(text.normalize("NFKC")))) {
+  if (statements.some(memoryIsConfidential)) {
     return {status:"mismatch",warnings:["包含禁止分享或保存的内容。"]};
   }
   if (statements.some(containsOtherSpeaker)) {

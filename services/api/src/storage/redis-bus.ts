@@ -50,7 +50,7 @@ export class RedisInvalidationBus implements ExternalEventBusAdapter {
   readonly #url: string;
   readonly #channel: string;
   readonly #key: Buffer;
-  readonly #listeners = new Set<Listener>();
+  readonly #listeners = new Map<Listener, (() => void) | undefined>();
   readonly #pending = new Map<string, Hint>();
   readonly #seen = new Map<string, number>();
   #publisher: Client | undefined;
@@ -94,6 +94,7 @@ export class RedisInvalidationBus implements ExternalEventBusAdapter {
   }
 
   async #connect(): Promise<void> {
+    let connecting: Client | undefined;
     try {
       const { createClient } = await import("@redis/client");
       if (this.#closed) return;
@@ -102,7 +103,7 @@ export class RedisInvalidationBus implements ExternalEventBusAdapter {
         disableOfflineQueue: true, commandsQueueMaxLength: maxPending, disableClientInfo: true,
       });
       const subscriber = publisher.duplicate();
-      this.#publisher = publisher;
+      this.#publisher = connecting = publisher;
       this.#subscriber = subscriber;
       const fail = () => {
         if (this.#publisher === publisher) this.#lost();
@@ -114,10 +115,17 @@ export class RedisInvalidationBus implements ExternalEventBusAdapter {
         if (this.#subscriber === subscriber) this.#receive(raw);
       });
       if (this.#publisher !== publisher) return;
+      const gap = this.#attempts > 0;
       this.#connected = true;
       this.#attempts = 0;
+      if (gap) {
+        for (const refresh of [...this.#listeners.values()]) {
+          try { refresh?.(); } catch { /* One hub cannot interrupt another. */ }
+        }
+      }
     } catch {
-      if (!this.#closed && !this.#retry) this.#lost();
+      // A late rejection from an earlier dial must not tear down its replacement.
+      if (!this.#closed && !this.#retry && this.#publisher === connecting) this.#lost();
     }
   }
 
@@ -141,8 +149,8 @@ export class RedisInvalidationBus implements ExternalEventBusAdapter {
     }, delay + Math.random() * 150).unref();
   }
 
-  subscribe(listener: Listener): () => void {
-    if (!this.#closed) this.#listeners.add(listener);
+  subscribe(listener: Listener, onResubscribe?: () => void): () => void {
+    if (!this.#closed) this.#listeners.set(listener, onResubscribe);
     return () => { this.#listeners.delete(listener); };
   }
 
@@ -220,7 +228,7 @@ export class RedisInvalidationBus implements ExternalEventBusAdapter {
         timestamp: new Date(hint.at).toISOString(), payload: Object.freeze({}),
       });
       this.#received++;
-      for (const listener of this.#listeners) {
+      for (const listener of this.#listeners.keys()) {
         try { listener(event); } catch { /* isolate listener failures */ }
       }
     } catch { this.#dropped++; }

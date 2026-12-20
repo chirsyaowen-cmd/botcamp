@@ -1,8 +1,27 @@
 import Foundation
 
 enum MemorySource: String, CaseIterable {
-    case doubao, chatgpt
-    var name: String { self == .doubao ? "豆包" : "ChatGPT" }
+    case doubao, chatgpt, claude, codex
+    var name: String {
+        switch self {
+        case .doubao: return "豆包"
+        case .chatgpt: return "ChatGPT"
+        case .claude: return "Claude"
+        case .codex: return "Codex"
+        }
+    }
+}
+
+/// An explicit, local human checkpoint. Neither notifications nor opening the
+/// browser are proof that an assistant saw any chat or a server accepted it.
+struct MemoryReviewWindow: Equatable {
+    let source: MemorySource
+    let since: Date
+    let through: Date
+
+    // The prompt covers elapsed time, even on a 23- or 25-hour local day.
+    var recentStart: Date { through.addingTimeInterval(-12 * 60 * 60) }
+    var needsBackfill: Bool { since < recentStart }
 }
 
 /// Local wall-clock times. No fixed UTC offset or 12-hour countdown across DST.
@@ -38,20 +57,42 @@ protocol MemoryAlarmCenter {
 /// Record the new preference only once both requests are accepted.
 @MainActor
 final class MemoryReminderPlan {
-    enum Action { case refresh, enable, disable, change(MemorySchedule) }
-    enum Notice { case denied, restored, failed }
+    enum Action { case refresh, enable, disable, change(MemorySchedule), reviewed(MemoryReviewWindow) }
+    enum Notice { case denied, restored, failed, stale }
     static let ids = ["botcamp.memory.am", "botcamp.memory.pm"]
     private static let enabledKey = "memory.halfday.enabled"
+    private static let reviewKey = "memory.halfday.reviewed"
+    private static let offsetKey = "memory.halfday.utcOffset"
     private let defaults: UserDefaults
     private let center: MemoryAlarmCenter
+    private let clock: () -> Date
+    private let zone: TimeZone
     private(set) var enabled: Bool
     private(set) var schedule: MemorySchedule
 
-    init(center: MemoryAlarmCenter, defaults: UserDefaults = .standard) {
+    init(center: MemoryAlarmCenter, defaults: UserDefaults = .standard,
+         clock: @escaping () -> Date = Date.init, zone: TimeZone = .autoupdatingCurrent) {
         self.defaults = defaults
         self.center = center
+        self.clock = clock
+        self.zone = zone
         enabled = defaults.bool(forKey: Self.enabledKey)
         schedule = .saved(in: defaults)
+    }
+
+    // Never advance beyond the second the person actually saw on screen.
+    private var instant: Date {
+        Date(timeIntervalSince1970: floor(clock().timeIntervalSince1970))
+    }
+
+    private var checkpoints: [String: Date] {
+        get { defaults.dictionary(forKey: Self.reviewKey) as? [String: Date] ?? [:] }
+        set { defaults.set(newValue, forKey: Self.reviewKey) }
+    }
+
+    func window(for source: MemorySource) -> MemoryReviewWindow? {
+        guard enabled, let since = checkpoints[source.rawValue] else { return nil }
+        return MemoryReviewWindow(source: source, since: since, through: instant)
     }
 
     func apply(_ action: Action) async -> Notice? {
@@ -61,10 +102,10 @@ final class MemoryReminderPlan {
         case .disable:
             disable()
             return nil
-        case .refresh:
+        case .refresh, .reviewed:
             guard enabled else {
                 // Also clear orphaned requests if the app quit mid-install.
-                center.cancel(ids: Self.ids)
+                disable()
                 return nil
             }
         case .enable: request = true
@@ -81,10 +122,26 @@ final class MemoryReminderPlan {
                 disable()
                 return .denied
             }
-            if case .refresh = action, await center.scheduled(ids: Self.ids, times: next.times) {
+            if case .reviewed(let review) = action {
+                guard let current = window(for: review.source), review.since == current.since,
+                      review.through > current.since, review.through <= current.through else { return .stale }
+                checkpoints[review.source.rawValue] = review.through
+                return nil
+            }
+            let localOffset = zone.secondsFromGMT(for: clock())
+            // A matching pair may have been installed before a clock change.
+            let cursor = enabled ? checkpoints : [:]
+            if enabled, next == schedule, MemorySource.allCases.allSatisfy({ cursor[$0.rawValue] != nil }),
+               defaults.object(forKey: Self.offsetKey) as? Int == localOffset,
+               await center.scheduled(ids: Self.ids, times: next.times) {
                 return nil
             }
             try await install(next)
+            let now = instant
+            checkpoints = Dictionary(uniqueKeysWithValues: MemorySource.allCases.map {
+                ($0.rawValue, cursor[$0.rawValue] ?? now)
+            })
+            defaults.set(localOffset, forKey: Self.offsetKey)
             save(next)
             defaults.set(true, forKey: Self.enabledKey)
             enabled = true
@@ -105,6 +162,9 @@ final class MemoryReminderPlan {
         for (id, time) in zip(Self.ids, schedule.times) {
             try await center.replace(id: id, at: time)
         }
+        guard await center.scheduled(ids: Self.ids, times: schedule.times) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
     }
 
     private func save(_ schedule: MemorySchedule) {
@@ -115,6 +175,8 @@ final class MemoryReminderPlan {
     private func disable() {
         defaults.set(false, forKey: Self.enabledKey)
         enabled = false
+        defaults.removeObject(forKey: Self.offsetKey)
+        defaults.removeObject(forKey: Self.reviewKey)
         center.cancel(ids: Self.ids)
     }
 }
@@ -159,6 +221,11 @@ enum MemoryMode: String, CaseIterable {
             .replacingOccurrences(of: "{{at}}", with: self == .once ? "" : #""at":"<消息时间>","#)
             .replacingOccurrences(of: "{{previousAt}}", with: self == .once ? "" : #","previousAt":"<旧消息时间>""#)
         guard !result.contains("{{") else { return nil }
-        return self == .once ? result + "\n最后检查一遍：更正和取消都需要两句不同的原话，previous 来自较早的 user 消息，text 和 quote 来自较晚的 user 消息。不再需要原来的事项时，必须保留一条 retire 变更供本人核对。禁止分享或保存的指令不能记为 boundary，包含这种指令的整条发言都要跳过。如果同一件事先提出再取消，提取的是取消这件事的事实。此时 items 只有一条 retire，不能是空数组。例如先想租相机、后来取消租赁，应记为撤回，不能遗漏。这里只演示分类，禁止把示例写入结果。" : result
+        guard self == .once else { return result }
+        let consent = source == .doubao
+            ? "先区分两种意思。拒绝保存或分享是拒绝授权，整条消息不得摘录，也不能作为 boundary。只有这种消息时返回 current 和空数组 []。撤回原需求是更新合作状态，必须输出 retire。"
+            : "禁止分享或保存的指令不能记为 boundary，包含这种指令的整条发言都要跳过。"
+        return result + "\n最后检查一遍：更正和取消都需要两句不同的原话，previous 来自较早的 user 消息，text 和 quote 来自较晚的 user 消息。不再需要原来的事项时，必须保留一条 retire 变更供本人核对。" +
+            consent + "如果同一件事先提出再取消，提取的是取消这件事的事实。此时 items 只有一条 retire，不能是空数组。例如先想租相机、后来取消租赁，应记为撤回，不能遗漏。这里只演示分类，禁止把示例写入结果。"
     }
 }

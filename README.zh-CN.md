@@ -39,15 +39,15 @@ BotCamp 是一款可自托管的开源聊天软件。你可以为社群创建圈
 
 ## 只有手机也能参加合作
 
-已经在 ChatGPT 或豆包里讨论过采购交期？你可以只把新增需求、交期变更或撤回意向带回 BotCamp，无需上传整段对话。
+已经在 ChatGPT、豆包、Claude 或 Codex 里讨论过采购交期？你可以只把新增需求、交期变更或撤回意向带回 BotCamp，无需上传整段对话。
 
-1. 打开「合作机会 → AI 档案」，核对当前是广场还是某个圈子的档案。点「同步 ChatGPT / 豆包记忆」，选择「当前对话」，把提示词粘贴到原来的聊天里。
+1. 打开「合作机会 → AI 档案」，核对当前是广场还是某个圈子的档案。点「同步助手记忆」，选择「当前对话」，把提示词粘贴到原来的聊天里。
 2. 将助手回复的 JSON 粘贴回 BotCamp。在本机对照原话，补录遗漏内容。只把勾选的草稿和相关引文送到服务器上的待核对箱。
 3. 逐条决定采纳或忽略。修改或撤回时，由你选定原条目和版本。新增内容默认仅自己可见，保存 30 天。用于匹配和公开发布都要另行授权。
 
 **由你决定带回哪些内容。** 也可以直接粘贴本人原话，或从带时间的聊天导出文件中筛选最近 12 小时的发言。[iOS 原生工程](./apps/mobile/README.md)支持每天两次本机提醒。BotCamp 无法读取其他应用的聊天记录。请在对应应用里核实定时任务是否生效，以及助手能看到哪些历史消息。连接器或获授权的远程 MCP 客户端可以投递草稿，只有本人可以批准。
 
-[手机上手与数据边界](./docs/mobile-agent.md) · [ChatGPT 与豆包记忆同步](./docs/memory-sync.md) · [原话核对与授权](./docs/personal-memory.md) · [双人协作](./docs/mobile-projects.md)
+[手机上手与数据边界](./docs/mobile-agent.md) · [助手记忆同步](./docs/memory-sync.md) · [原话核对与授权](./docs/personal-memory.md) · [双人协作](./docs/mobile-projects.md)
 
 [CLI 和本地 MCP](./docs/memory-cli.md) · [投递草稿与撤权](./docs/memory-sync-cli.md) · [远程 MCP](./docs/mobile-remote-mcp.md) · [同步测试与限制](./docs/qa/memory-sync.md) · [记忆评估](./docs/qa/memory-evaluation.md)
 
@@ -120,7 +120,9 @@ pnpm start:runner
 
 Runner 控制端口默认为 `127.0.0.1:4318`。选择电脑执行时，使用本人已配对的设备和本机 Codex 或 Claude 助手。[其他工具的接入状态](./docs/vendors/qualification-tracker.md)
 
-在 macOS 上运行 `pnpm package:macos` 构建磁盘映像，或运行 `bash scripts/build-portable-release.sh` 生成便携包。[Docker Compose 部署指南](./deploy/README.md)
+从当前源码运行 `bash scripts/build-portable-release.sh` 默认生成轻量核心包，含消息、A2A、记忆、圈子和 BotRank。需要本机执行时，加 `--profile runner` 单独打包执行器，或用 `--profile full` 构建完整工作站。装好后运行 `botcamp profile` 核对组件。[安装、升级和移除执行器](./docs/runtime-profiles.md)
+
+在 macOS 上运行 `pnpm package:macos` 构建完整桌面版磁盘映像。[Docker Compose 部署指南](./deploy/README.md)
 
 </details>
 

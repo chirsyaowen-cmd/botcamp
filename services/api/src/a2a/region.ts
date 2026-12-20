@@ -23,11 +23,11 @@ interface Room {
 }
 interface ViewRoom extends Room { receipt: string | null; has_work: number; has_proposals: number }
 const roomFields = "p.id,p.owner,p.local,p.peer,p.title,p.host,p.state,p.last_event";
-const viewRooms = `SELECT ${roomFields},
-    (SELECT state FROM region_outbox WHERE id=p.last_event) AS receipt,
+const roomsWithReceipts = "FROM region_projects p LEFT JOIN region_outbox o ON o.id=p.last_event";
+const viewRooms = `SELECT ${roomFields},o.state AS receipt,
     EXISTS(SELECT 1 FROM region_work_rounds WHERE project_id=p.id) AS has_work,
     EXISTS(SELECT 1 FROM region_suggestions WHERE project=p.id) AS has_proposals
-  FROM region_projects p`;
+  ${roomsWithReceipts}`;
 const object = (v: unknown): v is Input => !!v && typeof v === "object" && !Array.isArray(v);
 function invalid(): never {
   throw new BotCampApiError(API_ERROR_CODES.VALIDATION_FAILED, 400, "请核对跨区操作、目标、正文或请求编号。");
@@ -126,7 +126,7 @@ export class RegionService {
 
   async pump() {
     if (this.store.isBackupInProgress()) return;
-    this.store.runAtomicTransaction(() => this.work.tick());
+    this.work.tick();
     if (this.notifyOwner) this.revisions.notifyOwners(this.notifyOwner);
     await this.relay.flush();
   }
@@ -181,7 +181,7 @@ export class RegionService {
     const rows = this.db.prepare(`SELECT d.event FROM region_dispatch d JOIN region_outbox o ON d.event=o.id
       WHERE d.project=? AND o.state='pending' AND (? IS NULL OR
       (d.round=? AND d.action IN ('grant','share','approve')))`).all(project,round ?? null,round ?? null);
-    for (const row of rows) this.relay.cancel(String(row.event));
+    this.relay.cancel(rows.map(row => String(row.event)));
   }
 
   private end(room: Room) {
@@ -486,11 +486,13 @@ export class RegionService {
     // Give generic PG plans the actual bound on the two snapshot paths.
     // Arbitrary page sizes remain parameters to avoid unbounded plan shapes.
     const snapshotLimit = !anchor && (limit === 50 || limit === 200) ? limit+1 : undefined;
-    const rows = prepareHotRead(this.db,`SELECT m.id,m.outbound,m.body,m.sent,o.state
+    // Lookup by unique receipt id. A join can scan the entire historical
+    // outbox on each page when PostgreSQL chooses a hash join.
+    const rows = prepareHotRead(this.db,`SELECT m.id,m.outbound,m.body,m.sent,
+        (SELECT state FROM region_outbox o WHERE o.id=m.outbound) AS state
       FROM (SELECT id,outbound,body,sent,rowid AS position FROM region_messages
         WHERE project=? ${anchor ? "AND (sent,rowid)<(?,?)" : ""}
         ORDER BY sent DESC,rowid DESC LIMIT ${snapshotLimit ?? "?"}) m
-      LEFT JOIN region_outbox o ON o.id=m.outbound
       ORDER BY m.sent DESC,m.position DESC`)
       .all(id,...(anchor ? [String(anchor.sent),Number(anchor.position)] : []),...(snapshotLimit ? [] : [limit+1]));
     const more = rows.length > limit;
@@ -499,7 +501,7 @@ export class RegionService {
       before: more ? String(rows.at(-1)?.id) : null,
       messages:rows.reverse().map(m => ({
         id:String(m.id),from:m.outbound ? "me" : "peer",text:String(m.body),at:String(m.sent),
-        status:!m.outbound || m.state === "delivered" ? "delivered" : m.state === "pending" ? "pending" : "rejected",
+        status:m.outbound ? deliveryStatus(m.state) : "delivered",
       })),
     };
   }
@@ -511,7 +513,7 @@ export class RegionService {
     // In that case the project now points at a different outbound event.
     const latest = advance && work?.phase === "stopped"
       ? prepareHotRead(this.db, `SELECT p.last_event, o.state AS receipt
-          FROM region_projects p LEFT JOIN region_outbox o ON o.id=p.last_event
+          ${roomsWithReceipts}
           WHERE p.id=? AND p.owner=?`).get(r.id, r.owner)
       : r;
     if (!latest) deny();

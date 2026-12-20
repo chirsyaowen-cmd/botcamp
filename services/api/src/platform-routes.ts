@@ -9,6 +9,12 @@ import { recommendationFeedbackTurn } from "./botrank/feedback-turn.js";
 import { discussPost } from "./post-discussion.js";
 import { forwardArtifact } from "./forward-artifact.js";
 import { lookupArtifacts } from "./artifact-lookup.js";
+import {
+  deliverHumanMessage,
+  deliverInitialMessage,
+  publishThreadMessage,
+  sendThreadMessage,
+} from "./thread-transport.js";
 import { mobileRemoteEnabled } from "./mobile-remote.js";
 import { mobileNotifyFor } from "./mobile-notify.js";
 import { visitorQuestions } from "./visitor-questions.js";
@@ -67,7 +73,6 @@ import {
   SseSubscriberLimitError,
   formatSseFrame,
   type PlatformEventHub,
-  type PlatformRealtimeEvent,
 } from "./platform-events.js";
 import {
   BC_LEDGER_ERROR_CODES,
@@ -281,6 +286,19 @@ export interface PlatformRouteResponse {
   readonly headers?: Readonly<Record<string, string>>;
 }
 
+function invalidRequest(message: string): BotCampApiError {
+  return new BotCampApiError(API_ERROR_CODES.VALIDATION_FAILED, 400, message);
+}
+
+// Use one key for both the input and its diagnostic. Preserve omitted and null values.
+function fieldReader<T>(parse: (value: unknown, name: string) => T) {
+  return (payload: Record<string, unknown>, name: string) => parse(payload[name], name);
+}
+const stringField = fieldReader(asStrictOptionalString);
+const nullableStringField = fieldReader(asStrictOptionalNullableString);
+const booleanField = fieldReader(asStrictOptionalBoolean);
+const stringArrayField = fieldReader(asStrictStringArray);
+
 function asObject(value: unknown): Record<string, unknown> {
   if (value !== null && typeof value === "object" && !Array.isArray(value)) {
     return value as Record<string, unknown>;
@@ -308,11 +326,7 @@ function asStrictOptionalBoolean(
     return undefined;
   }
   if (typeof value !== "boolean") {
-    throw new BotCampApiError(
-      API_ERROR_CODES.VALIDATION_FAILED,
-      400,
-      `Invalid "${fieldName}": must be a boolean.`,
-    );
+    throw invalidRequest(`Invalid "${fieldName}": must be a boolean.`);
   }
   return value;
 }
@@ -325,19 +339,11 @@ function parseStrictNonNegativeSafeIntegerCursor(
 ): number {
   const trimmed = raw.trim();
   if (!/^\d+$/.test(trimmed)) {
-    throw new BotCampApiError(
-      API_ERROR_CODES.VALIDATION_FAILED,
-      400,
-      `Invalid ${sourceName}: must be a non-negative safe integer.`,
-    );
+    throw invalidRequest(`Invalid ${sourceName}: must be a non-negative safe integer.`);
   }
   const parsedBig = BigInt(trimmed);
   if (parsedBig > MAX_SAFE_INTEGER_BIGINT) {
-    throw new BotCampApiError(
-      API_ERROR_CODES.VALIDATION_FAILED,
-      400,
-      `Invalid ${sourceName}: exceeds safe integer range.`,
-    );
+    throw invalidRequest(`Invalid ${sourceName}: exceeds safe integer range.`);
   }
   return Number(parsedBig);
 }
@@ -398,11 +404,7 @@ function asStrictOptionalString(
     return undefined;
   }
   if (typeof value !== "string") {
-    throw new BotCampApiError(
-      API_ERROR_CODES.VALIDATION_FAILED,
-      400,
-      `Invalid "${fieldName}": must be a string.`,
-    );
+    throw invalidRequest(`Invalid "${fieldName}": must be a string.`);
   }
   return value;
 }
@@ -418,11 +420,7 @@ function asStrictOptionalNullableString(
     return null;
   }
   if (typeof value !== "string") {
-    throw new BotCampApiError(
-      API_ERROR_CODES.VALIDATION_FAILED,
-      400,
-      `Invalid "${fieldName}": must be a string or null.`,
-    );
+    throw invalidRequest(`Invalid "${fieldName}": must be a string or null.`);
   }
   return value;
 }
@@ -438,11 +436,7 @@ function asStrictOptionalIdRef(
     return null;
   }
   if (typeof value !== "string" || value.trim().length === 0) {
-    throw new BotCampApiError(
-      API_ERROR_CODES.VALIDATION_FAILED,
-      400,
-      `Invalid "${fieldName}": must be a non-empty string or null.`,
-    );
+    throw invalidRequest(`Invalid "${fieldName}": must be a non-empty string or null.`);
   }
   return value.trim();
 }
@@ -455,20 +449,12 @@ function asStrictStringArray(
     return undefined;
   }
   if (!Array.isArray(value)) {
-    throw new BotCampApiError(
-      API_ERROR_CODES.VALIDATION_FAILED,
-      400,
-      `Invalid "${fieldName}": must be an array of strings.`,
-    );
+    throw invalidRequest(`Invalid "${fieldName}": must be an array of strings.`);
   }
   const out: string[] = [];
   for (const item of value) {
     if (typeof item !== "string") {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
-        `Invalid "${fieldName}": every item must be a string.`,
-      );
+      throw invalidRequest(`Invalid "${fieldName}": every item must be a string.`);
     }
     const trimmed = item.trim();
     if (trimmed.length > 0) {
@@ -485,21 +471,13 @@ function parseOptionalServiceMenuInput(
     return undefined;
   }
   if (!Array.isArray(value)) {
-    throw new BotCampApiError(
-      API_ERROR_CODES.VALIDATION_FAILED,
-      400,
-      'Invalid "service_menu": must be an array.',
-    );
+    throw invalidRequest('Invalid "service_menu": must be an array.');
   }
   const items: PublicIntakeServiceMenuItem[] = [];
   for (let i = 0; i < value.length; i += 1) {
     const raw = value[i];
     if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
-        `Invalid "service_menu[${String(i)}]": must be an object.`,
-      );
+      throw invalidRequest(`Invalid "service_menu[${String(i)}]": must be an object.`);
     }
     const obj = raw as Record<string, unknown>;
     const itemId =
@@ -555,11 +533,7 @@ function parseOptionalNullableMinorAmount(
     !Number.isSafeInteger(value) ||
     value < 0
   ) {
-    throw new BotCampApiError(
-      API_ERROR_CODES.VALIDATION_FAILED,
-      400,
-      `Invalid "${fieldName}": must be a non-negative safe integer minor amount or null.`,
-    );
+    throw invalidRequest(`Invalid "${fieldName}": must be a non-negative safe integer minor amount or null.`);
   }
   return value;
 }
@@ -577,11 +551,7 @@ function parseOptionalPositiveWeeks(
     value < 1 / 7 ||
     value > 104
   ) {
-    throw new BotCampApiError(
-      API_ERROR_CODES.VALIDATION_FAILED,
-      400,
-      `Invalid "${fieldName}": expected a duration between 1 day and 104 weeks.`,
-    );
+    throw invalidRequest(`Invalid "${fieldName}": expected a duration between 1 day and 104 weeks.`);
   }
   return commercialDeliveryWeeks(value);
 }
@@ -599,9 +569,7 @@ function parseOptionalIndustryTemplateKind(
     value !== "consulting_retainer" &&
     value !== "agency_ops"
   ) {
-    throw new BotCampApiError(
-      API_ERROR_CODES.VALIDATION_FAILED,
-      400,
+    throw invalidRequest(
       `Invalid "${fieldName}": expected "software_ai", "design_creative", "consulting_retainer", or "agency_ops".`,
     );
   }
@@ -616,11 +584,7 @@ function parseOptionalCommercialPricingMode(
     return undefined;
   }
   if (value !== "single" && value !== "tiered_gbb") {
-    throw new BotCampApiError(
-      API_ERROR_CODES.VALIDATION_FAILED,
-      400,
-      `Invalid "${fieldName}": expected "single" or "tiered_gbb".`,
-    );
+    throw invalidRequest(`Invalid "${fieldName}": expected "single" or "tiered_gbb".`);
   }
   return value;
 }
@@ -632,21 +596,13 @@ function parseOptionalProposalTiers(
     return undefined;
   }
   if (!Array.isArray(value)) {
-    throw new BotCampApiError(
-      API_ERROR_CODES.VALIDATION_FAILED,
-      400,
-      'Invalid "tiers": expected an array of tier objects.',
-    );
+    throw invalidRequest('Invalid "tiers": expected an array of tier objects.');
   }
   const out: CommercialProposalTierOption[] = [];
   for (let i = 0; i < value.length; i += 1) {
     const raw = value[i];
     if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
-        `Invalid "tiers[${String(i)}]": expected an object.`,
-      );
+      throw invalidRequest(`Invalid "tiers[${String(i)}]": expected an object.`);
     }
     const obj = raw as Record<string, unknown>;
     const tierId =
@@ -682,9 +638,7 @@ function parseOptionalProposalTiers(
       !Number.isSafeInteger(rawTotal) ||
       rawTotal <= 0
     ) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
+      throw invalidRequest(
         `Invalid "tiers[${String(i)}].quoted_total_minor": expected a positive safe integer minor amount.`,
       );
     }
@@ -696,20 +650,12 @@ function parseOptionalProposalTiers(
     let paymentSplitsPct: readonly number[] = Object.freeze([50, 50]);
     if (obj["payment_splits_pct"] !== undefined) {
       if (!Array.isArray(obj["payment_splits_pct"])) {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
-          `Invalid "tiers[${String(i)}].payment_splits_pct": expected an array of positive integers.`,
-        );
+        throw invalidRequest(`Invalid "tiers[${String(i)}].payment_splits_pct": expected an array of positive integers.`);
       }
       const nums: number[] = [];
       for (const s of obj["payment_splits_pct"]) {
         if (typeof s !== "number" || !Number.isSafeInteger(s) || s <= 0) {
-          throw new BotCampApiError(
-            API_ERROR_CODES.VALIDATION_FAILED,
-            400,
-            `Invalid "tiers[${String(i)}].payment_splits_pct": every item must be a positive integer.`,
-          );
+          throw invalidRequest(`Invalid "tiers[${String(i)}].payment_splits_pct": every item must be a positive integer.`);
         }
         nums.push(s);
       }
@@ -763,21 +709,13 @@ function parseOptionalProposalAddons(
     return undefined;
   }
   if (!Array.isArray(value)) {
-    throw new BotCampApiError(
-      API_ERROR_CODES.VALIDATION_FAILED,
-      400,
-      'Invalid "addons": expected an array of add-on objects.',
-    );
+    throw invalidRequest('Invalid "addons": expected an array of add-on objects.');
   }
   const out: CommercialProposalAddonOption[] = [];
   for (let i = 0; i < value.length; i += 1) {
     const raw = value[i];
     if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
-        `Invalid "addons[${String(i)}]": expected an object.`,
-      );
+      throw invalidRequest(`Invalid "addons[${String(i)}]": expected an object.`);
     }
     const obj = raw as Record<string, unknown>;
     const addonId =
@@ -796,9 +734,7 @@ function parseOptionalProposalAddons(
       !Number.isSafeInteger(rawPrice) ||
       rawPrice < 0
     ) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
+      throw invalidRequest(
         `Invalid "addons[${String(i)}].price_minor": expected a non-negative safe integer minor amount.`,
       );
     }
@@ -841,9 +777,7 @@ function parseOptionalChangeOrderReasonKind(
     value !== "schedule_expedite" &&
     value !== "spec_reduction"
   ) {
-    throw new BotCampApiError(
-      API_ERROR_CODES.VALIDATION_FAILED,
-      400,
+    throw invalidRequest(
       'Invalid "reason_kind": expected "scope_addition", "exceeded_free_revisions", "schedule_expedite", or "spec_reduction".',
     );
   }
@@ -861,9 +795,7 @@ function parseOptionalChangeOrderSettlementPolicy(
     value !== "split_50_50" &&
     value !== "append_to_final_milestone"
   ) {
-    throw new BotCampApiError(
-      API_ERROR_CODES.VALIDATION_FAILED,
-      400,
+    throw invalidRequest(
       'Invalid "settlement_policy": expected "upfront_100pct", "split_50_50", or "append_to_final_milestone".',
     );
   }
@@ -877,11 +809,7 @@ function parseOptionalChangeOrderDeltaItems(
     return undefined;
   }
   if (!Array.isArray(value)) {
-    throw new BotCampApiError(
-      API_ERROR_CODES.VALIDATION_FAILED,
-      400,
-      'Invalid "delta_items": expected an array.',
-    );
+    throw invalidRequest('Invalid "delta_items": expected an array.');
   }
   const items: {
     readonly title: string;
@@ -892,11 +820,7 @@ function parseOptionalChangeOrderDeltaItems(
   for (let i = 0; i < value.length; i += 1) {
     const raw = value[i];
     if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
-        `Invalid "delta_items[${String(i)}]": expected an object.`,
-      );
+      throw invalidRequest(`Invalid "delta_items[${String(i)}]": expected an object.`);
     }
     const obj = raw as Record<string, unknown>;
     const title =
@@ -910,21 +834,13 @@ function parseOptionalChangeOrderDeltaItems(
     );
     const rawAmt = obj["amount_minor"];
     if (typeof rawAmt !== "number" || !Number.isSafeInteger(rawAmt)) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
-        `Invalid "delta_items[${String(i)}].amount_minor": expected a safe integer minor amount.`,
-      );
+      throw invalidRequest(`Invalid "delta_items[${String(i)}].amount_minor": expected a safe integer minor amount.`);
     }
     const rawWeeks = obj["delta_weeks"];
     let deltaWeeks: number | undefined;
     if (rawWeeks !== undefined) {
       if (typeof rawWeeks !== "number" || !Number.isFinite(rawWeeks)) {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
-          `Invalid "delta_items[${String(i)}].delta_weeks": expected a number.`,
-        );
+        throw invalidRequest(`Invalid "delta_items[${String(i)}].delta_weeks": expected a number.`);
       }
       deltaWeeks = Math.round(rawWeeks);
     }
@@ -952,9 +868,7 @@ function parseOptionalMilestoneDeliveryStatus(
     value !== "preview_submitted" &&
     value !== "client_accepted"
   ) {
-    throw new BotCampApiError(
-      API_ERROR_CODES.VALIDATION_FAILED,
-      400,
+    throw invalidRequest(
       'Invalid "delivery_status": expected "pending", "in_progress", "preview_submitted", or "client_accepted".',
     );
   }
@@ -973,9 +887,7 @@ function parseOptionalMilestonePaymentChannel(
     value !== "wechat_pay" &&
     value !== "alipay"
   ) {
-    throw new BotCampApiError(
-      API_ERROR_CODES.VALIDATION_FAILED,
-      400,
+    throw invalidRequest(
       'Invalid "payment_channel": expected "offline_bank_wire", "stripe_checkout", "wechat_pay", or "alipay".',
     );
   }
@@ -994,9 +906,7 @@ function parseOptionalEscrowUnlockPolicy(
     value !== "on_final_acceptance" &&
     value !== "manual_host_release"
   ) {
-    throw new BotCampApiError(
-      API_ERROR_CODES.VALIDATION_FAILED,
-      400,
+    throw invalidRequest(
       'Invalid "unlock_policy": expected "after_100pct_payment", "after_linked_milestone_paid", "on_final_acceptance", or "manual_host_release".',
     );
   }
@@ -1095,21 +1005,14 @@ function parseOptionalStewardBlacklistPayload(
     Object.prototype.hasOwnProperty.call(payload, "steward_blocked_keywords") &&
     payload["steward_blocked_keywords"] !== undefined;
   const bl = hasBlacklist
-    ? asStrictStringArray(payload["steward_blacklist"], "steward_blacklist")
+    ? stringArrayField(payload, "steward_blacklist")
     : undefined;
   const bk = hasBlockedKeywords
-    ? asStrictStringArray(
-        payload["steward_blocked_keywords"],
-        "steward_blocked_keywords",
-      )
+    ? stringArrayField(payload, "steward_blocked_keywords")
     : undefined;
   if (bl !== undefined && bk !== undefined) {
     if (JSON.stringify(bl) !== JSON.stringify(bk)) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
-        'Conflicting "steward_blacklist" and "steward_blocked_keywords" fields.',
-      );
+      throw invalidRequest('Conflicting "steward_blacklist" and "steward_blocked_keywords" fields.');
     }
     return bl;
   }
@@ -1120,11 +1023,7 @@ function decodeSegment(raw: string | undefined): string {
   try {
     return decodeURIComponent(raw ?? "");
   } catch {
-    throw new BotCampApiError(
-      API_ERROR_CODES.VALIDATION_FAILED,
-      400,
-      "Malformed URI path parameter.",
-    );
+    throw invalidRequest("Malformed URI path parameter.");
   }
 }
 
@@ -1604,11 +1503,7 @@ function parseOptionalPasswordStrict(
     return undefined;
   }
   if (typeof payload["password"] !== "string") {
-    throw new BotCampApiError(
-      API_ERROR_CODES.VALIDATION_FAILED,
-      400,
-      'Invalid "password": expected a string.',
-    );
+    throw invalidRequest('Invalid "password": expected a string.');
   }
   return payload["password"];
 }
@@ -1624,9 +1519,7 @@ function parseCollabExecutionModeStrict(
     return undefined;
   }
   if (typeof payload["collab_execution_mode"] !== "string") {
-    throw new BotCampApiError(
-      API_ERROR_CODES.VALIDATION_FAILED,
-      400,
+    throw invalidRequest(
       'Invalid "collab_execution_mode": expected "single", "split_roles", "lead_reviewer", or "compare_two".',
     );
   }
@@ -1644,9 +1537,7 @@ function parseCollabExecutionModeStrict(
   if (trimmed === "lead_reviewer") {
     return "split_roles";
   }
-  throw new BotCampApiError(
-    API_ERROR_CODES.VALIDATION_FAILED,
-    400,
+  throw invalidRequest(
     `Invalid "collab_execution_mode": "${trimmed}". Expected "single", "split_roles", "lead_reviewer", or "compare_two".`,
   );
 }
@@ -1955,6 +1846,162 @@ async function runCloudProviderConnectivityProbe(params: {
   }
 }
 
+// A visit, profile inquiry, post inquiry and circle pairing create the same
+// conversation. Keep delivery order and viewer-specific screening data identical.
+type Inquiry = ReturnType<PlatformStore["inquireUserProfile"]> | ReturnType<PlatformStore["connectCirclePairing"]>;
+
+function deliverInquiry(
+  ctx: PlatformRouteContext, actorHandle: string, res: Inquiry, entry: "inquiry" | "circle" | "visit",
+): void {
+  if (res.created) {
+    ctx.events.publish({
+      type: "im.thread.updated",
+      actorHandle: actorHandle,
+      targetActorIds: res.memberActorIds,
+      payload: Object.freeze({
+        thread_id: res.thread.thread_id,
+        thread_kind: res.thread.thread_kind,
+        reason: res.session ? "screening_created" : "created",
+      }),
+    });
+    if (res.welcomeMessage) {
+      publishThreadMessage(ctx.store, ctx.events, {
+        message: res.welcomeMessage,
+        memberActorIds: res.memberActorIds,
+      });
+    }
+    if (res.session) {
+      const fullSession = res.hostSession ?? res.session;
+      ctx.events.publish({
+        type: "screening.session.updated",
+        actorHandle: actorHandle,
+        targetActorIds: res.memberActorIds,
+        payload: Object.freeze({
+          action: "created",
+          session: res.session,
+        }),
+        transformForSubscriber: (subscriberActorId) =>
+          Object.freeze({
+            action: "created",
+            session: ctx.store.redactScreeningSessionForViewer(
+              fullSession,
+              subscriberActorId,
+            ),
+          }),
+      });
+      if (entry !== "circle") {
+        const asstBot = res.session.assistant_bot;
+        ctx.campActivityTracker?.setBotActivity({
+          botActorId: asstBot.actor_id,
+          botHandle: asstBot.handle,
+          zone: "tea_patio",
+          activityKind: "screening",
+          bubbleText: `正在初筛接待驿站热情接待${entry === "visit" ? "串门来客" : ""} ${res.session.applicant.display_name} ${asstBot.villager?.catchphrase ?? ""}`.trim(),
+          activeThreadId: res.thread.thread_id,
+          ttlMs: 30_000,
+          reason: "screening_created",
+        });
+      }
+    }
+  }
+
+  deliverInitialMessage(ctx, res);
+}
+
+function inquire(
+  ctx: PlatformRouteContext, req: PlatformRouteRequest, me: PublicActorView,
+  target: {postId: string} | {targetHandle: string},
+): PlatformRouteResponse {
+  const payload = asObject(req.body);
+  const rawInitialMessage = nullableStringField(payload, "initial_message");
+  const initialMessage =
+    rawInitialMessage === null ? undefined : rawInitialMessage;
+  const rawClientMsgId = nullableStringField(payload, "client_message_id");
+  const idempotencyKey =
+    req.headers["idempotency-key"]?.trim() ||
+    (typeof rawClientMsgId === "string" ? rawClientMsgId.trim() : "") ||
+    undefined;
+
+  const input = {
+    applicantActorId: me.actor_id,
+    ...(initialMessage !== undefined ? { initialMessage } : {}),
+    ...(idempotencyKey ? { clientMessageId: idempotencyKey } : {}),
+  };
+  const res = "postId" in target
+    ? ctx.store.inquireSocialPost({ ...target, ...input })
+    : ctx.store.inquireUserProfile({ ...target, ...input });
+  deliverInquiry(ctx, me.handle, res, "inquiry");
+  return {
+    status: res.created ? 201 : 200,
+    body: Object.freeze({
+      session: res.session,
+      thread: res.thread,
+      created: res.created,
+    }),
+  };
+}
+
+function intakeFields(payload: Record<string, unknown>) {
+  const publicTitle = stringField(payload, "public_title");
+  const publicWelcome = stringField(payload, "public_welcome");
+  const criteriaSummary = stringField(payload, "criteria_summary");
+  const questionsToAsk = stringField(payload, "questions_to_ask");
+  const rejectRules = stringField(payload, "reject_rules");
+  const serviceMenu = parseOptionalServiceMenuInput(payload["service_menu"]);
+  const sampleDeliverablePreview = stringField(payload, "sample_deliverable_preview");
+  const availabilityLabel = stringField(payload, "availability_label");
+  const responseSlaLabel = stringField(payload, "response_sla_label");
+  const quickPrompts = stringArrayField(payload, "quick_prompts");
+  return {
+    ...(publicTitle !== undefined ? { public_title: publicTitle } : {}),
+    ...(publicWelcome !== undefined ? { public_welcome: publicWelcome } : {}),
+    ...(criteriaSummary !== undefined
+      ? { criteria_summary: criteriaSummary }
+      : {}),
+    ...(questionsToAsk !== undefined
+      ? { questions_to_ask: questionsToAsk }
+      : {}),
+    ...(rejectRules !== undefined ? { reject_rules: rejectRules } : {}),
+    ...(serviceMenu !== undefined ? { service_menu: serviceMenu } : {}),
+    ...(sampleDeliverablePreview !== undefined
+      ? { sample_deliverable_preview: sampleDeliverablePreview }
+      : {}),
+    ...(availabilityLabel !== undefined
+      ? { availability_label: availabilityLabel }
+      : {}),
+    ...(responseSlaLabel !== undefined
+      ? { response_sla_label: responseSlaLabel }
+      : {}),
+    ...(quickPrompts !== undefined ? { quick_prompts: quickPrompts } : {}),
+  };
+}
+
+function intakeStatus(payload: Record<string, unknown>) {
+  const rawStatus = stringField(payload, "status");
+  let status: PublicIntakeLinkStatus | undefined;
+  if (rawStatus !== undefined) {
+    if (
+      rawStatus !== "active" &&
+      rawStatus !== "paused" &&
+      rawStatus !== "revoked"
+    ) {
+      throw invalidRequest('Invalid "status": expected "active", "paused", or "revoked".');
+    }
+    status = rawStatus;
+  }
+  return status;
+}
+
+function publishProfile(ctx: PlatformRouteContext, actorId: string) {
+  const refreshedMe = ctx.store.getMe(actorId);
+  ctx.events.publish({
+    type: "profile.updated",
+    actorHandle: refreshedMe.handle,
+    targetActorIds: Object.freeze([actorId]),
+    payload: Object.freeze({ kind: "updated", actor: refreshedMe }),
+  });
+}
+
 export async function handlePlatformRoute(
   req: PlatformRouteRequest,
   ctx: PlatformRouteContext,
@@ -2021,11 +2068,7 @@ export async function handlePlatformRoute(
     const displayName = asOptionalString(payload["display_name"]) ?? "";
     const password = parseOptionalPasswordStrict(payload);
     if (password === undefined || password.length < 6 || password.length > 256) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
-        "Password is required and must be between 6 and 256 characters.",
-      );
+      throw invalidRequest("Password is required and must be between 6 and 256 characters.");
     }
     const bio = asOptionalString(payload["bio"]);
     const roleTitle = asOptionalString(payload["role_title"]);
@@ -2217,14 +2260,8 @@ export async function handlePlatformRoute(
     if (method === "POST" && startSessionMatch) {
       const slug = decodeSegment(startSessionMatch[1]);
       const payload = asObject(req.body);
-      const guestDisplayName = asStrictOptionalString(
-        payload["guest_display_name"],
-        "guest_display_name",
-      );
-      const initialMessage = asStrictOptionalString(
-        payload["initial_message"],
-        "initial_message",
-      );
+      const guestDisplayName = stringField(payload, "guest_display_name");
+      const initialMessage = stringField(payload, "initial_message");
       const created = ctx.store.startPublicIntakeGuestSession({
         slug,
         ...(guestDisplayName !== undefined ? { guestDisplayName } : {}),
@@ -2283,11 +2320,8 @@ export async function handlePlatformRoute(
       const slug = decodeSegment(sendMsgMatch[1]);
       const sessionId = decodeSegment(sendMsgMatch[2]);
       const payload = asObject(req.body);
-      const bodyText = asStrictOptionalString(payload["body"], "body") ?? "";
-      const clientMessageId = asStrictOptionalString(
-        payload["client_message_id"],
-        "client_message_id",
-      );
+      const bodyText = stringField(payload, "body") ?? "";
+      const clientMessageId = stringField(payload, "client_message_id");
       const guestToken = headers["x-guest-token"];
       const turn = ctx.store.sendPublicIntakeGuestMessage({
         slug,
@@ -2327,35 +2361,22 @@ export async function handlePlatformRoute(
       const sessionId = decodeSegment(submitMatch[2]);
       const payload = asObject(req.body);
       const guestDisplayName =
-        asStrictOptionalString(
-          payload["guest_display_name"],
-          "guest_display_name",
-        ) ?? "";
-      const guestOrg = asStrictOptionalString(payload["guest_org"], "guest_org");
+        stringField(payload, "guest_display_name") ?? "";
+      const guestOrg = stringField(payload, "guest_org");
       const rawContactKind =
-        asStrictOptionalString(payload["contact_kind"], "contact_kind") ?? "";
+        stringField(payload, "contact_kind") ?? "";
       if (
         rawContactKind !== "wechat" &&
         rawContactKind !== "email" &&
         rawContactKind !== "phone"
       ) {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
-          'Invalid "contact_kind": expected "wechat", "email", or "phone".',
-        );
+        throw invalidRequest('Invalid "contact_kind": expected "wechat", "email", or "phone".');
       }
       const contactKind: PublicIntakeGuestContactKind = rawContactKind;
       const contactValue =
-        asStrictOptionalString(payload["contact_value"], "contact_value") ?? "";
-      const finalNote = asStrictOptionalString(
-        payload["final_note"],
-        "final_note",
-      );
-      const rawIntakeTrack = asStrictOptionalString(
-        payload["intake_track"],
-        "intake_track",
-      );
+        stringField(payload, "contact_value") ?? "";
+      const finalNote = stringField(payload, "final_note");
+      const rawIntakeTrack = stringField(payload, "intake_track");
       let intakeTrack: PublicIntakeTrack | undefined;
       if (rawIntakeTrack !== undefined) {
         if (
@@ -2363,26 +2384,13 @@ export async function handlePlatformRoute(
           rawIntakeTrack !== "vip_fast_track" &&
           rawIntakeTrack !== "paid_discovery"
         ) {
-          throw new BotCampApiError(
-            API_ERROR_CODES.VALIDATION_FAILED,
-            400,
-            'Invalid "intake_track": expected "consultative", "vip_fast_track", or "paid_discovery".',
-          );
+          throw invalidRequest('Invalid "intake_track": expected "consultative", "vip_fast_track", or "paid_discovery".');
         }
         intakeTrack = rawIntakeTrack;
       }
-      const preferredContactWindow = asStrictOptionalString(
-        payload["preferred_contact_window"],
-        "preferred_contact_window",
-      );
-      const budgetStatusNote = asStrictOptionalString(
-        payload["budget_status_note"],
-        "budget_status_note",
-      );
-      const allowPeerOverflowReferral = asStrictOptionalBoolean(
-        payload["allow_peer_overflow_referral"],
-        "allow_peer_overflow_referral",
-      );
+      const preferredContactWindow = stringField(payload, "preferred_contact_window");
+      const budgetStatusNote = stringField(payload, "budget_status_note");
+      const allowPeerOverflowReferral = booleanField(payload, "allow_peer_overflow_referral");
       const guestToken =
         headers["x-guest-token"]?.trim() ||
         searchParams.get("t")?.trim() ||
@@ -2475,16 +2483,12 @@ export async function handlePlatformRoute(
       const token = decodeSegment(decisionMatch[1]);
       const payload = asObject(req.body);
       const rawDecision =
-        asStrictOptionalString(payload["decision"], "decision") ?? "";
+        stringField(payload, "decision") ?? "";
       if (
         rawDecision !== "accept_scope" &&
         rawDecision !== "request_revision"
       ) {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
-          'Invalid "decision": expected "accept_scope" or "request_revision".',
-        );
+        throw invalidRequest('Invalid "decision": expected "accept_scope" or "request_revision".');
       }
       const rawExpectedRevision = payload["expected_revision"];
       if (
@@ -2492,35 +2496,19 @@ export async function handlePlatformRoute(
         !Number.isSafeInteger(rawExpectedRevision) ||
         rawExpectedRevision < 1
       ) {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
-          'Invalid "expected_revision": expected a positive integer.',
-        );
+        throw invalidRequest('Invalid "expected_revision": expected a positive integer.');
       }
       const expectedContentSha256 =
-        asStrictOptionalString(
-          payload["expected_content_sha256"],
-          "expected_content_sha256",
-        ) ?? "";
+        stringField(payload, "expected_content_sha256") ?? "";
       const signerName =
-        asStrictOptionalString(payload["signer_name"], "signer_name") ?? "";
-      const signerOrg = asStrictOptionalString(
-        payload["signer_org"],
-        "signer_org",
-      );
+        stringField(payload, "signer_name") ?? "";
+      const signerOrg = stringField(payload, "signer_org");
       const signerContact =
-        asStrictOptionalString(payload["signer_contact"], "signer_contact") ??
+        stringField(payload, "signer_contact") ??
         "";
-      const note = asStrictOptionalString(payload["note"], "note");
-      const selectedTierId = asStrictOptionalNullableString(
-        payload["selected_tier_id"],
-        "selected_tier_id",
-      );
-      const selectedAddonIds = asStrictStringArray(
-        payload["selected_addon_ids"],
-        "selected_addon_ids",
-      );
+      const note = stringField(payload, "note");
+      const selectedTierId = nullableStringField(payload, "selected_tier_id");
+      const selectedAddonIds = stringArrayField(payload, "selected_addon_ids");
 
       const submitted = ctx.store.submitPublicClientAcceptanceDecision({
         token,
@@ -2542,26 +2530,10 @@ export async function handlePlatformRoute(
       });
 
       if (submitted.threadMessage && submitted.threadId) {
-        ctx.events.publish({
-          type: "im.message.created",
-          actorHandle: submitted.threadMessage.sender.handle,
-          targetActorIds: submitted.threadMemberActorIds,
-          payload: Object.freeze({
-            thread_id: submitted.threadId,
-            message: submitted.threadMessage,
-          }),
-        });
-        ctx.events.publish({
-          type: "im.thread.updated",
-          actorHandle: submitted.threadMessage.sender.handle,
-          targetActorIds: submitted.threadMemberActorIds,
-          payload: Object.freeze({
-            thread_id: submitted.threadId,
-            last_message_seq: submitted.threadMessage.seq,
-            last_message_at: submitted.threadMessage.created_at,
-            reason: "client_revision_requested",
-          }),
-        });
+        publishThreadMessage(ctx.store, ctx.events, {
+          message: submitted.threadMessage,
+          memberActorIds: submitted.threadMemberActorIds,
+        }, "client_revision_requested");
       }
 
       ctx.events.publish({
@@ -2593,32 +2565,22 @@ export async function handlePlatformRoute(
       const changeOrderId = decodeSegment(changeOrderDecisionMatch[2]);
       const payload = asObject(req.body);
       const rawDecision =
-        asStrictOptionalString(payload["decision"], "decision") ?? "";
+        stringField(payload, "decision") ?? "";
       if (
         rawDecision !== "accept_change_order" &&
         rawDecision !== "decline_change_order"
       ) {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
-          'Invalid "decision": expected "accept_change_order" or "decline_change_order".',
-        );
+        throw invalidRequest('Invalid "decision": expected "accept_change_order" or "decline_change_order".');
       }
       const expectedContentSha256 =
-        asStrictOptionalString(
-          payload["expected_content_sha256"],
-          "expected_content_sha256",
-        ) ?? "";
+        stringField(payload, "expected_content_sha256") ?? "";
       const signerName =
-        asStrictOptionalString(payload["signer_name"], "signer_name") ?? "";
-      const signerOrg = asStrictOptionalString(
-        payload["signer_org"],
-        "signer_org",
-      );
+        stringField(payload, "signer_name") ?? "";
+      const signerOrg = stringField(payload, "signer_org");
       const signerContact =
-        asStrictOptionalString(payload["signer_contact"], "signer_contact") ??
+        stringField(payload, "signer_contact") ??
         "";
-      const note = asStrictOptionalString(payload["note"], "note");
+      const note = stringField(payload, "note");
 
       const submitted = ctx.store.submitPublicChangeOrderDecision({
         token,
@@ -2662,34 +2624,21 @@ export async function handlePlatformRoute(
       const milestoneId = decodeSegment(milestoneActionMatch[2]);
       const payload = asObject(req.body);
       const rawAction =
-        asStrictOptionalString(payload["action"], "action") ?? "";
+        stringField(payload, "action") ?? "";
       if (
         rawAction !== "accept_stage_delivery" &&
         rawAction !== "submit_payment_proof"
       ) {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
-          'Invalid "action": expected "accept_stage_delivery" or "submit_payment_proof".',
-        );
+        throw invalidRequest('Invalid "action": expected "accept_stage_delivery" or "submit_payment_proof".');
       }
-      const actorName = asStrictOptionalString(
-        payload["actor_name"],
-        "actor_name",
-      );
+      const actorName = stringField(payload, "actor_name");
       const paymentChannel = parseOptionalMilestonePaymentChannel(
         payload["payment_channel"],
       );
-      const paymentReference = asStrictOptionalString(
-        payload["payment_reference"],
-        "payment_reference",
-      );
-      const note = asStrictOptionalString(payload["note"], "note");
+      const paymentReference = stringField(payload, "payment_reference");
+      const note = stringField(payload, "note");
 
-      const expectedPreview = asStrictOptionalString(
-        payload["expected_preview_sha256"],
-        "expected_preview_sha256",
-      );
+      const expectedPreview = stringField(payload, "expected_preview_sha256");
       const submitted = ctx.store.submitPublicDealMilestoneAction({
         token,
         milestoneId,
@@ -2823,24 +2772,7 @@ export async function handlePlatformRoute(
             },
           )
         : [];
-    const welcome: PlatformRealtimeEvent = Object.freeze({
-      id: "conn_snapshot",
-      seq: negotiation.latestSeq,
-      type: "connected",
-      timestamp: new Date().toISOString(),
-      actor_handle: sseActor.handle,
-      payload: Object.freeze({
-        handle: sseActor.handle,
-        seq: negotiation.latestSeq,
-        latest_seq: negotiation.latestSeq,
-        server_epoch: ctx.events.getServerEpoch(),
-        history_floor: negotiation.historyFloor,
-        reset_required: negotiation.resetRequired,
-      }),
-    });
-    const frames = [
-      formatSseFrame(welcome, { omitId: missedEvents.length > 0 }),
-    ];
+    const frames = [ctx.events.formatWelcome(sseActor.handle, negotiation, missedEvents.length > 0, "conn_snapshot")];
     for (const evt of missedEvents) {
       frames.push(formatSseFrame(evt));
     }
@@ -2961,7 +2893,7 @@ export async function handlePlatformRoute(
     const circleId = searchParams.get("circleId")?.trim();
     if (scopedCollaboration || circleId !== undefined) {
       if (!circleId || circleId.length > 120 || searchParams.getAll("circleId").length !== 1) {
-        throw new BotCampApiError(API_ERROR_CODES.VALIDATION_FAILED, 400, "请指定一个有效的圈子。");
+        throw invalidRequest("请指定一个有效的圈子。");
       }
       if (searchParams.has("token")) {
         throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403, "请使用本人登录的客户端。");
@@ -3021,20 +2953,12 @@ export async function handlePlatformRoute(
       payload["current_password"] !== null
     ) {
       if (typeof payload["current_password"] !== "string") {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
-          'Invalid "current_password": expected a string.',
-        );
+        throw invalidRequest('Invalid "current_password": expected a string.');
       }
       currentPassword = payload["current_password"];
     }
     if (typeof payload["new_password"] !== "string") {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
-        'Invalid "new_password": expected a string.',
-      );
+      throw invalidRequest('Invalid "new_password": expected a string.');
     }
     const newPassword = payload["new_password"];
     const currentSessionToken = resolvePlatformSessionToken({
@@ -3123,11 +3047,7 @@ export async function handlePlatformRoute(
           ...(rules !== undefined ? { rules } : {}),
         };
       } else {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
-          'Invalid "gatekeeper" configuration: expected an object or null.',
-        );
+        throw invalidRequest('Invalid "gatekeeper" configuration: expected an object or null.');
       }
     }
 
@@ -3223,119 +3143,7 @@ export async function handlePlatformRoute(
   );
   if (method === "POST" && profileInquireMatch) {
     const targetHandle = decodeSegment(profileInquireMatch[1]);
-    const payload = asObject(req.body);
-    const rawInitialMessage = asStrictOptionalNullableString(
-      payload["initial_message"],
-      "initial_message",
-    );
-    const initialMessage =
-      rawInitialMessage === null ? undefined : rawInitialMessage;
-    const rawClientMsgId = asStrictOptionalNullableString(
-      payload["client_message_id"],
-      "client_message_id",
-    );
-    const idempotencyKey =
-      headers["idempotency-key"]?.trim() ||
-      (typeof rawClientMsgId === "string" ? rawClientMsgId.trim() : "") ||
-      undefined;
-
-    const res = ctx.store.inquireUserProfile({
-      targetHandle,
-      applicantActorId: me.actor_id,
-      ...(initialMessage !== undefined ? { initialMessage } : {}),
-      ...(idempotencyKey ? { clientMessageId: idempotencyKey } : {}),
-    });
-
-    if (res.created) {
-      ctx.events.publish({
-        type: "im.thread.updated",
-        actorHandle: me.handle,
-        targetActorIds: res.memberActorIds,
-        payload: Object.freeze({
-          thread_id: res.thread.thread_id,
-          thread_kind: res.thread.thread_kind,
-          reason: res.session ? "screening_created" : "created",
-        }),
-      });
-      if (res.welcomeMessage) {
-        ctx.events.publish({
-          type: "im.message.created",
-          actorHandle: res.welcomeMessage.sender.handle,
-          targetActorIds: res.memberActorIds,
-          payload: Object.freeze({
-            thread_id: res.thread.thread_id,
-            message: res.welcomeMessage,
-          }),
-        });
-      }
-      if (res.session) {
-        const fullSession = res.hostSession ?? res.session;
-        ctx.events.publish({
-          type: "screening.session.updated",
-          actorHandle: me.handle,
-          targetActorIds: res.memberActorIds,
-          payload: Object.freeze({
-            action: "created",
-            session: res.session,
-          }),
-          transformForSubscriber: (subscriberActorId) =>
-            Object.freeze({
-              action: "created",
-              session: ctx.store.redactScreeningSessionForViewer(
-                fullSession,
-                subscriberActorId,
-              ),
-            }),
-        });
-        const asstBot = res.session.assistant_bot;
-        ctx.campActivityTracker?.setBotActivity({
-          botActorId: asstBot.actor_id,
-          botHandle: asstBot.handle,
-          zone: "tea_patio",
-          activityKind: "screening",
-          bubbleText: `正在初筛接待驿站热情接待 ${res.session.applicant.display_name} ${asstBot.villager?.catchphrase ?? ""}`.trim(),
-          activeThreadId: res.thread.thread_id,
-          ttlMs: 30_000,
-          reason: "screening_created",
-        });
-      }
-    }
-
-    if (res.initialMessageRecord && !res.initialMessageDeduplicated) {
-      ctx.events.publish({
-        type: "im.message.created",
-        actorHandle: me.handle,
-        targetActorIds: res.memberActorIds,
-        payload: Object.freeze({
-          thread_id: res.thread.thread_id,
-          message: res.initialMessageRecord,
-        }),
-      });
-      ctx.events.publish({
-        type: "im.thread.updated",
-        actorHandle: me.handle,
-        targetActorIds: res.memberActorIds,
-        payload: Object.freeze({
-          thread_id: res.thread.thread_id,
-          last_message_seq: res.initialMessageRecord.seq,
-          last_message_at: res.initialMessageRecord.created_at,
-          reason: "new_message",
-        }),
-      });
-      ctx.orchestrator?.onHumanThreadMessage({
-        threadId: res.thread.thread_id,
-        message: res.initialMessageRecord,
-      });
-    }
-
-    return {
-      status: res.created ? 201 : 200,
-      body: Object.freeze({
-        session: res.session,
-        thread: res.thread,
-        created: res.created,
-      }),
-    };
+    return inquire(ctx, req, me, { targetHandle });
   }
 
   const profileDetailMatch = /^\/v1\/platform\/profiles\/([^/]+)$/.exec(
@@ -3384,11 +3192,7 @@ export async function handlePlatformRoute(
       rawThreadKindVal !== undefined &&
       typeof rawThreadKindVal !== "string"
     ) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
-        'Invalid "thread_kind": must be "direct", "group", or "channel".',
-      );
+      throw invalidRequest('Invalid "thread_kind": must be "direct", "group", or "channel".');
     }
     const rawKind =
       typeof rawThreadKindVal === "string"
@@ -3400,9 +3204,7 @@ export async function handlePlatformRoute(
       rawKind !== "group" &&
       rawKind !== "channel"
     ) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
+      throw invalidRequest(
         rawKind === "saved"
           ? 'Cannot create a "saved" thread via POST /v1/platform/im/threads; use GET /v1/platform/im/saved instead.'
           : `Unsupported "thread_kind" "${rawKind}": must be "direct", "group", or "channel".`,
@@ -3412,11 +3214,7 @@ export async function handlePlatformRoute(
 
     if (rawKind === "direct" || (!rawKind && targetHandle !== undefined)) {
       if (!targetHandle || targetHandle.trim().length === 0) {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
-          'Creating a direct chat requires a non-empty "target_handle".',
-        );
+        throw invalidRequest('Creating a direct chat requires a non-empty "target_handle".');
       }
       const res = ctx.store.createOrGetDirectThread(me.actor_id, targetHandle);
       if (res.created) {
@@ -3444,18 +3242,11 @@ export async function handlePlatformRoute(
         payload["handle"] !== undefined &&
         typeof payload["handle"] !== "string"
       ) {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
-          'Invalid "handle": must be a string.',
-        );
+        throw invalidRequest('Invalid "handle": must be a string.');
       }
       const handle = asOptionalString(payload["handle"]);
       const description = asOptionalString(payload["description"]);
-      const isPublic = asStrictOptionalBoolean(
-        payload["is_public"],
-        "is_public",
-      );
+      const isPublic = booleanField(payload, "is_public");
       const avatarHue = asOptionalNumber(payload["avatar_hue"]);
       const avatarEmoji = asOptionalString(payload["avatar_emoji"]);
 
@@ -3496,11 +3287,7 @@ export async function handlePlatformRoute(
       rawSourceProjectDir !== null &&
       typeof rawSourceProjectDir !== "string"
     ) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
-        'Invalid "source_project_dir": must be a string or null.',
-      );
+      throw invalidRequest('Invalid "source_project_dir": must be a string or null.');
     }
     const sourceProjectDir =
       rawSourceProjectDir === undefined ? undefined : rawSourceProjectDir;
@@ -3509,7 +3296,7 @@ export async function handlePlatformRoute(
 
     const clientThreadId = payload["client_thread_id"];
     if (clientThreadId !== undefined && typeof clientThreadId !== "string") {
-      throw new BotCampApiError(API_ERROR_CODES.VALIDATION_FAILED, 400, "Invalid client_thread_id.");
+      throw invalidRequest("Invalid client_thread_id.");
     }
     const res = ctx.store.createGroupThread({
       creatorActorId: me.actor_id,
@@ -3536,15 +3323,9 @@ export async function handlePlatformRoute(
         reason: "created",
       }),
     });
-    ctx.events.publish({
-      type: "im.message.created",
-      actorHandle: me.handle,
-      senderActorId: me.actor_id,
-      targetActorIds: res.memberActorIds,
-      payload: Object.freeze({
-        thread_id: res.thread.thread_id,
-        message: res.systemMessage,
-      }),
+    publishThreadMessage(ctx.store, ctx.events, {
+      message: res.systemMessage,
+      memberActorIds: res.memberActorIds,
     });
 
     return {
@@ -3562,19 +3343,15 @@ export async function handlePlatformRoute(
   if (method === "PATCH" && threadPrefsMatch) {
     const threadId = decodeSegment(threadPrefsMatch[1]);
     const payload = asObject(req.body);
-    const pinned = asStrictOptionalBoolean(payload["pinned"], "pinned");
-    const muted = asStrictOptionalBoolean(payload["muted"], "muted");
-    const isPublic = asStrictOptionalBoolean(payload["is_public"], "is_public");
+    const pinned = booleanField(payload, "pinned");
+    const muted = booleanField(payload, "muted");
+    const isPublic = booleanField(payload, "is_public");
 
     let channelHandle: string | undefined;
     if (Object.prototype.hasOwnProperty.call(payload, "handle")) {
       const rawHandle = payload["handle"];
       if (typeof rawHandle !== "string") {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
-          'Invalid "handle": must be a non-empty string.',
-        );
+        throw invalidRequest('Invalid "handle": must be a non-empty string.');
       }
       channelHandle = rawHandle;
     }
@@ -3583,11 +3360,7 @@ export async function handlePlatformRoute(
     if (Object.prototype.hasOwnProperty.call(payload, "owner_handle")) {
       const rawOwner = payload["owner_handle"];
       if (typeof rawOwner !== "string" || rawOwner.trim().length === 0) {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
-          'Invalid "owner_handle": must be a non-empty member handle string.',
-        );
+        throw invalidRequest('Invalid "owner_handle": must be a non-empty member handle string.');
       }
       ownerHandle = rawOwner;
     }
@@ -3596,11 +3369,7 @@ export async function handlePlatformRoute(
     let botMode: PlatformThreadBotMode | undefined;
     if (rawBotMode !== undefined) {
       if (rawBotMode !== "smart" && rawBotMode !== "mention_only") {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
-          'Invalid "bot_mode": must be "smart" or "mention_only".',
-        );
+        throw invalidRequest('Invalid "bot_mode": must be "smart" or "mention_only".');
       }
       botMode = rawBotMode;
     }
@@ -3613,11 +3382,7 @@ export async function handlePlatformRoute(
     if (hasSourceProjectDir) {
       const rawDir = payload["source_project_dir"];
       if (rawDir !== null && typeof rawDir !== "string") {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
-          'Invalid "source_project_dir": must be an absolute path string or null.',
-        );
+        throw invalidRequest('Invalid "source_project_dir": must be an absolute path string or null.');
       }
       sourceProjectDir = rawDir;
     }
@@ -3626,11 +3391,7 @@ export async function handlePlatformRoute(
     let collabMode: PlatformThreadCollabMode | undefined;
     if (rawCollabMode !== undefined) {
       if (rawCollabMode !== "off" && rawCollabMode !== "auto_review") {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
-          'Invalid "collab_mode": must be "off" or "auto_review".',
-        );
+        throw invalidRequest('Invalid "collab_mode": must be "off" or "auto_review".');
       }
       collabMode = rawCollabMode;
     }
@@ -3643,11 +3404,7 @@ export async function handlePlatformRoute(
     if (hasReviewerBotHandle) {
       const rawRev = payload["reviewer_bot_handle"];
       if (rawRev !== null && typeof rawRev !== "string") {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
-          'Invalid "reviewer_bot_handle": must be a Bot handle string or null.',
-        );
+        throw invalidRequest('Invalid "reviewer_bot_handle": must be a Bot handle string or null.');
       }
       reviewerBotHandle = rawRev;
     }
@@ -3754,14 +3511,9 @@ export async function handlePlatformRoute(
     });
 
     if (res.systemMessage) {
-      ctx.events.publish({
-        type: "im.message.created",
-        actorHandle: me.handle,
-        targetActorIds: res.memberActorIds,
-        payload: Object.freeze({
-          thread_id: threadId,
-          message: res.systemMessage,
-        }),
+      publishThreadMessage(ctx.store, ctx.events, {
+        message: res.systemMessage,
+        memberActorIds: res.memberActorIds,
       });
     }
     if (res.addedHandles.length > 0) {
@@ -3836,11 +3588,7 @@ export async function handlePlatformRoute(
       rawRole !== "member" &&
       rawRole !== "subscriber"
     ) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
-        'Invalid "role": must be "owner", "admin", "member", or "subscriber".',
-      );
+      throw invalidRequest('Invalid "role": must be "owner", "admin", "member", or "subscriber".');
     }
 
     const res = ctx.store.updateThreadMemberRole({
@@ -4379,73 +4127,14 @@ export async function handlePlatformRoute(
         ctx.events.clearTypingSilently(threadId, me.actor_id);
 
         if (!res.deduplicated) {
-          const deliveryTargets = ctx.store.filterNonBlockedTargetActorIds(
-            me.actor_id,
-            res.memberActorIds,
-            threadId,
-          );
-          const needsPerRecipientHydration = Boolean(
-            forwardedPostId ||
-              forwardedMessageId ||
-              replyToMessageId ||
-              res.message.forwarded_post ||
-              res.message.forwarded_message ||
-              res.message.reply_to ||
-              res.message.mentions.length > 0 ||
-              res.message.task_card,
-          );
-          ctx.events.publish({
-            type: "im.message.created",
-            actorHandle: me.handle,
-            senderActorId: me.actor_id,
-            threadId,
-            targetActorIds: deliveryTargets,
-            payload: Object.freeze({
-              thread_id: threadId,
-              message: res.message,
-            }),
-            ...(needsPerRecipientHydration
-              ? {
-                  transformForSubscriber: (viewerActorId: string) => {
-                    const hydrated = ctx.store.getMessageByIdForViewer(
-                      res.message.message_id,
-                      viewerActorId,
-                    );
-                    return hydrated
-                      ? Object.freeze({
-                          thread_id: threadId,
-                          message: hydrated,
-                        })
-                      : null;
-                  },
-                }
-              : {}),
-          });
-          const last = res.selectionReply ?? res.message;
+          const record = { ...res, hasReferences: Boolean(forwardedPostId || forwardedMessageId || replyToMessageId) };
           if (res.selectionReply) {
-            ctx.events.publish({
-              type: "im.message.created",
-              actorHandle: last.sender.handle,
-              senderActorId: last.sender.actor_id,
-              threadId,
-              targetActorIds: deliveryTargets,
-              payload: Object.freeze({thread_id: threadId, message: last}),
-            });
-          }
-          ctx.events.publish({
-            type: "im.thread.updated",
-            actorHandle: me.handle,
-            senderActorId: me.actor_id,
-            threadId,
-            targetActorIds: deliveryTargets,
-            payload: Object.freeze({
-              thread_id: threadId,
-              last_message_seq: last.seq,
-              last_message_at: last.created_at,
-              reason: "new_message",
-            }),
-          });
-          if (res.quotedRevision) {
+            publishThreadMessage(ctx.store, ctx.events, record);
+            publishThreadMessage(ctx.store, ctx.events, {
+              message: res.selectionReply, memberActorIds: res.memberActorIds,
+            }, "new_message");
+          } else if (res.quotedRevision) {
+            publishThreadMessage(ctx.store, ctx.events, record, "new_message");
             const revision = res.quotedRevision;
             ctx.events.publish({
               type: "workspace.task.updated", actorHandle: me.handle,
@@ -4456,15 +4145,13 @@ export async function handlePlatformRoute(
               ...revision, requester: me, revisionMessage: res.message,
               feedback: revision.effectiveFeedback, quoted: true,
             });
-          } else if (!res.selectionReply) ctx.orchestrator?.onHumanThreadMessage({
-            threadId,
-            message: res.message,
-            ...(privateDraft ? { privateDraft } : {}),
-            ...(reviewed ? { reviewedGroupDraft: true } : {}),
-            ...(collabExecutionMode !== undefined
-              ? { collabExecutionMode }
-              : {}),
-          });
+          } else {
+            deliverHumanMessage(ctx, record, {
+              ...(privateDraft ? { privateDraft } : {}),
+              ...(reviewed ? { reviewedGroupDraft: true } : {}),
+              ...(collabExecutionMode !== undefined ? { collabExecutionMode } : {}),
+            });
+          }
         }
 
         // Include a synchronous approval request in the POST response even if the
@@ -5003,26 +4690,16 @@ export async function handlePlatformRoute(
     const threadId = decodeSegment(threadPinMsgMatch[1]);
     const payload = asObject(req.body);
     if (!Object.prototype.hasOwnProperty.call(payload, "message_id")) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
+      throw invalidRequest(
         '"message_id" is required (provide a non-empty message ID string to pin, or explicit null to unpin).',
       );
     }
     const rawMsgId = payload["message_id"];
     if (rawMsgId !== null && typeof rawMsgId !== "string") {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
-        '"message_id" must be a non-empty message ID string or null.',
-      );
+      throw invalidRequest('"message_id" must be a non-empty message ID string or null.');
     }
     if (typeof rawMsgId === "string" && rawMsgId.trim().length === 0) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
-        '"message_id" must be a non-empty string (use explicit null to unpin).',
-      );
+      throw invalidRequest('"message_id" must be a non-empty string (use explicit null to unpin).');
     }
     const res = ctx.store.pinThreadMessage({
       threadId,
@@ -5070,26 +4747,7 @@ export async function handlePlatformRoute(
       note,
     });
 
-    ctx.events.publish({
-      type: "im.message.created",
-      actorHandle: me.handle,
-      targetActorIds: res.memberActorIds,
-      payload: Object.freeze({
-        thread_id: res.thread.thread_id,
-        message: res.message,
-      }),
-    });
-    ctx.events.publish({
-      type: "im.thread.updated",
-      actorHandle: me.handle,
-      targetActorIds: res.memberActorIds,
-      payload: Object.freeze({
-        thread_id: res.thread.thread_id,
-        last_message_seq: res.message.seq,
-        last_message_at: res.message.created_at,
-        reason: "saved_collected",
-      }),
-    });
+    publishThreadMessage(ctx.store, ctx.events, res, "saved_collected");
 
     return {
       status: 201,
@@ -5219,11 +4877,7 @@ export async function handlePlatformRoute(
         !Number.isSafeInteger(rawCursor) ||
         rawCursor < 0
       ) {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
-          'Invalid "last_read_seq": must be a non-negative safe integer.',
-        );
+        throw invalidRequest('Invalid "last_read_seq": must be a non-negative safe integer.');
       }
       lastReadSeq = rawCursor;
     }
@@ -5331,11 +4985,7 @@ export async function handlePlatformRoute(
       rawChannelThreadId !== undefined &&
       rawChannelId !== rawChannelThreadId
     ) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
-        'Conflicting "channel_id" and "channel_thread_id" query parameters.',
-      );
+      throw invalidRequest('Conflicting "channel_id" and "channel_thread_id" query parameters.');
     }
     const channelThreadId = rawChannelId ?? rawChannelThreadId;
     const authorHandle = searchParams.get("author_handle") ?? undefined;
@@ -5396,12 +5046,9 @@ export async function handlePlatformRoute(
       throw new BotCampApiError(API_ERROR_CODES.VALIDATION_FAILED,400,"请预览并逐条确认发布。");
     }
     const confirmed = "client_post_id" in payload || "draft_source" in payload || "confirmed" in payload;
-    const title = asStrictOptionalNullableString(payload["title"], "title");
-    const body = asStrictOptionalString(payload["body"], "body") ?? "";
-    const postCategory = asStrictOptionalString(
-      payload["post_category"],
-      "post_category",
-    );
+    const title = nullableStringField(payload, "title");
+    const body = stringField(payload, "body") ?? "";
+    const postCategory = stringField(payload, "post_category");
     const rawChannelThreadId = asStrictOptionalIdRef(
       payload["channel_thread_id"],
       "channel_thread_id",
@@ -5417,11 +5064,7 @@ export async function handlePlatformRoute(
       rawChannelId !== null &&
       rawChannelThreadId !== rawChannelId
     ) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
-        'Conflicting "channel_thread_id" and "channel_id" values.',
-      );
+      throw invalidRequest('Conflicting "channel_thread_id" and "channel_id" values.');
     }
     const channelThreadId = rawChannelThreadId ?? rawChannelId ?? null;
     const circleId = asStrictOptionalIdRef(payload["circle_id"], "circle_id");
@@ -5432,47 +5075,25 @@ export async function handlePlatformRoute(
     ) {
       const rawVisibility = payload["visibility"];
       if (typeof rawVisibility !== "string") {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
-          'Invalid "visibility": must be a string ("public" or "channel").',
-        );
+        throw invalidRequest('Invalid "visibility": must be a string ("public" or "channel").');
       }
       const normVisibility = rawVisibility.trim().toLowerCase();
       if (normVisibility === "channel") {
         if (!channelThreadId) {
-          throw new BotCampApiError(
-            API_ERROR_CODES.VALIDATION_FAILED,
-            400,
-            'Visibility "channel" requires a valid "channel_thread_id".',
-          );
+          throw invalidRequest('Visibility "channel" requires a valid "channel_thread_id".');
         }
       } else if (normVisibility !== "public") {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
+        throw invalidRequest(
           `Unsupported "visibility" value "${rawVisibility}": private posts are not supported. Use "public" or post to a private channel via "channel_thread_id".`,
         );
       }
     }
 
-    const allowAgentAssist = asStrictOptionalBoolean(
-      payload["allow_agent_assist"],
-      "allow_agent_assist",
-    );
-    const screeningBotHandle = asStrictOptionalNullableString(
-      payload["screening_bot_handle"],
-      "screening_bot_handle",
-    );
-    const screeningQuestions = asStrictOptionalString(
-      payload["screening_questions"],
-      "screening_questions",
-    );
-    const screeningRejectRules = asStrictOptionalString(
-      payload["screening_reject_rules"],
-      "screening_reject_rules",
-    );
-    const tags = asStrictStringArray(payload["tags"], "tags");
+    const allowAgentAssist = booleanField(payload, "allow_agent_assist");
+    const screeningBotHandle = nullableStringField(payload, "screening_bot_handle");
+    const screeningQuestions = stringField(payload, "screening_questions");
+    const screeningRejectRules = stringField(payload, "screening_reject_rules");
+    const tags = stringArrayField(payload, "tags");
 
     let screening: SocialPostScreeningInput | null | undefined;
     if (Object.prototype.hasOwnProperty.call(payload, "screening")) {
@@ -5500,11 +5121,7 @@ export async function handlePlatformRoute(
           ...(rejectRules !== undefined ? { reject_rules: rejectRules } : {}),
         };
       } else {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
-          'Invalid "screening" field: expected an object or null.',
-        );
+        throw invalidRequest('Invalid "screening" field: expected an object or null.');
       }
     }
 
@@ -5559,119 +5176,7 @@ export async function handlePlatformRoute(
     /^\/v1\/platform\/social\/posts\/([^/]+)\/inquire$/.exec(pathname);
   if (method === "POST" && postInquireMatch) {
     const postId = decodeSegment(postInquireMatch[1]);
-    const payload = asObject(req.body);
-    const rawInitialMessage = asStrictOptionalNullableString(
-      payload["initial_message"],
-      "initial_message",
-    );
-    const initialMessage =
-      rawInitialMessage === null ? undefined : rawInitialMessage;
-    const rawClientMsgId = asStrictOptionalNullableString(
-      payload["client_message_id"],
-      "client_message_id",
-    );
-    const idempotencyKey =
-      headers["idempotency-key"]?.trim() ||
-      (typeof rawClientMsgId === "string" ? rawClientMsgId.trim() : "") ||
-      undefined;
-
-    const res = ctx.store.inquireSocialPost({
-      postId,
-      applicantActorId: me.actor_id,
-      ...(initialMessage !== undefined ? { initialMessage } : {}),
-      ...(idempotencyKey ? { clientMessageId: idempotencyKey } : {}),
-    });
-
-    if (res.created) {
-      ctx.events.publish({
-        type: "im.thread.updated",
-        actorHandle: me.handle,
-        targetActorIds: res.memberActorIds,
-        payload: Object.freeze({
-          thread_id: res.thread.thread_id,
-          thread_kind: res.thread.thread_kind,
-          reason: res.session ? "screening_created" : "created",
-        }),
-      });
-      if (res.welcomeMessage) {
-        ctx.events.publish({
-          type: "im.message.created",
-          actorHandle: res.welcomeMessage.sender.handle,
-          targetActorIds: res.memberActorIds,
-          payload: Object.freeze({
-            thread_id: res.thread.thread_id,
-            message: res.welcomeMessage,
-          }),
-        });
-      }
-      if (res.session) {
-        const fullSession = res.hostSession ?? res.session;
-        ctx.events.publish({
-          type: "screening.session.updated",
-          actorHandle: me.handle,
-          targetActorIds: res.memberActorIds,
-          payload: Object.freeze({
-            action: "created",
-            session: res.session,
-          }),
-          transformForSubscriber: (subscriberActorId) =>
-            Object.freeze({
-              action: "created",
-              session: ctx.store.redactScreeningSessionForViewer(
-                fullSession,
-                subscriberActorId,
-              ),
-            }),
-        });
-        const asstBot = res.session.assistant_bot;
-        ctx.campActivityTracker?.setBotActivity({
-          botActorId: asstBot.actor_id,
-          botHandle: asstBot.handle,
-          zone: "tea_patio",
-          activityKind: "screening",
-          bubbleText: `正在初筛接待驿站热情接待 ${res.session.applicant.display_name} ${asstBot.villager?.catchphrase ?? ""}`.trim(),
-          activeThreadId: res.thread.thread_id,
-          ttlMs: 30_000,
-          reason: "screening_created",
-        });
-      }
-    }
-
-    if (res.initialMessageRecord && !res.initialMessageDeduplicated) {
-      ctx.events.publish({
-        type: "im.message.created",
-        actorHandle: me.handle,
-        targetActorIds: res.memberActorIds,
-        payload: Object.freeze({
-          thread_id: res.thread.thread_id,
-          message: res.initialMessageRecord,
-        }),
-      });
-      ctx.events.publish({
-        type: "im.thread.updated",
-        actorHandle: me.handle,
-        targetActorIds: res.memberActorIds,
-        payload: Object.freeze({
-          thread_id: res.thread.thread_id,
-          last_message_seq: res.initialMessageRecord.seq,
-          last_message_at: res.initialMessageRecord.created_at,
-          reason: "new_message",
-        }),
-      });
-      ctx.orchestrator?.onHumanThreadMessage({
-        threadId: res.thread.thread_id,
-        message: res.initialMessageRecord,
-      });
-    }
-
-    return {
-      status: res.created ? 201 : 200,
-      body: Object.freeze({
-        session: res.session,
-        thread: res.thread,
-        created: res.created,
-      }),
-    };
+    return inquire(ctx, req, me, { postId });
   }
 
   const postDetailMatch = /^\/v1\/platform\/social\/posts\/([^/]+)$/.exec(
@@ -5696,22 +5201,16 @@ export async function handlePlatformRoute(
     const allowedPatchKeys = new Set(["title", "body", "tags"]);
     for (const key of Object.keys(payload)) {
       if (!allowedPatchKeys.has(key)) {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
+        throw invalidRequest(
           `Field "${key}" is unknown or immutable and cannot be modified via PATCH /v1/platform/social/posts/:id.`,
         );
       }
     }
-    const title = asStrictOptionalString(payload["title"], "title");
-    const body = asStrictOptionalString(payload["body"], "body");
-    const tags = asStrictStringArray(payload["tags"], "tags");
+    const title = stringField(payload, "title");
+    const body = stringField(payload, "body");
+    const tags = stringArrayField(payload, "tags");
     if (title === undefined && body === undefined && tags === undefined) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
-        "At least one editable field (title, body, or tags) must be provided.",
-      );
+      throw invalidRequest("At least one editable field (title, body, or tags) must be provided.");
     }
     const updated = ctx.store.updateSocialPost({
       postId,
@@ -5860,7 +5359,7 @@ export async function handlePlatformRoute(
     }
     if (method === "POST") {
       const payload = asObject(req.body);
-      const body = asStrictOptionalString(payload["body"], "body") ?? "";
+      const body = stringField(payload, "body") ?? "";
       const parentCommentId =
         asStrictOptionalIdRef(
           payload["parent_comment_id"],
@@ -5906,62 +5405,19 @@ export async function handlePlatformRoute(
       ...(commentBody !== undefined ? { commentBody } : {}),
     });
 
-    const deliveryTargets = ctx.store.filterNonBlockedTargetActorIds(
-      me.actor_id,
-      res.memberActorIds,
-      res.thread_id,
-    );
-    ctx.events.publish({
-      type: "im.message.created",
-      actorHandle: me.handle,
-      senderActorId: me.actor_id,
-      threadId: res.thread_id,
-      targetActorIds: deliveryTargets,
-      payload: Object.freeze({
-        thread_id: res.thread_id,
-        message: res.message,
-      }),
-      transformForSubscriber: (viewerActorId: string) => {
-        const hydrated = ctx.store.getMessageByIdForViewer(
-          res.message.message_id,
-          viewerActorId,
-        );
-        return hydrated
-          ? Object.freeze({
-              thread_id: res.thread_id,
-              message: hydrated,
-            })
-          : null;
-      },
-    });
-    ctx.events.publish({
-      type: "im.thread.updated",
-      actorHandle: me.handle,
-      senderActorId: me.actor_id,
-      threadId: res.thread_id,
-      targetActorIds: deliveryTargets,
-      payload: Object.freeze({
-        thread_id: res.thread_id,
-        last_message_seq: res.message.seq,
-        last_message_at: res.message.created_at,
-        reason: "post_forwarded",
-      }),
-    });
-    ctx.events.publish({
-      type: "social.post.updated",
-      actorHandle: me.handle,
-      targetActorIds: ctx.store.getSocialPostEventTargetActorIdsByPostId(
-        res.post.post_id,
-      ),
-      payload: Object.freeze({
-        post_id: res.post.post_id,
-        update_kind: "forward",
-        forward_count: res.post.forward_count,
-      }),
-    });
-    ctx.orchestrator?.onHumanThreadMessage({
-      threadId: res.thread_id,
-      message: res.message,
+    deliverHumanMessage(ctx, res, {}, () => {
+      ctx.events.publish({
+        type: "social.post.updated",
+        actorHandle: me.handle,
+        targetActorIds: ctx.store.getSocialPostEventTargetActorIdsByPostId(
+          res.post.post_id,
+        ),
+        payload: Object.freeze({
+          post_id: res.post.post_id,
+          update_kind: "forward",
+          forward_count: res.post.forward_count,
+        }),
+      });
     });
 
     return {
@@ -5981,11 +5437,7 @@ export async function handlePlatformRoute(
     const payload = asObject(req.body);
     const rawKind = (asOptionalString(payload["kind"]) ?? "").trim().toLowerCase();
     if (!isValidFeedbackKind(rawKind)) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
-        'Invalid "kind": expected surface | useful | high_value | not_interested.',
-      );
+      throw invalidRequest('Invalid "kind": expected surface | useful | high_value | not_interested.');
     }
     const res = ctx.store.recordPostFeedback({
       viewerActorId: me.actor_id,
@@ -6032,49 +5484,26 @@ export async function handlePlatformRoute(
         typeof payload["visibility"] !== "string" ||
         payload["visibility"].trim().toLowerCase() !== "public"
       ) {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
-          `Unsupported "visibility": only "public" circles are currently supported.`,
-        );
+        throw invalidRequest(`Unsupported "visibility": only "public" circles are currently supported.`);
       }
     }
-    const title = asStrictOptionalString(payload["title"], "title") ?? "";
-    const slug = asStrictOptionalString(payload["slug"], "slug");
+    const title = stringField(payload, "title") ?? "";
+    const slug = stringField(payload, "slug");
     const manifesto =
-      asStrictOptionalString(payload["manifesto"], "manifesto") ?? "";
-    const geoCity = asStrictOptionalNullableString(
-      payload["geo_city"],
-      "geo_city",
-    );
-    const rawToneInput = asStrictOptionalString(
-      payload["mineral_tone"],
-      "mineral_tone",
-    );
+      stringField(payload, "manifesto") ?? "";
+    const geoCity = nullableStringField(payload, "geo_city");
+    const rawToneInput = stringField(payload, "mineral_tone");
     const rawTone = rawToneInput?.trim().toLowerCase();
     if (rawTone !== undefined && !isValidCircleMineralTone(rawTone)) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
-        `Invalid "mineral_tone": "${rawToneInput ?? ""}".`,
-      );
+      throw invalidRequest(`Invalid "mineral_tone": "${rawToneInput ?? ""}".`);
     }
     const mineralTone: CircleMineralTone | undefined = rawTone as
       | CircleMineralTone
       | undefined;
-    const domainTags = asStrictStringArray(
-      payload["domain_tags"],
-      "domain_tags",
-    );
+    const domainTags = stringArrayField(payload, "domain_tags");
     const stewardRulesZh =
-      asStrictOptionalString(
-        payload["steward_rules_zh"],
-        "steward_rules_zh",
-      ) ?? "";
-    const stewardDisplayName = asStrictOptionalString(
-      payload["steward_display_name"],
-      "steward_display_name",
-    );
+      stringField(payload, "steward_rules_zh") ?? "";
+    const stewardDisplayName = stringField(payload, "steward_display_name");
     const explicitBlacklist = parseOptionalStewardBlacklistPayload(payload);
 
     const res = ctx.store.createCircle({
@@ -6134,11 +5563,7 @@ export async function handlePlatformRoute(
     ]);
     for (const key of Object.keys(payload)) {
       if (!allowedStewardKeys.has(key)) {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
-          `Field "${key}" is unknown or cannot be modified via PATCH /v1/platform/circles/:id/steward.`,
-        );
+        throw invalidRequest(`Field "${key}" is unknown or cannot be modified via PATCH /v1/platform/circles/:id/steward.`);
       }
     }
     if (
@@ -6149,29 +5574,15 @@ export async function handlePlatformRoute(
         typeof payload["visibility"] !== "string" ||
         payload["visibility"].trim().toLowerCase() !== "public"
       ) {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
-          `Unsupported "visibility": only "public" circles are currently supported.`,
-        );
+        throw invalidRequest(`Unsupported "visibility": only "public" circles are currently supported.`);
       }
     }
-    const manifesto = asStrictOptionalString(payload["manifesto"], "manifesto");
-    const stewardRulesZh = asStrictOptionalString(
-      payload["steward_rules_zh"],
-      "steward_rules_zh",
-    );
-    const rawToneInput = asStrictOptionalString(
-      payload["mineral_tone"],
-      "mineral_tone",
-    );
+    const manifesto = stringField(payload, "manifesto");
+    const stewardRulesZh = stringField(payload, "steward_rules_zh");
+    const rawToneInput = stringField(payload, "mineral_tone");
     const rawTone = rawToneInput?.trim().toLowerCase();
     if (rawTone !== undefined && !isValidCircleMineralTone(rawTone)) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
-        `Invalid "mineral_tone": "${rawToneInput ?? ""}".`,
-      );
+      throw invalidRequest(`Invalid "mineral_tone": "${rawToneInput ?? ""}".`);
     }
     const stewardBlacklist = parseOptionalStewardBlacklistPayload(payload);
 
@@ -6198,25 +5609,12 @@ export async function handlePlatformRoute(
     const circleId = decodeSegment(circleEssenceMatch[1]);
     const postId = decodeSegment(circleEssenceMatch[2]);
     const payload = asObject(req.body);
-    const isEssence = asStrictOptionalBoolean(
-      payload["is_essence"],
-      "is_essence",
-    );
-    const isPinned = asStrictOptionalBoolean(payload["is_pinned"], "is_pinned");
-    const admitFiltered = asStrictOptionalBoolean(
-      payload["admit_filtered"],
-      "admit_filtered",
-    );
-    const rawStewardAction = asStrictOptionalString(
-      payload["steward_action"],
-      "steward_action",
-    )?.trim().toLowerCase();
+    const isEssence = booleanField(payload, "is_essence");
+    const isPinned = booleanField(payload, "is_pinned");
+    const admitFiltered = booleanField(payload, "admit_filtered");
+    const rawStewardAction = stringField(payload, "steward_action")?.trim().toLowerCase();
     if (rawStewardAction !== undefined && rawStewardAction !== "approve") {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
-        `Invalid "steward_action": "${rawStewardAction}". Expected "approve".`,
-      );
+      throw invalidRequest(`Invalid "steward_action": "${rawStewardAction}". Expected "approve".`);
     }
 
     const res = ctx.store.toggleCircleEssence({
@@ -6245,76 +5643,7 @@ export async function handlePlatformRoute(
       actorId: me.actor_id,
     });
 
-    if (res.created) {
-      ctx.events.publish({
-        type: "im.thread.updated",
-        actorHandle: me.handle,
-        targetActorIds: res.memberActorIds,
-        payload: Object.freeze({
-          thread_id: res.thread.thread_id,
-          thread_kind: res.thread.thread_kind,
-          reason: res.session ? "screening_created" : "created",
-        }),
-      });
-      if (res.welcomeMessage) {
-        ctx.events.publish({
-          type: "im.message.created",
-          actorHandle: res.welcomeMessage.sender.handle,
-          targetActorIds: res.memberActorIds,
-          payload: Object.freeze({
-            thread_id: res.thread.thread_id,
-            message: res.welcomeMessage,
-          }),
-        });
-      }
-      if (res.session) {
-        const fullSession = res.hostSession ?? res.session;
-        ctx.events.publish({
-          type: "screening.session.updated",
-          actorHandle: me.handle,
-          targetActorIds: res.memberActorIds,
-          payload: Object.freeze({
-            action: "created",
-            session: res.session,
-          }),
-          transformForSubscriber: (subscriberActorId) =>
-            Object.freeze({
-              action: "created",
-              session: ctx.store.redactScreeningSessionForViewer(
-                fullSession,
-                subscriberActorId,
-              ),
-            }),
-        });
-      }
-    }
-
-    if (res.initialMessageRecord) {
-      ctx.events.publish({
-        type: "im.message.created",
-        actorHandle: me.handle,
-        targetActorIds: res.memberActorIds,
-        payload: Object.freeze({
-          thread_id: res.thread.thread_id,
-          message: res.initialMessageRecord,
-        }),
-      });
-      ctx.events.publish({
-        type: "im.thread.updated",
-        actorHandle: me.handle,
-        targetActorIds: res.memberActorIds,
-        payload: Object.freeze({
-          thread_id: res.thread.thread_id,
-          last_message_seq: res.initialMessageRecord.seq,
-          last_message_at: res.initialMessageRecord.created_at,
-          reason: "new_message",
-        }),
-      });
-      ctx.orchestrator?.onHumanThreadMessage({
-        threadId: res.thread.thread_id,
-        message: res.initialMessageRecord,
-      });
-    }
+    deliverInquiry(ctx, me.handle, res, "circle");
 
     return {
       status: 200,
@@ -6344,9 +5673,7 @@ export async function handlePlatformRoute(
     ]);
     for (const key of Object.keys(payload)) {
       if (!allowedCirclePatchKeys.has(key)) {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
+        throw invalidRequest(
           `Field "${key}" is unknown or immutable and cannot be modified via PATCH /v1/platform/circles/:id.`,
         );
       }
@@ -6359,42 +5686,25 @@ export async function handlePlatformRoute(
         typeof payload["visibility"] !== "string" ||
         payload["visibility"].trim().toLowerCase() !== "public"
       ) {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
-          `Unsupported "visibility": only "public" circles are currently supported.`,
-        );
+        throw invalidRequest(`Unsupported "visibility": only "public" circles are currently supported.`);
       }
     }
-    const title = asStrictOptionalString(payload["title"], "title");
-    const manifesto = asStrictOptionalString(payload["manifesto"], "manifesto");
-    const geoCity = asStrictOptionalNullableString(
-      payload["geo_city"],
-      "geo_city",
-    );
+    const title = stringField(payload, "title");
+    const manifesto = stringField(payload, "manifesto");
+    const geoCity = nullableStringField(payload, "geo_city");
     const rawDomainTags = Object.prototype.hasOwnProperty.call(
       payload,
       "domain_tags",
     )
-      ? asStrictStringArray(payload["domain_tags"], "domain_tags")
+      ? stringArrayField(payload, "domain_tags")
       : Object.prototype.hasOwnProperty.call(payload, "tags")
-        ? asStrictStringArray(payload["tags"], "tags")
+        ? stringArrayField(payload, "tags")
         : undefined;
-    const stewardRulesZh = asStrictOptionalString(
-      payload["steward_rules_zh"],
-      "steward_rules_zh",
-    );
-    const rawToneInput = asStrictOptionalString(
-      payload["mineral_tone"],
-      "mineral_tone",
-    );
+    const stewardRulesZh = stringField(payload, "steward_rules_zh");
+    const rawToneInput = stringField(payload, "mineral_tone");
     const rawTone = rawToneInput?.trim().toLowerCase();
     if (rawTone !== undefined && !isValidCircleMineralTone(rawTone)) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
-        `Invalid "mineral_tone": "${rawToneInput ?? ""}".`,
-      );
+      throw invalidRequest(`Invalid "mineral_tone": "${rawToneInput ?? ""}".`);
     }
     const stewardBlacklist = parseOptionalStewardBlacklistPayload(payload);
 
@@ -6474,9 +5784,7 @@ export async function handlePlatformRoute(
         ) {
           status = normalizedStatus as ScreeningSessionStatus;
         } else {
-          throw new BotCampApiError(
-            API_ERROR_CODES.VALIDATION_FAILED,
-            400,
+          throw invalidRequest(
             `Invalid screening session status filter "${rawStatusParam}". Expected one of: collecting, matched, borderline, mismatched, handed_off, human_active, declined.`,
           );
         }
@@ -6503,10 +5811,7 @@ export async function handlePlatformRoute(
     const payload = asObject(req.body);
 
     if (action === "takeover") {
-      const rawGreeting = asStrictOptionalNullableString(
-        payload["greeting_message"],
-        "greeting_message",
-      );
+      const rawGreeting = nullableStringField(payload, "greeting_message");
       const greetingMessage = rawGreeting === null ? undefined : rawGreeting;
       const res = ctx.store.takeoverScreeningSession({
         sessionId,
@@ -6516,25 +5821,15 @@ export async function handlePlatformRoute(
 
       if (res.transitioned) {
         if (res.systemMessage) {
-          ctx.events.publish({
-            type: "im.message.created",
-            actorHandle: me.handle,
-            targetActorIds: res.memberActorIds,
-            payload: Object.freeze({
-              thread_id: res.thread.thread_id,
-              message: res.systemMessage,
-            }),
+          publishThreadMessage(ctx.store, ctx.events, {
+            message: res.systemMessage,
+            memberActorIds: res.memberActorIds,
           });
         }
         if (res.greetingMessage) {
-          ctx.events.publish({
-            type: "im.message.created",
-            actorHandle: me.handle,
-            targetActorIds: res.memberActorIds,
-            payload: Object.freeze({
-              thread_id: res.thread.thread_id,
-              message: res.greetingMessage,
-            }),
+          publishThreadMessage(ctx.store, ctx.events, {
+            message: res.greetingMessage,
+            memberActorIds: res.memberActorIds,
           });
         }
         ctx.events.publish({
@@ -6584,10 +5879,7 @@ export async function handlePlatformRoute(
     }
 
     // decline
-    const rawPoliteNote = asStrictOptionalNullableString(
-      payload["polite_note"],
-      "polite_note",
-    );
+    const rawPoliteNote = nullableStringField(payload, "polite_note");
     const politeNote = rawPoliteNote === null ? undefined : rawPoliteNote;
     const res = ctx.store.declineScreeningSession({
       sessionId,
@@ -6597,14 +5889,9 @@ export async function handlePlatformRoute(
 
     if (res.transitioned) {
       if (res.politeMessage) {
-        ctx.events.publish({
-          type: "im.message.created",
-          actorHandle: res.politeMessage.sender.handle,
-          targetActorIds: res.memberActorIds,
-          payload: Object.freeze({
-            thread_id: res.thread.thread_id,
-            message: res.politeMessage,
-          }),
+        publishThreadMessage(ctx.store, ctx.events, {
+          message: res.politeMessage,
+          memberActorIds: res.memberActorIds,
         });
         ctx.events.publish({
           type: "im.thread.updated",
@@ -6689,121 +5976,32 @@ export async function handlePlatformRoute(
       );
     }
     const payload = asObject(req.body);
-    const rawSourceKind = asStrictOptionalString(
-      payload["source_kind"],
-      "source_kind",
-    );
+    const rawSourceKind = stringField(payload, "source_kind");
     let sourceKind: "profile" | "post" | undefined;
     if (rawSourceKind !== undefined) {
       if (rawSourceKind !== "profile" && rawSourceKind !== "post") {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
-          'Invalid "source_kind": expected "profile" or "post".',
-        );
+        throw invalidRequest('Invalid "source_kind": expected "profile" or "post".');
       }
       sourceKind = rawSourceKind;
     }
-    const sourcePostId = asStrictOptionalNullableString(
-      payload["source_post_id"],
-      "source_post_id",
-    );
-    const slug = asStrictOptionalString(payload["slug"], "slug");
-    const publicTitle = asStrictOptionalString(
-      payload["public_title"],
-      "public_title",
-    );
-    const publicWelcome = asStrictOptionalString(
-      payload["public_welcome"],
-      "public_welcome",
-    );
-    const criteriaSummary = asStrictOptionalString(
-      payload["criteria_summary"],
-      "criteria_summary",
-    );
-    const questionsToAsk = asStrictOptionalString(
-      payload["questions_to_ask"],
-      "questions_to_ask",
-    );
-    const rejectRules = asStrictOptionalString(
-      payload["reject_rules"],
-      "reject_rules",
-    );
-    const serviceMenu = parseOptionalServiceMenuInput(payload["service_menu"]);
-    const sampleDeliverablePreview = asStrictOptionalString(
-      payload["sample_deliverable_preview"],
-      "sample_deliverable_preview",
-    );
-    const availabilityLabel = asStrictOptionalString(
-      payload["availability_label"],
-      "availability_label",
-    );
-    const responseSlaLabel = asStrictOptionalString(
-      payload["response_sla_label"],
-      "response_sla_label",
-    );
-    const quickPrompts = asStrictStringArray(
-      payload["quick_prompts"],
-      "quick_prompts",
-    );
-    const referredBySlug = asStrictOptionalNullableString(
-      payload["referred_by_slug"],
-      "referred_by_slug",
-    );
-    const rawStatus = asStrictOptionalString(payload["status"], "status");
-    let status: PublicIntakeLinkStatus | undefined;
-    if (rawStatus !== undefined) {
-      if (
-        rawStatus !== "active" &&
-        rawStatus !== "paused" &&
-        rawStatus !== "revoked"
-      ) {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
-          'Invalid "status": expected "active", "paused", or "revoked".',
-        );
-      }
-      status = rawStatus;
-    }
+    const sourcePostId = nullableStringField(payload, "source_post_id");
+    const slug = stringField(payload, "slug");
+    const fields = intakeFields(payload);
+    const referredBySlug = nullableStringField(payload, "referred_by_slug");
+    const status = intakeStatus(payload);
 
     const res = ctx.store.upsertIntakeLink(me.actor_id, {
       ...(sourceKind !== undefined ? { source_kind: sourceKind } : {}),
       ...(sourcePostId !== undefined ? { source_post_id: sourcePostId } : {}),
       ...(slug !== undefined ? { slug } : {}),
-      ...(publicTitle !== undefined ? { public_title: publicTitle } : {}),
-      ...(publicWelcome !== undefined ? { public_welcome: publicWelcome } : {}),
-      ...(criteriaSummary !== undefined
-        ? { criteria_summary: criteriaSummary }
-        : {}),
-      ...(questionsToAsk !== undefined
-        ? { questions_to_ask: questionsToAsk }
-        : {}),
-      ...(rejectRules !== undefined ? { reject_rules: rejectRules } : {}),
-      ...(serviceMenu !== undefined ? { service_menu: serviceMenu } : {}),
-      ...(sampleDeliverablePreview !== undefined
-        ? { sample_deliverable_preview: sampleDeliverablePreview }
-        : {}),
-      ...(availabilityLabel !== undefined
-        ? { availability_label: availabilityLabel }
-        : {}),
-      ...(responseSlaLabel !== undefined
-        ? { response_sla_label: responseSlaLabel }
-        : {}),
-      ...(quickPrompts !== undefined ? { quick_prompts: quickPrompts } : {}),
+      ...fields,
       ...(referredBySlug !== undefined
         ? { referred_by_slug: referredBySlug }
         : {}),
       ...(status !== undefined ? { status } : {}),
     });
 
-    const refreshedMe = ctx.store.getMe(me.actor_id);
-    ctx.events.publish({
-      type: "profile.updated",
-      actorHandle: refreshedMe.handle,
-      targetActorIds: Object.freeze([me.actor_id]),
-      payload: Object.freeze({ kind: "updated", actor: refreshedMe }),
-    });
+    publishProfile(ctx, me.actor_id);
     return { status: 200, body: res };
   }
 
@@ -6812,96 +6010,17 @@ export async function handlePlatformRoute(
   if (method === "PATCH" && updateIntakeLinkMatch) {
     const linkId = decodeSegment(updateIntakeLinkMatch[1]);
     const payload = asObject(req.body);
-    const publicTitle = asStrictOptionalString(
-      payload["public_title"],
-      "public_title",
-    );
-    const publicWelcome = asStrictOptionalString(
-      payload["public_welcome"],
-      "public_welcome",
-    );
-    const criteriaSummary = asStrictOptionalString(
-      payload["criteria_summary"],
-      "criteria_summary",
-    );
-    const questionsToAsk = asStrictOptionalString(
-      payload["questions_to_ask"],
-      "questions_to_ask",
-    );
-    const rejectRules = asStrictOptionalString(
-      payload["reject_rules"],
-      "reject_rules",
-    );
-    const serviceMenu = parseOptionalServiceMenuInput(payload["service_menu"]);
-    const sampleDeliverablePreview = asStrictOptionalString(
-      payload["sample_deliverable_preview"],
-      "sample_deliverable_preview",
-    );
-    const availabilityLabel = asStrictOptionalString(
-      payload["availability_label"],
-      "availability_label",
-    );
-    const responseSlaLabel = asStrictOptionalString(
-      payload["response_sla_label"],
-      "response_sla_label",
-    );
-    const quickPrompts = asStrictStringArray(
-      payload["quick_prompts"],
-      "quick_prompts",
-    );
-    const resetSlug = asStrictOptionalBoolean(
-      payload["reset_slug"],
-      "reset_slug",
-    );
-    const rawStatus = asStrictOptionalString(payload["status"], "status");
-    let status: PublicIntakeLinkStatus | undefined;
-    if (rawStatus !== undefined) {
-      if (
-        rawStatus !== "active" &&
-        rawStatus !== "paused" &&
-        rawStatus !== "revoked"
-      ) {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
-          'Invalid "status": expected "active", "paused", or "revoked".',
-        );
-      }
-      status = rawStatus;
-    }
+    const fields = intakeFields(payload);
+    const resetSlug = booleanField(payload, "reset_slug");
+    const status = intakeStatus(payload);
 
     const res = ctx.store.updateIntakeLink(me.actor_id, linkId, {
-      ...(publicTitle !== undefined ? { public_title: publicTitle } : {}),
-      ...(publicWelcome !== undefined ? { public_welcome: publicWelcome } : {}),
-      ...(criteriaSummary !== undefined
-        ? { criteria_summary: criteriaSummary }
-        : {}),
-      ...(questionsToAsk !== undefined
-        ? { questions_to_ask: questionsToAsk }
-        : {}),
-      ...(rejectRules !== undefined ? { reject_rules: rejectRules } : {}),
-      ...(serviceMenu !== undefined ? { service_menu: serviceMenu } : {}),
-      ...(sampleDeliverablePreview !== undefined
-        ? { sample_deliverable_preview: sampleDeliverablePreview }
-        : {}),
-      ...(availabilityLabel !== undefined
-        ? { availability_label: availabilityLabel }
-        : {}),
-      ...(responseSlaLabel !== undefined
-        ? { response_sla_label: responseSlaLabel }
-        : {}),
-      ...(quickPrompts !== undefined ? { quick_prompts: quickPrompts } : {}),
+      ...fields,
       ...(status !== undefined ? { status } : {}),
       ...(resetSlug !== undefined ? { reset_slug: resetSlug } : {}),
     });
 
-    const refreshedMe = ctx.store.getMe(me.actor_id);
-    ctx.events.publish({
-      type: "profile.updated",
-      actorHandle: refreshedMe.handle,
-      targetActorIds: Object.freeze([me.actor_id]),
-      payload: Object.freeze({ kind: "updated", actor: refreshedMe }),
-    });
+    publishProfile(ctx, me.actor_id);
     return { status: 200, body: res };
   }
 
@@ -6910,19 +6029,14 @@ export async function handlePlatformRoute(
   if (method === "PATCH" && updateIntakeSessionMatch) {
     const sessionId = decodeSegment(updateIntakeSessionMatch[1]);
     const payload = asObject(req.body);
-    const rawHostAction = asStrictOptionalString(
-      payload["host_action_status"],
-      "host_action_status",
-    );
+    const rawHostAction = stringField(payload, "host_action_status");
     if (
       rawHostAction !== "unread" &&
       rawHostAction !== "shortlisted" &&
       rawHostAction !== "proposal_drafted" &&
       rawHostAction !== "archived"
     ) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
+      throw invalidRequest(
         'Invalid "host_action_status": expected "unread", "shortlisted", "proposal_drafted", or "archived".',
       );
     }
@@ -6951,51 +6065,26 @@ export async function handlePlatformRoute(
   ) {
     const payload = asObject(req.body);
     const inquiryText =
-      asStrictOptionalString(payload["inquiry_text"], "inquiry_text") ?? "";
-    const intakeSessionId = asStrictOptionalString(
-      payload["intake_session_id"],
-      "intake_session_id",
-    );
-    const rawAppendMode = asStrictOptionalString(
-      payload["append_mode"],
-      "append_mode",
-    );
+      stringField(payload, "inquiry_text") ?? "";
+    const intakeSessionId = stringField(payload, "intake_session_id");
+    const rawAppendMode = stringField(payload, "append_mode");
     let appendMode: "append_round" | "replace_text" | undefined;
     if (rawAppendMode !== undefined) {
       if (
         rawAppendMode !== "append_round" &&
         rawAppendMode !== "replace_text"
       ) {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
-          'Invalid "append_mode": expected "append_round" or "replace_text".',
-        );
+        throw invalidRequest('Invalid "append_mode": expected "append_round" or "replace_text".');
       }
       appendMode = rawAppendMode;
     }
-    const guestDisplayName = asStrictOptionalString(
-      payload["guest_display_name"],
-      "guest_display_name",
-    );
-    const guestOrg = asStrictOptionalString(payload["guest_org"], "guest_org");
-    const guestContactValue = asStrictOptionalString(
-      payload["guest_contact_value"],
-      "guest_contact_value",
-    );
-    const criteriaSummary = asStrictOptionalString(
-      payload["criteria_summary"],
-      "criteria_summary",
-    );
-    const questionsToAsk = asStrictOptionalString(
-      payload["questions_to_ask"],
-      "questions_to_ask",
-    );
-    const rejectRules = asStrictOptionalString(
-      payload["reject_rules"],
-      "reject_rules",
-    );
-    const isSample = asStrictOptionalBoolean(payload["is_sample"], "is_sample");
+    const guestDisplayName = stringField(payload, "guest_display_name");
+    const guestOrg = stringField(payload, "guest_org");
+    const guestContactValue = stringField(payload, "guest_contact_value");
+    const criteriaSummary = stringField(payload, "criteria_summary");
+    const questionsToAsk = stringField(payload, "questions_to_ask");
+    const rejectRules = stringField(payload, "reject_rules");
+    const isSample = booleanField(payload, "is_sample");
 
     const evaluated = ctx.store.evaluatePastedCommercialInquiry(me.actor_id, {
       inquiry_text: inquiryText,
@@ -7038,11 +6127,7 @@ export async function handlePlatformRoute(
       const rawW = (searchParams.get("window_days") ?? "").trim();
       const parsedW = Number(rawW);
       if (!Number.isFinite(parsedW) || parsedW <= 0) {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
-          'Invalid "window_days": expected a positive number.',
-        );
+        throw invalidRequest('Invalid "window_days": expected a positive number.');
       }
       windowDays = Math.trunc(parsedW);
     }
@@ -7052,11 +6137,7 @@ export async function handlePlatformRoute(
       const rawRate = (searchParams.get("hourly_rate_cny") ?? "").trim();
       const parsedRate = Number(rawRate);
       if (!Number.isFinite(parsedRate) || parsedRate <= 0) {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
-          'Invalid "hourly_rate_cny": expected a positive number.',
-        );
+        throw invalidRequest('Invalid "hourly_rate_cny": expected a positive number.');
       }
       hourlyRateCny = parsedRate;
     }
@@ -7096,53 +6177,28 @@ export async function handlePlatformRoute(
     pathname === "/v1/platform/commercial/draft-proposal"
   ) {
     const payload = asObject(req.body);
-    const screeningSessionId = asStrictOptionalString(
-      payload["screening_session_id"],
-      "screening_session_id",
-    );
-    const intakeSessionId = asStrictOptionalString(
-      payload["intake_session_id"],
-      "intake_session_id",
-    );
-    const rawInquiryText = asStrictOptionalString(
-      payload["raw_inquiry_text"],
-      "raw_inquiry_text",
-    );
-    const clientName = asStrictOptionalString(
-      payload["client_name"],
-      "client_name",
-    );
-    const customInstruction = asStrictOptionalString(
-      payload["custom_instruction"],
-      "custom_instruction",
-    );
+    const screeningSessionId = stringField(payload, "screening_session_id");
+    const intakeSessionId = stringField(payload, "intake_session_id");
+    const rawInquiryText = stringField(payload, "raw_inquiry_text");
+    const clientName = stringField(payload, "client_name");
+    const customInstruction = stringField(payload, "custom_instruction");
     const quotedTotalMinor = parseOptionalNullableMinorAmount(
       payload["quoted_total_minor"],
       "quoted_total_minor",
     );
-    const quotedCurrency = asStrictOptionalString(
-      payload["quoted_currency"],
-      "quoted_currency",
-    );
+    const quotedCurrency = stringField(payload, "quoted_currency");
     const deliveryWeeks = parseOptionalPositiveWeeks(
       payload["delivery_weeks"],
       "delivery_weeks",
     );
-    const rawDeliverableKind = asStrictOptionalString(
-      payload["deliverable_kind"],
-      "deliverable_kind",
-    );
+    const rawDeliverableKind = stringField(payload, "deliverable_kind");
     let deliverableKind: "quote_proposal" | "due_diligence_memo" | undefined;
     if (rawDeliverableKind !== undefined) {
       if (
         rawDeliverableKind !== "quote_proposal" &&
         rawDeliverableKind !== "due_diligence_memo"
       ) {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
-          'Invalid "deliverable_kind": expected "quote_proposal" or "due_diligence_memo".',
-        );
+        throw invalidRequest('Invalid "deliverable_kind": expected "quote_proposal" or "due_diligence_memo".');
       }
       deliverableKind = rawDeliverableKind;
     }
@@ -7157,15 +6213,9 @@ export async function handlePlatformRoute(
     const defaultTierId =
       payload["default_tier_id"] === null
         ? null
-        : asStrictOptionalString(payload["default_tier_id"], "default_tier_id");
-    const narrativeBlocks = asStrictStringArray(
-      payload["narrative_blocks"],
-      "narrative_blocks",
-    );
-    const referenceAssetIds = asStrictStringArray(
-      payload["reference_asset_ids"],
-      "reference_asset_ids",
-    );
+        : stringField(payload, "default_tier_id");
+    const narrativeBlocks = stringArrayField(payload, "narrative_blocks");
+    const referenceAssetIds = stringArrayField(payload, "reference_asset_ids");
 
     let cliMemoryMarkdown = "";
     const cliMemoryPreferenceRules: string[] = [];
@@ -7235,35 +6285,14 @@ export async function handlePlatformRoute(
       readyLocalOarFamily,
     });
 
-    ctx.events.publish({
-      type: "im.message.created",
-      actorHandle: me.handle,
-      targetActorIds: drafted.member_actor_ids,
-      payload: Object.freeze({
-        thread_id: drafted.thread_id,
-        message: drafted.user_message,
-      }),
+    publishThreadMessage(ctx.store, ctx.events, {
+      message: drafted.user_message,
+      memberActorIds: drafted.member_actor_ids,
     });
-    ctx.events.publish({
-      type: "im.message.created",
-      actorHandle: drafted.bot_message.sender.handle,
-      targetActorIds: drafted.member_actor_ids,
-      payload: Object.freeze({
-        thread_id: drafted.thread_id,
-        message: drafted.bot_message,
-      }),
-    });
-    ctx.events.publish({
-      type: "im.thread.updated",
-      actorHandle: drafted.bot_message.sender.handle,
-      targetActorIds: drafted.member_actor_ids,
-      payload: Object.freeze({
-        thread_id: drafted.thread_id,
-        last_message_seq: drafted.bot_message.seq,
-        last_message_at: drafted.bot_message.created_at,
-        reason: "commercial_proposal_drafted",
-      }),
-    });
+    publishThreadMessage(ctx.store, ctx.events, {
+      message: drafted.bot_message,
+      memberActorIds: drafted.member_actor_ids,
+    }, "commercial_proposal_drafted");
     ctx.events.publish({
       type: "workspace.task.updated",
       actorHandle: drafted.bot_message.sender.handle,
@@ -7326,9 +6355,9 @@ export async function handlePlatformRoute(
       );
     }
     const payload = asObject(req.body);
-    const ruleId = asStrictOptionalString(payload["rule_id"], "rule_id");
+    const ruleId = stringField(payload, "rule_id");
     const rawCategory =
-      asStrictOptionalString(payload["category"], "category") ?? "";
+      stringField(payload, "category") ?? "";
     const validCategories: readonly CommercialRuleCategory[] = [
       "payment_schedule",
       "min_price_floor",
@@ -7340,35 +6369,24 @@ export async function handlePlatformRoute(
       "handover_condition",
     ];
     if (!validCategories.includes(rawCategory as CommercialRuleCategory)) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
-        `Invalid "category": "${rawCategory}".`,
-      );
+      throw invalidRequest(`Invalid "category": "${rawCategory}".`);
     }
     const category = rawCategory as CommercialRuleCategory;
-    const title = asStrictOptionalString(payload["title"], "title") ?? "";
+    const title = stringField(payload, "title") ?? "";
     const clauseText =
-      asStrictOptionalString(payload["clause_text"], "clause_text") ?? "";
-    const rawVisibility = asStrictOptionalString(
-      payload["visibility"],
-      "visibility",
-    );
+      stringField(payload, "clause_text") ?? "";
+    const rawVisibility = stringField(payload, "visibility");
     let visibility: CommercialRuleVisibility | undefined;
     if (rawVisibility !== undefined) {
       if (
         rawVisibility !== "client_contract_clause" &&
         rawVisibility !== "internal_guardrail_only"
       ) {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
-          'Invalid "visibility": expected "client_contract_clause" or "internal_guardrail_only".',
-        );
+        throw invalidRequest('Invalid "visibility": expected "client_contract_clause" or "internal_guardrail_only".');
       }
       visibility = rawVisibility;
     }
-    const enabled = asStrictOptionalBoolean(payload["enabled"], "enabled");
+    const enabled = booleanField(payload, "enabled");
     const rawEffect = payload["effect"];
     if (
       rawEffect !== undefined &&
@@ -7376,17 +6394,10 @@ export async function handlePlatformRoute(
         typeof rawEffect !== "object" ||
         Array.isArray(rawEffect))
     ) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
-        'Invalid "effect": must be an object.',
-      );
+      throw invalidRequest('Invalid "effect": must be an object.');
     }
     const effect = rawEffect as Readonly<Record<string, unknown>> | undefined;
-    const sourceTaskId = asStrictOptionalNullableString(
-      payload["source_task_id"],
-      "source_task_id",
-    );
+    const sourceTaskId = nullableStringField(payload, "source_task_id");
 
     const upserted = ctx.store.upsertCommercialRule(me.actor_id, {
       ...(ruleId !== undefined ? { rule_id: ruleId } : {}),
@@ -7475,17 +6486,11 @@ export async function handlePlatformRoute(
       );
     }
     const payload = asObject(req.body);
-    const assetId = asStrictOptionalString(payload["asset_id"], "asset_id");
-    const alias = asStrictOptionalString(payload["alias"], "alias") ?? "";
-    const localPath = asStrictOptionalString(
-      payload["local_path"],
-      "local_path",
-    );
-    const stackTags = asStrictStringArray(
-      payload["stack_tags"],
-      "stack_tags",
-    );
-    const enabled = asStrictOptionalBoolean(payload["enabled"], "enabled");
+    const assetId = stringField(payload, "asset_id");
+    const alias = stringField(payload, "alias") ?? "";
+    const localPath = stringField(payload, "local_path");
+    const stackTags = stringArrayField(payload, "stack_tags");
+    const enabled = booleanField(payload, "enabled");
 
     const upserted = ctx.store.upsertHostReferenceAsset(me.actor_id, {
       ...(assetId !== undefined ? { asset_id: assetId } : {}),
@@ -7530,41 +6535,17 @@ export async function handlePlatformRoute(
       );
     }
     const payload = asObject(req.body);
-    const intakeSessionId = asStrictOptionalString(
-      payload["intake_session_id"],
-      "intake_session_id",
-    );
-    const screeningSessionId = asStrictOptionalString(
-      payload["screening_session_id"],
-      "screening_session_id",
-    );
-    const rawRequirementSummary = asStrictOptionalString(
-      payload["raw_requirement_summary"],
-      "raw_requirement_summary",
-    );
+    const intakeSessionId = stringField(payload, "intake_session_id");
+    const screeningSessionId = stringField(payload, "screening_session_id");
+    const rawRequirementSummary = stringField(payload, "raw_requirement_summary");
     const budgetBandLabel =
-      asStrictOptionalString(
-        payload["budget_band_label"],
-        "budget_band_label",
-      ) ?? "";
-    const timelineLabel = asStrictOptionalString(
-      payload["timeline_label"],
-      "timeline_label",
-    );
-    const techStackTags = asStrictStringArray(
-      payload["tech_stack_tags"],
-      "tech_stack_tags",
-    );
-    const referralFeeNote = asStrictOptionalString(
-      payload["referral_fee_note"],
-      "referral_fee_note",
-    );
+      stringField(payload, "budget_band_label") ?? "";
+    const timelineLabel = stringField(payload, "timeline_label");
+    const techStackTags = stringArrayField(payload, "tech_stack_tags");
+    const referralFeeNote = stringField(payload, "referral_fee_note");
     const circleId = asStrictOptionalIdRef(payload["circle_id"], "circle_id");
     const clientConsentConfirmed =
-      asStrictOptionalBoolean(
-        payload["client_consent_confirmed"],
-        "client_consent_confirmed",
-      ) ?? false;
+      booleanField(payload, "client_consent_confirmed") ?? false;
 
     const post = ctx.store.publishOverflowLeadToPlaza(me.actor_id, {
       ...(intakeSessionId !== undefined
@@ -7614,11 +6595,7 @@ export async function handlePlatformRoute(
     const title = (asOptionalString(payload["title"]) ?? "").trim();
     const goal = (asOptionalString(payload["goal"]) ?? title).trim();
     if (title.length === 0 || goal.length === 0) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
-        'Workspace task creation requires non-empty "title" and "goal".',
-      );
+      throw invalidRequest('Workspace task creation requires non-empty "title" and "goal".');
     }
     const threadId = asOptionalString(payload["thread_id"])?.trim() || null;
     const destination = threadId !== null ? ctx.store.getThreadSummaryForActor(threadId, me.actor_id) : null;
@@ -7636,11 +6613,7 @@ export async function handlePlatformRoute(
       );
     }
     if (botActor.kind !== "bot") {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
-        `Assigned actor "@${botActor.handle}" is a human account, not a Bot.`,
-      );
+      throw invalidRequest(`Assigned actor "@${botActor.handle}" is a human account, not a Bot.`);
     }
     const assignedOwner = ctx.store.getBotOwnerActorId(botActor.actor_id);
     if (assignedOwner && assignedOwner !== me.actor_id) {
@@ -7748,24 +6721,12 @@ export async function handlePlatformRoute(
             threadId ??
             ctx.store.createOrGetDirectThread(me.actor_id, botActor.handle)
               .thread.thread_id;
-          const sent = ctx.store.sendMessage({
+          sendThreadMessage(ctx, {
             threadId: dispatchThreadId,
             senderActorId: me.actor_id,
             body: `@${botActor.handle} /task ${goal}`,
             taskId: wsTask.task_id,
-          });
-          ctx.events.publish({
-            type: "im.message.created",
-            actorHandle: me.handle,
-            targetActorIds: sent.memberActorIds,
-            payload: Object.freeze({
-              thread_id: dispatchThreadId,
-              message: sent.message,
-            }),
-          });
-          ctx.orchestrator.onHumanThreadMessage({
-            threadId: dispatchThreadId,
-            message: sent.message,
+          }, {
             collabExecutionMode,
             existingTaskId: wsTask.task_id,
             explicitBotActorId: botActor.actor_id,
@@ -7888,19 +6849,12 @@ export async function handlePlatformRoute(
     }
     if (method === "POST") {
       const payload = asObject(req.body ?? {});
-      const resetToken = asStrictOptionalBoolean(
-        payload["reset_token"],
-        "reset_token",
-      );
-      const rawStatus = asStrictOptionalString(payload["status"], "status");
+      const resetToken = booleanField(payload, "reset_token");
+      const rawStatus = stringField(payload, "status");
       let status: ClientAcceptanceLinkStatus | undefined;
       if (rawStatus !== undefined) {
         if (rawStatus !== "active" && rawStatus !== "revoked") {
-          throw new BotCampApiError(
-            API_ERROR_CODES.VALIDATION_FAILED,
-            400,
-            'Invalid "status": expected "active" or "revoked".',
-          );
+          throw invalidRequest('Invalid "status": expected "active" or "revoked".');
         }
         status = rawStatus;
       }
@@ -7944,35 +6898,21 @@ export async function handlePlatformRoute(
       payload["quoted_total_minor"],
       "quoted_total_minor",
     );
-    const quotedCurrency = asStrictOptionalString(
-      payload["quoted_currency"],
-      "quoted_currency",
-    );
+    const quotedCurrency = stringField(payload, "quoted_currency");
     const deliveryWeeks = parseOptionalPositiveWeeks(
       payload["delivery_weeks"],
       "delivery_weeks",
     );
-    const disabledRuleIds = asStrictStringArray(
-      payload["disabled_rule_ids"],
-      "disabled_rule_ids",
-    );
+    const disabledRuleIds = stringArrayField(payload, "disabled_rule_ids");
     let paymentSplitsPctOverride: readonly number[] | undefined;
     if (payload["payment_splits_pct_override"] !== undefined) {
       if (!Array.isArray(payload["payment_splits_pct_override"])) {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
-          'Invalid "payment_splits_pct_override": must be an array of positive integers summing to 100.',
-        );
+        throw invalidRequest('Invalid "payment_splits_pct_override": must be an array of positive integers summing to 100.');
       }
       const nums: number[] = [];
       for (const v of payload["payment_splits_pct_override"]) {
         if (typeof v !== "number" || !Number.isSafeInteger(v) || v <= 0) {
-          throw new BotCampApiError(
-            API_ERROR_CODES.VALIDATION_FAILED,
-            400,
-            'Invalid "payment_splits_pct_override": every item must be a positive integer.',
-          );
+          throw invalidRequest('Invalid "payment_splits_pct_override": every item must be a positive integer.');
         }
         nums.push(v);
       }
@@ -7986,18 +6926,9 @@ export async function handlePlatformRoute(
     );
     const tiers = parseOptionalProposalTiers(payload["tiers"]);
     const addons = parseOptionalProposalAddons(payload["addons"]);
-    const defaultTierId = asStrictOptionalNullableString(
-      payload["default_tier_id"],
-      "default_tier_id",
-    );
-    const narrativeBlocks = asStrictStringArray(
-      payload["narrative_blocks"],
-      "narrative_blocks",
-    );
-    const forceSupersedeBaseContract = asStrictOptionalBoolean(
-      payload["force_supersede_base_contract"],
-      "force_supersede_base_contract",
-    );
+    const defaultTierId = nullableStringField(payload, "default_tier_id");
+    const narrativeBlocks = stringArrayField(payload, "narrative_blocks");
+    const forceSupersedeBaseContract = booleanField(payload, "force_supersede_base_contract");
 
     let cliMemoryMarkdown = "";
     const cliMemoryPreferenceRules: string[] = [];
@@ -8088,10 +7019,7 @@ export async function handlePlatformRoute(
   if (method === "POST" && wsTaskWbsProbeMatch) {
     const taskId = decodeSegment(wsTaskWbsProbeMatch[1]);
     const payload = asObject(req.body ?? {});
-    const referenceAssetIds = asStrictStringArray(
-      payload["reference_asset_ids"],
-      "reference_asset_ids",
-    );
+    const referenceAssetIds = stringArrayField(payload, "reference_asset_ids");
     const readyLocalOarFamily = resolveReadyLocalOarFamilyForActor(
       ctx,
       me.actor_id,
@@ -8116,7 +7044,7 @@ export async function handlePlatformRoute(
     const reasonKind = parseOptionalChangeOrderReasonKind(
       payload["reason_kind"],
     );
-    const title = asStrictOptionalString(payload["title"], "title") ?? "";
+    const title = stringField(payload, "title") ?? "";
     const deltaItems = parseOptionalChangeOrderDeltaItems(
       payload["delta_items"],
     );
@@ -8124,24 +7052,16 @@ export async function handlePlatformRoute(
     if (payload["delta_amount_minor"] !== undefined) {
       const rawAmt = payload["delta_amount_minor"];
       if (typeof rawAmt !== "number" || !Number.isSafeInteger(rawAmt)) {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
-          'Invalid "delta_amount_minor": expected a safe integer minor amount.',
-        );
+        throw invalidRequest('Invalid "delta_amount_minor": expected a safe integer minor amount.');
       }
       deltaAmountMinor = rawAmt;
     }
-    const currency = asStrictOptionalString(payload["currency"], "currency");
+    const currency = stringField(payload, "currency");
     let deltaDeliveryWeeks: number | undefined;
     if (payload["delta_delivery_weeks"] !== undefined) {
       const rawWeeks = payload["delta_delivery_weeks"];
       if (typeof rawWeeks !== "number" || !Number.isFinite(rawWeeks)) {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
-          'Invalid "delta_delivery_weeks": expected a number.',
-        );
+        throw invalidRequest('Invalid "delta_delivery_weeks": expected a number.');
       }
       deltaDeliveryWeeks = Math.round(rawWeeks);
     }
@@ -8200,24 +7120,15 @@ export async function handlePlatformRoute(
     const taskId = decodeSegment(wsTaskMilestoneUpdateMatch[1]);
     const milestoneId = decodeSegment(wsTaskMilestoneUpdateMatch[2]);
     const payload = asObject(req.body ?? {});
-    const previewNoteMd = asStrictOptionalString(
-      payload["preview_note_md"],
-      "preview_note_md",
-    );
+    const previewNoteMd = stringField(payload, "preview_note_md");
     const deliveryStatus = parseOptionalMilestoneDeliveryStatus(
       payload["delivery_status"],
     );
-    const markPaidVerified = asStrictOptionalBoolean(
-      payload["mark_paid_verified"],
-      "mark_paid_verified",
-    );
+    const markPaidVerified = booleanField(payload, "mark_paid_verified");
     const paymentChannel = parseOptionalMilestonePaymentChannel(
       payload["payment_channel"],
     );
-    const paymentReference = asStrictOptionalString(
-      payload["payment_reference"],
-      "payment_reference",
-    );
+    const paymentReference = stringField(payload, "payment_reference");
 
     const updated = ctx.store.updateOwnerDealMilestone({
       taskId,
@@ -8270,24 +7181,12 @@ export async function handlePlatformRoute(
     const taskId = decodeSegment(wsTaskEscrowAssetsMatch[1]);
     const payload = asObject(req.body ?? {});
     const filename =
-      asStrictOptionalString(payload["filename"], "filename") ?? "";
-    const mimeType = asStrictOptionalString(payload["mime_type"], "mime_type");
-    const contentText = asStrictOptionalString(
-      payload["content_text"],
-      "content_text",
-    );
-    const contentBase64 = asStrictOptionalString(
-      payload["content_base64"],
-      "content_base64",
-    );
-    const fileManifestPreview = asStrictStringArray(
-      payload["file_manifest_preview"],
-      "file_manifest_preview",
-    );
-    const milestoneId = asStrictOptionalNullableString(
-      payload["milestone_id"],
-      "milestone_id",
-    );
+      stringField(payload, "filename") ?? "";
+    const mimeType = stringField(payload, "mime_type");
+    const contentText = stringField(payload, "content_text");
+    const contentBase64 = stringField(payload, "content_base64");
+    const fileManifestPreview = stringArrayField(payload, "file_manifest_preview");
+    const milestoneId = nullableStringField(payload, "milestone_id");
     const unlockPolicy = parseOptionalEscrowUnlockPolicy(
       payload["unlock_policy"],
     );
@@ -8351,10 +7250,7 @@ export async function handlePlatformRoute(
     if (action === "reopen") {
       const payload = asObject(req.body);
       const reason = asOptionalString(payload["reason"]);
-      const forceSupersede = asStrictOptionalBoolean(
-        payload["force_supersede_base_contract"],
-        "force_supersede_base_contract",
-      );
+      const forceSupersede = booleanField(payload, "force_supersede_base_contract");
       const res = ctx.store.reopenWorkspaceTask({
         taskId,
         actorId: me.actor_id,
@@ -8380,10 +7276,7 @@ export async function handlePlatformRoute(
       const variantId = asOptionalString(payload["variant_id"]) ?? "";
       const accept =
         typeof payload["accept"] === "boolean" ? payload["accept"] : true;
-      const forceSupersede = asStrictOptionalBoolean(
-        payload["force_supersede_base_contract"],
-        "force_supersede_base_contract",
-      );
+      const forceSupersede = booleanField(payload, "force_supersede_base_contract");
       const res = ctx.store.selectWorkspaceTaskVariant({
         taskId,
         actorId: me.actor_id,
@@ -8542,10 +7435,7 @@ export async function handlePlatformRoute(
           });
         }
       }
-      const forceSupersede = asStrictOptionalBoolean(
-        payload["force_supersede_base_contract"],
-        "force_supersede_base_contract",
-      );
+      const forceSupersede = booleanField(payload, "force_supersede_base_contract");
       const expected = payload["expected_revision"];
       if (expected!==undefined && (typeof expected!=="number" || !Number.isSafeInteger(expected) || expected<1))
         throw new BotCampApiError(API_ERROR_CODES.VALIDATION_FAILED,400,"请核对修改版本。");
@@ -8562,26 +7452,10 @@ export async function handlePlatformRoute(
       });
 
       if (res.revisionMessage && res.task.thread_id) {
-        ctx.events.publish({
-          type: "im.message.created",
-          actorHandle: me.handle,
-          targetActorIds: res.memberActorIds,
-          payload: Object.freeze({
-            thread_id: res.task.thread_id,
-            message: res.revisionMessage,
-          }),
-        });
-        ctx.events.publish({
-          type: "im.thread.updated",
-          actorHandle: me.handle,
-          targetActorIds: res.memberActorIds,
-          payload: Object.freeze({
-            thread_id: res.task.thread_id,
-            last_message_seq: res.revisionMessage.seq,
-            last_message_at: res.revisionMessage.created_at,
-            reason: "task_revised",
-          }),
-        });
+        publishThreadMessage(ctx.store, ctx.events, {
+          message: res.revisionMessage,
+          memberActorIds: res.memberActorIds,
+        }, "task_revised");
       }
       ctx.events.publish({
         type: "workspace.task.updated",
@@ -8630,11 +7504,7 @@ export async function handlePlatformRoute(
           !Number.isSafeInteger(rawTarget) ||
           rawTarget < 1
         ) {
-          throw new BotCampApiError(
-            API_ERROR_CODES.VALIDATION_FAILED,
-            400,
-            'Invalid "target_revision": expected a positive safe integer less than the current revision.',
-          );
+          throw invalidRequest('Invalid "target_revision": expected a positive safe integer less than the current revision.');
         }
         targetRevision = rawTarget;
       }
@@ -8646,10 +7516,7 @@ export async function handlePlatformRoute(
           currentTask.revision > 1);
 
       if (useSnapshotRollback) {
-        const forceSupersede = asStrictOptionalBoolean(
-          payload["force_supersede_base_contract"],
-          "force_supersede_base_contract",
-        );
+        const forceSupersede = booleanField(payload, "force_supersede_base_contract");
         const res = ctx.store.rollbackWorkspaceTaskToRevision({
           taskId,
           actorId: me.actor_id,
@@ -9005,11 +7872,7 @@ export async function handlePlatformRoute(
       rawAction !== "emergency_stop" &&
       rawAction !== "reprobe"
     ) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
-        'Invalid runner control action: must be "pause", "resume", "emergency_stop", or "reprobe".',
-      );
+      throw invalidRequest('Invalid runner control action: must be "pause", "resume", "emergency_stop", or "reprobe".');
     }
     const reason = asOptionalString(payload["reason"]);
     let deviceId = asOptionalString(payload["device_id"]);
@@ -9100,35 +7963,14 @@ export async function handlePlatformRoute(
       botHandle,
     });
 
-    ctx.events.publish({
-      type: "im.message.created",
-      actorHandle: me.handle,
-      targetActorIds: instantiated.member_actor_ids,
-      payload: Object.freeze({
-        thread_id: instantiated.thread_id,
-        message: instantiated.user_message,
-      }),
+    publishThreadMessage(ctx.store, ctx.events, {
+      message: instantiated.user_message,
+      memberActorIds: instantiated.member_actor_ids,
     });
-    ctx.events.publish({
-      type: "im.message.created",
-      actorHandle: instantiated.bot_message.sender.handle,
-      targetActorIds: instantiated.member_actor_ids,
-      payload: Object.freeze({
-        thread_id: instantiated.thread_id,
-        message: instantiated.bot_message,
-      }),
-    });
-    ctx.events.publish({
-      type: "im.thread.updated",
-      actorHandle: instantiated.bot_message.sender.handle,
-      targetActorIds: instantiated.member_actor_ids,
-      payload: Object.freeze({
-        thread_id: instantiated.thread_id,
-        last_message_seq: instantiated.bot_message.seq,
-        last_message_at: instantiated.bot_message.created_at,
-        reason: "template_instantiated",
-      }),
-    });
+    publishThreadMessage(ctx.store, ctx.events, {
+      message: instantiated.bot_message,
+      memberActorIds: instantiated.member_actor_ids,
+    }, "template_instantiated");
     ctx.events.publish({
       type: "workspace.task.updated",
       actorHandle: instantiated.bot_message.sender.handle,
@@ -9162,11 +8004,7 @@ export async function handlePlatformRoute(
       return undefined;
     }
     if (typeof payload[fieldName] !== "boolean") {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
-        `Invalid "${fieldName}": must be a boolean.`,
-      );
+      throw invalidRequest(`Invalid "${fieldName}": must be a boolean.`);
     }
     return payload[fieldName];
   };
@@ -9187,18 +8025,10 @@ export async function handlePlatformRoute(
       if (allowNull) {
         return null;
       }
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
-        `Invalid "${fieldName}": must be an integer.`,
-      );
+      throw invalidRequest(`Invalid "${fieldName}": must be an integer.`);
     }
     if (typeof rawVal !== "number" || !Number.isInteger(rawVal)) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
-        `Invalid "${fieldName}": must be an integer.`,
-      );
+      throw invalidRequest(`Invalid "${fieldName}": must be an integer.`);
     }
     return rawVal;
   };
@@ -9214,11 +8044,7 @@ export async function handlePlatformRoute(
     }
     const raw = payload["cadence_kind"];
     if (typeof raw !== "string") {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
-        'Invalid "cadence_kind": expected daily, weekdays, weekly, or interval_hours.',
-      );
+      throw invalidRequest('Invalid "cadence_kind": expected daily, weekdays, weekly, or interval_hours.');
     }
     const trimmed = raw.trim();
     if (
@@ -9229,11 +8055,7 @@ export async function handlePlatformRoute(
     ) {
       return trimmed;
     }
-    throw new BotCampApiError(
-      API_ERROR_CODES.VALIDATION_FAILED,
-      400,
-      `Invalid "cadence_kind" "${trimmed}": expected daily, weekdays, weekly, or interval_hours.`,
-    );
+    throw invalidRequest(`Invalid "cadence_kind" "${trimmed}": expected daily, weekdays, weekly, or interval_hours.`);
   };
 
   const parseStrictOptionalPrecheckMode = (
@@ -9247,21 +8069,13 @@ export async function handlePlatformRoute(
     }
     const raw = payload["precheck_mode"];
     if (typeof raw !== "string") {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
-        'Invalid "precheck_mode": expected skip_if_unchanged or always_run.',
-      );
+      throw invalidRequest('Invalid "precheck_mode": expected skip_if_unchanged or always_run.');
     }
     const trimmed = raw.trim();
     if (trimmed === "always_run" || trimmed === "skip_if_unchanged") {
       return trimmed;
     }
-    throw new BotCampApiError(
-      API_ERROR_CODES.VALIDATION_FAILED,
-      400,
-      `Invalid "precheck_mode" "${trimmed}": expected skip_if_unchanged or always_run.`,
-    );
+    throw invalidRequest(`Invalid "precheck_mode" "${trimmed}": expected skip_if_unchanged or always_run.`);
   };
 
   const parseStrictOptionalScheduleStatus = (
@@ -9275,21 +8089,13 @@ export async function handlePlatformRoute(
     }
     const raw = payload["status"];
     if (typeof raw !== "string") {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
-        'Invalid "status": expected active or paused.',
-      );
+      throw invalidRequest('Invalid "status": expected active or paused.');
     }
     const trimmed = raw.trim();
     if (trimmed === "active" || trimmed === "paused") {
       return trimmed;
     }
-    throw new BotCampApiError(
-      API_ERROR_CODES.VALIDATION_FAILED,
-      400,
-      `Invalid "status" "${trimmed}": expected active or paused.`,
-    );
+    throw invalidRequest(`Invalid "status" "${trimmed}": expected active or paused.`);
   };
 
   // Never resolve an owner confirmation through a demo handle, a URL token
@@ -9331,29 +8137,17 @@ export async function handlePlatformRoute(
     const cadenceKind = parseStrictOptionalCadenceKind(payload);
     const precheckMode = parseStrictOptionalPrecheckMode(payload);
     const sourceTaskId =
-      asStrictOptionalNullableString(
-        payload["source_task_id"],
-        "source_task_id",
-      ) ?? null;
+      nullableStringField(payload, "source_task_id") ?? null;
     const botHandle =
-      asStrictOptionalNullableString(payload["bot_handle"], "bot_handle") ??
+      nullableStringField(payload, "bot_handle") ??
       null;
     const targetThreadId =
-      asStrictOptionalNullableString(
-        payload["target_thread_id"],
-        "target_thread_id",
-      ) ?? null;
-    const title = asStrictOptionalString(payload["title"], "title");
-    const instruction = asStrictOptionalString(
-      payload["instruction"],
-      "instruction",
-    );
-    const prompt = asStrictOptionalString(payload["prompt"], "prompt");
-    const runTimeLocal = asStrictOptionalString(
-      payload["run_time_local"],
-      "run_time_local",
-    );
-    const timezone = asStrictOptionalString(payload["timezone"], "timezone");
+      nullableStringField(payload, "target_thread_id") ?? null;
+    const title = stringField(payload, "title");
+    const instruction = stringField(payload, "instruction");
+    const prompt = stringField(payload, "prompt");
+    const runTimeLocal = stringField(payload, "run_time_local");
+    const timezone = stringField(payload, "timezone");
     const weekday = asStrictOptionalScheduleInt(payload, "weekday", true);
     const intervalHours = asStrictOptionalScheduleInt(
       payload,
@@ -9365,10 +8159,7 @@ export async function handlePlatformRoute(
       "interval_minutes",
       true,
     );
-    const cronExpr = asStrictOptionalNullableString(
-      payload["cron_expr"],
-      "cron_expr",
-    );
+    const cronExpr = nullableStringField(payload, "cron_expr");
     const quietWhenEmpty = asStrictOptionalScheduleBoolean(
       payload,
       "quiet_when_empty",
@@ -9411,19 +8202,13 @@ export async function handlePlatformRoute(
     if (searchParams.has("limit")) {
       const rawLimit = searchParams.get("limit")?.trim() ?? "";
       if (!/^\d+$/.test(rawLimit)) {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
+        throw invalidRequest(
           `Invalid "limit" query parameter "${rawLimit}": expected a positive integer between 1 and 100.`,
         );
       }
       const parsedLimit = Number.parseInt(rawLimit, 10);
       if (parsedLimit < 1 || parsedLimit > 100) {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
-          `Invalid "limit" query parameter "${rawLimit}": expected an integer between 1 and 100.`,
-        );
+        throw invalidRequest(`Invalid "limit" query parameter "${rawLimit}": expected an integer between 1 and 100.`);
       }
       limit = parsedLimit;
     }
@@ -9431,19 +8216,11 @@ export async function handlePlatformRoute(
     if (searchParams.has("offset")) {
       const rawOffset = searchParams.get("offset")?.trim() ?? "";
       if (!/^\d+$/.test(rawOffset)) {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
-          `Invalid "offset" query parameter "${rawOffset}": expected a non-negative integer.`,
-        );
+        throw invalidRequest(`Invalid "offset" query parameter "${rawOffset}": expected a non-negative integer.`);
       }
       const parsedOffset = Number.parseInt(rawOffset, 10);
       if (!Number.isSafeInteger(parsedOffset) || parsedOffset < 0) {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
-          `Invalid "offset" query parameter "${rawOffset}": expected a non-negative integer.`,
-        );
+        throw invalidRequest(`Invalid "offset" query parameter "${rawOffset}": expected a non-negative integer.`);
       }
       offset = parsedOffset;
     }
@@ -9496,26 +8273,10 @@ export async function handlePlatformRoute(
 
     if (!ctx.orchestrator) {
       if (res.bot_message && res.member_actor_ids) {
-        ctx.events.publish({
-          type: "im.message.created",
-          actorHandle: res.bot_message.sender.handle,
-          targetActorIds: res.member_actor_ids,
-          payload: Object.freeze({
-            thread_id: res.schedule.target_thread_id,
-            message: res.bot_message,
-          }),
-        });
-        ctx.events.publish({
-          type: "im.thread.updated",
-          actorHandle: res.bot_message.sender.handle,
-          targetActorIds: res.member_actor_ids,
-          payload: Object.freeze({
-            thread_id: res.schedule.target_thread_id,
-            last_message_seq: res.bot_message.seq,
-            last_message_at: res.bot_message.created_at,
-            reason: "schedule_test_run",
-          }),
-        });
+        publishThreadMessage(ctx.store, ctx.events, {
+          message: res.bot_message,
+          memberActorIds: res.member_actor_ids,
+        }, "schedule_test_run");
       }
       if (res.task) {
         ctx.events.publish({
@@ -9551,11 +8312,8 @@ export async function handlePlatformRoute(
     const status = parseStrictOptionalScheduleStatus(payload);
     const cadenceKind = parseStrictOptionalCadenceKind(payload);
     const precheckMode = parseStrictOptionalPrecheckMode(payload);
-    const runTimeLocal = asStrictOptionalString(
-      payload["run_time_local"],
-      "run_time_local",
-    );
-    const timezone = asStrictOptionalString(payload["timezone"], "timezone");
+    const runTimeLocal = stringField(payload, "run_time_local");
+    const timezone = stringField(payload, "timezone");
     const weekday = asStrictOptionalScheduleInt(payload, "weekday", true);
     const intervalHours = asStrictOptionalScheduleInt(
       payload,
@@ -9567,21 +8325,15 @@ export async function handlePlatformRoute(
       "interval_minutes",
       true,
     );
-    const cronExpr = asStrictOptionalNullableString(
-      payload["cron_expr"],
-      "cron_expr",
-    );
+    const cronExpr = nullableStringField(payload, "cron_expr");
     const enabled = asStrictOptionalScheduleBoolean(payload, "enabled");
     const quietWhenEmpty = asStrictOptionalScheduleBoolean(
       payload,
       "quiet_when_empty",
     );
-    const title = asStrictOptionalString(payload["title"], "title");
-    const instruction = asStrictOptionalString(
-      payload["instruction"],
-      "instruction",
-    );
-    const prompt = asStrictOptionalString(payload["prompt"], "prompt");
+    const title = stringField(payload, "title");
+    const instruction = stringField(payload, "instruction");
+    const prompt = stringField(payload, "prompt");
 
     const schedule = ctx.store.updateBotSchedule({
       scheduleId,
@@ -9631,7 +8383,7 @@ export async function handlePlatformRoute(
     const parseOptionalCliCadence = (
       payload: Readonly<Record<string, unknown>>,
     ): CliMemoryCadenceKind | undefined => {
-      const raw = asStrictOptionalString(payload["cadence_kind"], "cadence_kind");
+      const raw = stringField(payload, "cadence_kind");
       if (raw === undefined) {
         return undefined;
       }
@@ -9642,11 +8394,7 @@ export async function handlePlatformRoute(
         raw !== "interval" &&
         raw !== "cron"
       ) {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
-          `Invalid cadence_kind "${raw}": expected daily, weekdays, weekly, interval, or cron.`,
-        );
+        throw invalidRequest(`Invalid cadence_kind "${raw}": expected daily, weekdays, weekly, interval, or cron.`);
       }
       return raw;
     };
@@ -9664,10 +8412,7 @@ export async function handlePlatformRoute(
         payload,
         "force_pulse",
       );
-      const cliFamily = asStrictOptionalString(
-        payload["cli_family"],
-        "cli_family",
-      );
+      const cliFamily = stringField(payload, "cli_family");
       const res = cliMemory.bootstrap({
         ownerActorId: me.actor_id,
         ...(forcePulse !== undefined ? { forcePulse } : {}),
@@ -9678,26 +8423,16 @@ export async function handlePlatformRoute(
 
     if (method === "POST" && pathname === "/v1/platform/cli-memory/pulse") {
       const payload = asObject(req.body);
-      const rawMode = asStrictOptionalString(payload["mode"], "mode");
+      const rawMode = stringField(payload, "mode");
       let mode: CliMemoryPulseMode | undefined;
       if (rawMode !== undefined) {
         if (rawMode !== "discover" && rawMode !== "feedback") {
-          throw new BotCampApiError(
-            API_ERROR_CODES.VALIDATION_FAILED,
-            400,
-            `Invalid mode "${rawMode}": expected "discover" or "feedback".`,
-          );
+          throw invalidRequest(`Invalid mode "${rawMode}": expected "discover" or "feedback".`);
         }
         mode = rawMode;
       }
-      const feedbackText = asStrictOptionalString(
-        payload["feedback_text"],
-        "feedback_text",
-      );
-      const cliFamily = asStrictOptionalString(
-        payload["cli_family"],
-        "cli_family",
-      );
+      const feedbackText = stringField(payload, "feedback_text");
+      const cliFamily = stringField(payload, "cli_family");
       const res = cliMemory.enqueuePulse({
         ownerActorId: me.actor_id,
         ...(mode !== undefined ? { mode } : {}),
@@ -9715,25 +8450,16 @@ export async function handlePlatformRoute(
         "auto_connect_enabled",
       );
       const cadenceKind = parseOptionalCliCadence(payload);
-      const runTimeLocal = asStrictOptionalString(
-        payload["run_time_local"],
-        "run_time_local",
-      );
-      const timezone = asStrictOptionalString(payload["timezone"], "timezone");
+      const runTimeLocal = stringField(payload, "run_time_local");
+      const timezone = stringField(payload, "timezone");
       const weekday = asStrictOptionalScheduleInt(payload, "weekday", true);
       const intervalHours = asStrictOptionalScheduleInt(
         payload,
         "interval_hours",
         true,
       );
-      const cronExpr = asStrictOptionalNullableString(
-        payload["cron_expr"],
-        "cron_expr",
-      );
-      const preferredCliFamily = asStrictOptionalString(
-        payload["preferred_cli_family"],
-        "preferred_cli_family",
-      );
+      const cronExpr = nullableStringField(payload, "cron_expr");
+      const preferredCliFamily = stringField(payload, "preferred_cli_family");
 
       const res = cliMemory.updatePulseSchedule({
         ownerActorId: me.actor_id,
@@ -9755,42 +8481,26 @@ export async function handlePlatformRoute(
       pathname === "/v1/platform/cli-memory/intents/batch-schedule"
     ) {
       const payload = asObject(req.body);
-      const intentIds = asStrictStringArray(
-        payload["intent_ids"],
-        "intent_ids",
-      );
-      const rawKind = asStrictOptionalString(payload["kind"], "kind");
+      const intentIds = stringArrayField(payload, "intent_ids");
+      const rawKind = stringField(payload, "kind");
       let kind: "all" | "explicit" | "latent" | undefined;
       if (rawKind !== undefined) {
         if (rawKind !== "all" && rawKind !== "explicit" && rawKind !== "latent") {
-          throw new BotCampApiError(
-            API_ERROR_CODES.VALIDATION_FAILED,
-            400,
-            `Invalid kind "${rawKind}": expected all, explicit, or latent.`,
-          );
+          throw invalidRequest(`Invalid kind "${rawKind}": expected all, explicit, or latent.`);
         }
         kind = rawKind;
       }
       const cadenceKind = parseOptionalCliCadence(payload);
-      const runTimeLocal = asStrictOptionalString(
-        payload["run_time_local"],
-        "run_time_local",
-      );
-      const timezone = asStrictOptionalString(payload["timezone"], "timezone");
+      const runTimeLocal = stringField(payload, "run_time_local");
+      const timezone = stringField(payload, "timezone");
       const weekday = asStrictOptionalScheduleInt(payload, "weekday", true);
       const intervalHours = asStrictOptionalScheduleInt(
         payload,
         "interval_hours",
         true,
       );
-      const cronExpr = asStrictOptionalNullableString(
-        payload["cron_expr"],
-        "cron_expr",
-      );
-      const cliFamily = asStrictOptionalString(
-        payload["cli_family"],
-        "cli_family",
-      );
+      const cronExpr = nullableStringField(payload, "cron_expr");
+      const cliFamily = stringField(payload, "cli_family");
       const precheckMode = parseStrictOptionalPrecheckMode(payload);
       const enabled = asStrictOptionalScheduleBoolean(payload, "enabled");
 
@@ -9817,34 +8527,19 @@ export async function handlePlatformRoute(
       const intentId = decodeSegment(intentScheduleMatch[1]);
       const payload = asObject(req.body);
       const cadenceKind = parseOptionalCliCadence(payload);
-      const runTimeLocal = asStrictOptionalString(
-        payload["run_time_local"],
-        "run_time_local",
-      );
-      const timezone = asStrictOptionalString(payload["timezone"], "timezone");
+      const runTimeLocal = stringField(payload, "run_time_local");
+      const timezone = stringField(payload, "timezone");
       const weekday = asStrictOptionalScheduleInt(payload, "weekday", true);
       const intervalHours = asStrictOptionalScheduleInt(
         payload,
         "interval_hours",
         true,
       );
-      const cronExpr = asStrictOptionalNullableString(
-        payload["cron_expr"],
-        "cron_expr",
-      );
-      const cliFamily = asStrictOptionalString(
-        payload["cli_family"],
-        "cli_family",
-      );
-      const botHandle = asStrictOptionalString(
-        payload["bot_handle"],
-        "bot_handle",
-      );
-      const title = asStrictOptionalString(payload["title"], "title");
-      const instruction = asStrictOptionalString(
-        payload["instruction"],
-        "instruction",
-      );
+      const cronExpr = nullableStringField(payload, "cron_expr");
+      const cliFamily = stringField(payload, "cli_family");
+      const botHandle = stringField(payload, "bot_handle");
+      const title = stringField(payload, "title");
+      const instruction = stringField(payload, "instruction");
       const precheckMode = parseStrictOptionalPrecheckMode(payload);
       const enabled = asStrictOptionalScheduleBoolean(payload, "enabled");
 
@@ -9872,7 +8567,7 @@ export async function handlePlatformRoute(
     if (method === "PATCH" && intentPatchMatch) {
       const intentId = decodeSegment(intentPatchMatch[1]);
       const payload = asObject(req.body);
-      const rawStatus = asStrictOptionalString(payload["status"], "status");
+      const rawStatus = stringField(payload, "status");
       let status: CliIntentStatus | undefined;
       if (rawStatus !== undefined) {
         if (
@@ -9882,20 +8577,13 @@ export async function handlePlatformRoute(
           rawStatus !== "completed" &&
           rawStatus !== "dismissed"
         ) {
-          throw new BotCampApiError(
-            API_ERROR_CODES.VALIDATION_FAILED,
-            400,
-            `Invalid status "${rawStatus}": expected new, active, scheduled, completed, or dismissed.`,
-          );
+          throw invalidRequest(`Invalid status "${rawStatus}": expected new, active, scheduled, completed, or dismissed.`);
         }
         status = rawStatus;
       }
-      const title = asStrictOptionalString(payload["title"], "title");
-      const summary = asStrictOptionalString(payload["summary"], "summary");
-      const suggestedPrompt = asStrictOptionalString(
-        payload["suggested_prompt"],
-        "suggested_prompt",
-      );
+      const title = stringField(payload, "title");
+      const summary = stringField(payload, "summary");
+      const suggestedPrompt = stringField(payload, "suggested_prompt");
       const syncViaCli = asStrictOptionalScheduleBoolean(
         payload,
         "sync_via_cli",
@@ -9908,11 +8596,7 @@ export async function handlePlatformRoute(
       let entryTier: CliEntryTier | null | undefined;
       if (rawEntryTier !== undefined) {
         if (rawEntryTier !== null && !isCliEntryTier(rawEntryTier)) {
-          throw new BotCampApiError(
-            API_ERROR_CODES.VALIDATION_FAILED,
-            400,
-            `Invalid entry_tier "${rawEntryTier}": expected todo or preference.`,
-          );
+          throw invalidRequest(`Invalid entry_tier "${rawEntryTier}": expected todo or preference.`);
         }
         entryTier = rawEntryTier;
       }
@@ -9920,9 +8604,7 @@ export async function handlePlatformRoute(
       let eventCategory: CliEventCategory | null | undefined;
       if (rawEventCategory !== undefined) {
         if (rawEventCategory !== null && !isCliEventCategory(rawEventCategory)) {
-          throw new BotCampApiError(
-            API_ERROR_CODES.VALIDATION_FAILED,
-            400,
+          throw invalidRequest(
             `Invalid event_category "${rawEventCategory}": expected product_dev, business_research, fundraising_strategy, site_ops, daily_routine, or general.`,
           );
         }
@@ -10126,9 +8808,7 @@ export async function handlePlatformRoute(
       rawAction !== "try_match_demo" &&
       rawAction !== "reset_progress"
     ) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
+      throw invalidRequest(
         'Invalid onboarding action: must be "try_mismatch_demo", "try_match_demo", or "reset_progress".',
       );
     }
@@ -10139,14 +8819,9 @@ export async function handlePlatformRoute(
     });
 
     for (const msg of res.messages) {
-      ctx.events.publish({
-        type: "im.message.created",
-        actorHandle: msg.sender.handle,
-        targetActorIds: res.memberActorIds,
-        payload: Object.freeze({
-          thread_id: res.thread.thread_id,
-          message: msg,
-        }),
+      publishThreadMessage(ctx.store, ctx.events, {
+        message: msg,
+        memberActorIds: res.memberActorIds,
       });
     }
     const lastMsg = res.messages[res.messages.length - 1];
@@ -10204,43 +8879,19 @@ export async function handlePlatformRoute(
 
   if (method === "POST" && pathname === "/v1/platform/bots") {
     const payload = asObject(req.body);
-    const rawHandleVal = asStrictOptionalNullableString(
-      payload["handle"],
-      "handle",
-    );
+    const rawHandleVal = nullableStringField(payload, "handle");
     const rawHandle = rawHandleVal === null ? undefined : rawHandleVal;
     const displayName =
-      asStrictOptionalString(payload["display_name"], "display_name") ?? "";
-    const bio = asStrictOptionalString(payload["bio"], "bio");
-    const roleTitle = asStrictOptionalString(
-      payload["role_title"],
-      "role_title",
-    );
+      stringField(payload, "display_name") ?? "";
+    const bio = stringField(payload, "bio");
+    const roleTitle = stringField(payload, "role_title");
     const avatarHue = asOptionalNumber(payload["avatar_hue"]);
-    const avatarEmoji = asStrictOptionalString(
-      payload["avatar_emoji"],
-      "avatar_emoji",
-    );
-    const systemPrompt = asStrictOptionalString(
-      payload["system_prompt"],
-      "system_prompt",
-    );
-    const templateId = asStrictOptionalNullableString(
-      payload["template_id"],
-      "template_id",
-    );
-    const askQuestions = asStrictOptionalString(
-      payload["ask_questions"],
-      "ask_questions",
-    );
-    const rejectRules = asStrictOptionalString(
-      payload["reject_rules"],
-      "reject_rules",
-    );
-    const villagerPrompt = asStrictOptionalString(
-      payload["villager_prompt"],
-      "villager_prompt",
-    );
+    const avatarEmoji = stringField(payload, "avatar_emoji");
+    const systemPrompt = stringField(payload, "system_prompt");
+    const templateId = nullableStringField(payload, "template_id");
+    const askQuestions = stringField(payload, "ask_questions");
+    const rejectRules = stringField(payload, "reject_rules");
+    const villagerPrompt = stringField(payload, "villager_prompt");
     const villager = asOptionalVillagerPatch(payload["villager"]);
     const rawA2aVis = asOptionalString(payload["a2a_card_visibility"]);
     const a2aCardVisibility: "auto" | "public" | "private" | undefined =
@@ -10254,11 +8905,7 @@ export async function handlePlatformRoute(
       payload["bot_engine"] !== null
     ) {
       if (typeof payload["bot_engine"] !== "string") {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
-          'Invalid "bot_engine": expected "auto", "local_oar", "cloud_api", or "builtin".',
-        );
+        throw invalidRequest('Invalid "bot_engine": expected "auto", "local_oar", "cloud_api", or "builtin".');
       }
       const rawEngine = payload["bot_engine"].trim();
       if (rawEngine.length === 0 || rawEngine === "auto") {
@@ -10270,9 +8917,7 @@ export async function handlePlatformRoute(
       ) {
         botEngine = rawEngine;
       } else {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
+        throw invalidRequest(
           `Invalid "bot_engine": "${rawEngine}". Expected "auto", "local_oar", "cloud_api", or "builtin".`,
         );
       }
@@ -10383,11 +9028,7 @@ export async function handlePlatformRoute(
       );
     }
     if (bot.kind !== "bot") {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
-        `Account "@${bot.handle}" is not a Bot.`,
-      );
+      throw invalidRequest(`Account "@${bot.handle}" is not a Bot.`);
     }
     const botOwnerActorId = ctx.store.getBotOwnerActorId(bot.actor_id);
     if (botOwnerActorId !== null && botOwnerActorId !== me.actor_id) {
@@ -10573,18 +9214,11 @@ export async function handlePlatformRoute(
     const payload = asObject(req.body);
     const rawKind = asOptionalString(payload["rule_kind"]);
     if (!isValidBotMemoryRuleKind(rawKind)) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
-        'Invalid "rule_kind": expected must_ask, pitfall_avoid, faq_answer, or praise_pattern.',
-      );
+      throw invalidRequest('Invalid "rule_kind": expected must_ask, pitfall_avoid, faq_answer, or praise_pattern.');
     }
     const ruleText =
-      asStrictOptionalString(payload["rule_text"], "rule_text") ?? "";
-    const sourceSessionId = asStrictOptionalNullableString(
-      payload["source_session_id"],
-      "source_session_id",
-    );
+      stringField(payload, "rule_text") ?? "";
+    const sourceSessionId = nullableStringField(payload, "source_session_id");
 
     const res = ctx.store.addBotPlaybookRule({
       botHandle: handle,
@@ -10763,24 +9397,12 @@ export async function handlePlatformRoute(
   if (method === "PATCH" && botPatchMatch) {
     const handle = decodeSegment(botPatchMatch[1]);
     const payload = asObject(req.body);
-    const displayName = asStrictOptionalString(
-      payload["display_name"],
-      "display_name",
-    );
-    const bio = asStrictOptionalString(payload["bio"], "bio");
-    const roleTitle = asStrictOptionalString(
-      payload["role_title"],
-      "role_title",
-    );
+    const displayName = stringField(payload, "display_name");
+    const bio = stringField(payload, "bio");
+    const roleTitle = stringField(payload, "role_title");
     const avatarHue = asOptionalNumber(payload["avatar_hue"]);
-    const avatarEmoji = asStrictOptionalString(
-      payload["avatar_emoji"],
-      "avatar_emoji",
-    );
-    const systemPrompt = asStrictOptionalString(
-      payload["system_prompt"],
-      "system_prompt",
-    );
+    const avatarEmoji = stringField(payload, "avatar_emoji");
+    const systemPrompt = stringField(payload, "system_prompt");
     let botEngine: BotEngineKind | undefined;
     if (
       Object.prototype.hasOwnProperty.call(payload, "bot_engine") &&
@@ -10788,11 +9410,7 @@ export async function handlePlatformRoute(
       payload["bot_engine"] !== null
     ) {
       if (typeof payload["bot_engine"] !== "string") {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
-          'Invalid "bot_engine": expected "local_oar", "cloud_api", or "builtin".',
-        );
+        throw invalidRequest('Invalid "bot_engine": expected "local_oar", "cloud_api", or "builtin".');
       }
       const rawEngine = payload["bot_engine"].trim();
       if (
@@ -10802,11 +9420,7 @@ export async function handlePlatformRoute(
       ) {
         botEngine = rawEngine;
       } else {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
-          `Invalid "bot_engine": "${rawEngine}". Expected "local_oar", "cloud_api", or "builtin".`,
-        );
+        throw invalidRequest(`Invalid "bot_engine": "${rawEngine}". Expected "local_oar", "cloud_api", or "builtin".`);
       }
     }
     const rawOar = payload["oar_runtime_family"];
@@ -10830,22 +9444,10 @@ export async function handlePlatformRoute(
         ? rawPerm
         : undefined;
     const slashCommands = parseStrictOptionalSlashCommands(payload);
-    const templateId = asStrictOptionalNullableString(
-      payload["template_id"],
-      "template_id",
-    );
-    const askQuestions = asStrictOptionalString(
-      payload["ask_questions"],
-      "ask_questions",
-    );
-    const rejectRules = asStrictOptionalString(
-      payload["reject_rules"],
-      "reject_rules",
-    );
-    const villagerPrompt = asStrictOptionalString(
-      payload["villager_prompt"],
-      "villager_prompt",
-    );
+    const templateId = nullableStringField(payload, "template_id");
+    const askQuestions = stringField(payload, "ask_questions");
+    const rejectRules = stringField(payload, "reject_rules");
+    const villagerPrompt = stringField(payload, "villager_prompt");
     const villager = asOptionalVillagerPatch(payload["villager"]);
     const rawPatchA2aVis = asOptionalString(payload["a2a_card_visibility"]);
     const patchA2aCardVisibility: "auto" | "public" | "private" | undefined =
@@ -10948,11 +9550,7 @@ export async function handlePlatformRoute(
       .trim()
       .replace(/^@+/, "");
     if (rawBotHandle.length === 0) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
-        "bot_handle is required to dispatch a camp villager.",
-      );
+      throw invalidRequest("bot_handle is required to dispatch a camp villager.");
     }
 
     const bot = ctx.store.resolveActorByHandle(rawBotHandle);
@@ -10964,11 +9562,7 @@ export async function handlePlatformRoute(
       );
     }
     if (bot.kind !== "bot") {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
-        `Account "@${bot.handle}" is not a Bot villager.`,
-      );
+      throw invalidRequest(`Account "@${bot.handle}" is not a Bot villager.`);
     }
     const seededShowcaseBotIds = new Set(["act_laozhang_hr", "act_suqing_desk"]);
     const botOwnerActorId = ctx.store.getBotOwnerActorId(bot.actor_id);
@@ -11270,11 +9864,7 @@ export async function handlePlatformRoute(
     const payload = asObject(req.body);
     const message = (asOptionalString(payload["message"]) ?? "").trim();
     if (message.length === 0) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
-        "message 不能为空，请输入想对营地迎宾助理说的话。",
-      );
+      throw invalidRequest("message 不能为空，请输入想对营地迎宾助理说的话。");
     }
     const requestedPostId = asOptionalString(payload["post_id"])?.trim() || null;
 
@@ -11292,11 +9882,7 @@ export async function handlePlatformRoute(
         );
       }
       if (post.author.actor_id !== target.host.actor_id) {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
-          `Post "${requestedPostId}" does not belong to "@${target.host.handle}".`,
-        );
+        throw invalidRequest(`Post "${requestedPostId}" does not belong to "@${target.host.handle}".`);
       }
       if (!isSelf && post.screening?.enabled) {
         selectedScreeningPostId = post.post_id;
@@ -11310,182 +9896,17 @@ export async function handlePlatformRoute(
       }
     }
 
-    if (selectedScreeningPostId) {
-      const res = ctx.store.inquireSocialPost({
-        postId: selectedScreeningPostId,
-        applicantActorId: me.actor_id,
-        initialMessage: message,
-      });
-
-      if (res.created) {
-        ctx.events.publish({
-          type: "im.thread.updated",
-          actorHandle: me.handle,
-          targetActorIds: res.memberActorIds,
-          payload: Object.freeze({
-            thread_id: res.thread.thread_id,
-            thread_kind: res.thread.thread_kind,
-            reason: res.session ? "screening_created" : "created",
-          }),
-        });
-        if (res.welcomeMessage) {
-          ctx.events.publish({
-            type: "im.message.created",
-            actorHandle: res.welcomeMessage.sender.handle,
-            targetActorIds: res.memberActorIds,
-            payload: Object.freeze({
-              thread_id: res.thread.thread_id,
-              message: res.welcomeMessage,
-            }),
-          });
-        }
-        if (res.session) {
-          ctx.events.publish({
-            type: "screening.session.updated",
-            actorHandle: me.handle,
-            targetActorIds: res.memberActorIds,
-            payload: Object.freeze({
-              action: "created",
-              session: res.session,
-            }),
-          });
-          const asstBot = res.session.assistant_bot;
-          ctx.campActivityTracker?.setBotActivity({
-            botActorId: asstBot.actor_id,
-            botHandle: asstBot.handle,
-            zone: "tea_patio",
-            activityKind: "screening",
-            bubbleText: `正在初筛接待驿站热情接待串门来客 ${res.session.applicant.display_name} ${asstBot.villager?.catchphrase ?? ""}`.trim(),
-            activeThreadId: res.thread.thread_id,
-            ttlMs: 30_000,
-            reason: "screening_created",
-          });
-        }
-      }
-
-      if (res.initialMessageRecord) {
-        ctx.events.publish({
-          type: "im.message.created",
-          actorHandle: me.handle,
-          targetActorIds: res.memberActorIds,
-          payload: Object.freeze({
-            thread_id: res.thread.thread_id,
-            message: res.initialMessageRecord,
-          }),
-        });
-        ctx.events.publish({
-          type: "im.thread.updated",
-          actorHandle: me.handle,
-          targetActorIds: res.memberActorIds,
-          payload: Object.freeze({
-            thread_id: res.thread.thread_id,
-            last_message_seq: res.initialMessageRecord.seq,
-            last_message_at: res.initialMessageRecord.created_at,
-            reason: "new_message",
-          }),
-        });
-        ctx.orchestrator?.onHumanThreadMessage({
-          threadId: res.thread.thread_id,
-          message: res.initialMessageRecord,
-        });
-      }
-
+    if (selectedScreeningPostId || (!isSelf && target.host.gatekeeper_enabled === 1)) {
+      const input = { applicantActorId: me.actor_id, initialMessage: message };
+      const res = selectedScreeningPostId
+        ? ctx.store.inquireSocialPost({ ...input, postId: selectedScreeningPostId })
+        : ctx.store.inquireUserProfile({ ...input, targetHandle: target.host.handle });
+      deliverInquiry(ctx, me.handle, res, "visit");
       const greetResult: CampVisitGreetResult = Object.freeze({
         thread_id: res.thread.thread_id,
         session_id: res.session?.session_id ?? null,
-        reception_bot_handle:
-          res.session?.assistant_bot.handle ?? target.receptionBot.handle,
-        mode: "post_screening" as CampVisitGreetMode,
-      });
-      return { status: 200, body: greetResult };
-    }
-
-    if (!isSelf && target.host.gatekeeper_enabled === 1) {
-      const res = ctx.store.inquireUserProfile({
-        targetHandle: target.host.handle,
-        applicantActorId: me.actor_id,
-        initialMessage: message,
-      });
-
-      if (res.created) {
-        ctx.events.publish({
-          type: "im.thread.updated",
-          actorHandle: me.handle,
-          targetActorIds: res.memberActorIds,
-          payload: Object.freeze({
-            thread_id: res.thread.thread_id,
-            thread_kind: res.thread.thread_kind,
-            reason: res.session ? "screening_created" : "created",
-          }),
-        });
-        if (res.welcomeMessage) {
-          ctx.events.publish({
-            type: "im.message.created",
-            actorHandle: res.welcomeMessage.sender.handle,
-            targetActorIds: res.memberActorIds,
-            payload: Object.freeze({
-              thread_id: res.thread.thread_id,
-              message: res.welcomeMessage,
-            }),
-          });
-        }
-        if (res.session) {
-          ctx.events.publish({
-            type: "screening.session.updated",
-            actorHandle: me.handle,
-            targetActorIds: res.memberActorIds,
-            payload: Object.freeze({
-              action: "created",
-              session: res.session,
-            }),
-          });
-          const asstBot = res.session.assistant_bot;
-          ctx.campActivityTracker?.setBotActivity({
-            botActorId: asstBot.actor_id,
-            botHandle: asstBot.handle,
-            zone: "tea_patio",
-            activityKind: "screening",
-            bubbleText: `正在初筛接待驿站热情接待串门来客 ${res.session.applicant.display_name} ${asstBot.villager?.catchphrase ?? ""}`.trim(),
-            activeThreadId: res.thread.thread_id,
-            ttlMs: 30_000,
-            reason: "screening_created",
-          });
-        }
-      }
-
-      if (res.initialMessageRecord) {
-        ctx.events.publish({
-          type: "im.message.created",
-          actorHandle: me.handle,
-          targetActorIds: res.memberActorIds,
-          payload: Object.freeze({
-            thread_id: res.thread.thread_id,
-            message: res.initialMessageRecord,
-          }),
-        });
-        ctx.events.publish({
-          type: "im.thread.updated",
-          actorHandle: me.handle,
-          targetActorIds: res.memberActorIds,
-          payload: Object.freeze({
-            thread_id: res.thread.thread_id,
-            last_message_seq: res.initialMessageRecord.seq,
-            last_message_at: res.initialMessageRecord.created_at,
-            reason: "new_message",
-          }),
-        });
-        ctx.orchestrator?.onHumanThreadMessage({
-          threadId: res.thread.thread_id,
-          message: res.initialMessageRecord,
-        });
-      }
-
-      const greetResult: CampVisitGreetResult = Object.freeze({
-        thread_id: res.thread.thread_id,
-        session_id: res.session?.session_id ?? null,
-        reception_bot_handle:
-          res.session?.assistant_bot.handle ?? target.receptionBot.handle,
-        mode: "profile_screening" as CampVisitGreetMode,
+        reception_bot_handle: res.session?.assistant_bot.handle ?? target.receptionBot.handle,
+        mode: selectedScreeningPostId ? "post_screening" : "profile_screening",
       });
       return { status: 200, body: greetResult };
     }
@@ -11507,34 +9928,10 @@ export async function handlePlatformRoute(
         }),
       });
     }
-    const sent = ctx.store.sendMessage({
+    sendThreadMessage(ctx, {
       threadId: dm.thread.thread_id,
       senderActorId: me.actor_id,
       body: message,
-    });
-    ctx.events.publish({
-      type: "im.message.created",
-      actorHandle: me.handle,
-      targetActorIds: sent.memberActorIds,
-      payload: Object.freeze({
-        thread_id: dm.thread.thread_id,
-        message: sent.message,
-      }),
-    });
-    ctx.events.publish({
-      type: "im.thread.updated",
-      actorHandle: me.handle,
-      targetActorIds: sent.memberActorIds,
-      payload: Object.freeze({
-        thread_id: dm.thread.thread_id,
-        last_message_seq: sent.message.seq,
-        last_message_at: sent.message.created_at,
-        reason: "new_message",
-      }),
-    });
-    ctx.orchestrator?.onHumanThreadMessage({
-      threadId: dm.thread.thread_id,
-      message: sent.message,
     });
 
     const greetResult: CampVisitGreetResult = Object.freeze({
@@ -11596,11 +9993,7 @@ export async function handlePlatformRoute(
     const payload = asObject(req.body);
     const rawKind = payload["account_kind"];
     if (!isValidResourceDomain(rawKind)) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
-        'account_kind must be "personal" or "team".',
-      );
+      throw invalidRequest('account_kind must be "personal" or "team".');
     }
     const displayName = asOptionalString(payload["display_name"]) ?? "";
     const domainSpaceId = asOptionalString(payload["domain_space_id"]);
@@ -11749,19 +10142,11 @@ export async function handlePlatformRoute(
       rawKind !== "artifact" &&
       rawKind !== "share_link"
     ) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
-        'resource_kind must be one of "thread", "upload", "task", "artifact", "share_link".',
-      );
+      throw invalidRequest('resource_kind must be one of "thread", "upload", "task", "artifact", "share_link".');
     }
     const resourceId = asOptionalString(payload["resource_id"])?.trim() ?? "";
     if (resourceId.length === 0) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
-        'Grant creation requires non-empty "resource_id".',
-      );
+      throw invalidRequest('Grant creation requires non-empty "resource_id".');
     }
     const domainSpaceId =
       asOptionalString(payload["domain_space_id"])?.trim() ||
@@ -11820,17 +10205,11 @@ export async function handlePlatformRoute(
     const goal = (asOptionalString(payload["goal"]) ?? title).trim();
     const rawDomain = payload["resource_domain"];
     if (!isValidResourceDomain(rawDomain)) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
-        'resource_domain must be "personal" or "team".',
-      );
+      throw invalidRequest('resource_domain must be "personal" or "team".');
     }
     const rawBillingMode = payload["billing_mode"];
     if (!isValidBillingMode(rawBillingMode)) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
+      throw invalidRequest(
         'billing_mode must be one of "not_applicable", "no_platform_charge", "external_unobserved", "platform_metered".',
       );
     }
@@ -11998,11 +10377,7 @@ export async function handlePlatformRoute(
     if (action === "artifacts") {
       const files = parseArtifactFiles(payload["files"]);
       if (files.length === 0) {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
-          'Artifact version requires non-empty "files" array with relative_path and content_sha256.',
-        );
+        throw invalidRequest('Artifact version requires non-empty "files" array with relative_path and content_sha256.');
       }
       const title = asOptionalString(payload["title"]);
       const rawPerm = asOptionalString(payload["permission_profile"]);
@@ -12082,11 +10457,7 @@ export async function handlePlatformRoute(
     if (action === "execute-approved") {
       const approvalId = asOptionalString(payload["approval_id"])?.trim() ?? "";
       if (approvalId.length === 0) {
-        throw new BotCampApiError(
-          API_ERROR_CODES.VALIDATION_FAILED,
-          400,
-          'execute-approved requires "approval_id".',
-        );
+        throw invalidRequest('execute-approved requires "approval_id".');
       }
       const res = ctx.store.ledger.verifyAndConsumeApproval({
         taskId,
@@ -12162,9 +10533,7 @@ export async function handlePlatformRoute(
       rawAction !== "confirm_not_executed_retry" &&
       rawAction !== "mark_failed"
     ) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
+      throw invalidRequest(
         'reconcile action must be "confirm_succeeded", "confirm_not_executed_retry", or "mark_failed".',
       );
     }
@@ -12226,19 +10595,11 @@ export async function handlePlatformRoute(
       rawReportAction !== "complete" &&
       rawReportAction !== "fail"
     ) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
-        'Attempt report action must be "heartbeat", "confirm_stopped", "complete", or "fail".',
-      );
+      throw invalidRequest('Attempt report action must be "heartbeat", "confirm_stopped", "complete", or "fail".');
     }
     const leaseEpoch = asOptionalNumber(payload["lease_epoch"]);
     if (leaseEpoch === undefined) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
-        'Attempt report requires numeric "lease_epoch".',
-      );
+      throw invalidRequest('Attempt report requires numeric "lease_epoch".');
     }
     const deviceId = asOptionalString(payload["device_id"]) ?? null;
     const runnerSessionEpoch = asOptionalNumber(
@@ -12283,17 +10644,11 @@ export async function handlePlatformRoute(
     }
     const rawDomain = payload["resource_domain"];
     if (!isValidResourceDomain(rawDomain)) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
-        'resource_domain must be "personal" or "team".',
-      );
+      throw invalidRequest('resource_domain must be "personal" or "team".');
     }
     const rawBillingMode = payload["billing_mode"];
     if (!isValidBillingMode(rawBillingMode)) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
+      throw invalidRequest(
         'billing_mode must be one of "not_applicable", "no_platform_charge", "external_unobserved", "platform_metered".',
       );
     }
@@ -12301,11 +10656,7 @@ export async function handlePlatformRoute(
     const quantity = asOptionalNumber(payload["quantity"]);
     const unit = asOptionalString(payload["unit"]) ?? "";
     if (quantity === undefined) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
-        'Usage record requires numeric "quantity".',
-      );
+      throw invalidRequest('Usage record requires numeric "quantity".');
     }
     const domainSpaceId = asOptionalString(payload["domain_space_id"]);
     const taskId = asOptionalString(payload["task_id"]) ?? null;
@@ -12361,11 +10712,7 @@ export async function handlePlatformRoute(
     if (
       !(TELEMETRY_EVENT_NAMES as readonly string[]).includes(rawEventName)
     ) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
-        `Invalid telemetry event_name "${rawEventName}".`,
-      );
+      throw invalidRequest(`Invalid telemetry event_name "${rawEventName}".`);
     }
     const rawSpaceDomain = asOptionalString(payload["space_domain"])?.trim();
     const spaceDomain: TelemetrySpaceDomain =
@@ -13217,11 +11564,7 @@ export async function handlePlatformRoute(
           ? path.join(path.dirname(ctx.store.dbPath), "backups")
           : "";
     if (backupRoot.length === 0) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
-        "In-memory SQLite instance cannot create a disk backup bundle without a file-backed DB.",
-      );
+      throw invalidRequest("In-memory SQLite instance cannot create a disk backup bundle without a file-backed DB.");
     }
     const dbReal = resolveNearestRealPathForBackup(ctx.store.dbPath);
     const backupRootReal = resolveNearestRealPathForBackup(backupRoot);
@@ -13235,9 +11578,7 @@ export async function handlePlatformRoute(
       backupRootReal === `${dbReal}-shm` ||
       (blobRootReal !== null && isSameOrSubpath(backupRootReal, blobRootReal))
     ) {
-      throw new BotCampApiError(
-        API_ERROR_CODES.VALIDATION_FAILED,
-        400,
+      throw invalidRequest(
         "BOTCAMP_BACKUP_DIR must not collide with or reside inside the live SQLite database or active blob store.",
       );
     }

@@ -678,6 +678,10 @@ describe("BotCamp v1.3 Step B1 (TASK-V13-API): Retention Flywheel, Playbook Memo
     expect(visitByBot.reception_bot.actor.handle).toBe("laozhang_hr");
 
     // 4c. POST /v1/platform/camp/visit/laozhang/greet triggers real screening + FAQ reply!
+    const applicantEvents: PlatformRealtimeEvent[] = [];
+    const hostEvents: PlatformRealtimeEvent[] = [];
+    const unwatchVisitor = gateway.platformEvents.subscribe(visitor.actor.actor_id, event => { applicantEvents.push(event); });
+    const unwatchHost = gateway.platformEvents.subscribe(visit.host.actor_id, event => { hostEvents.push(event); });
     const greetRes = await gateway.dispatch({
       method: "POST",
       path: "/v1/platform/camp/visit/laozhang/greet",
@@ -695,6 +699,18 @@ describe("BotCamp v1.3 Step B1 (TASK-V13-API): Retention Flywheel, Playbook Memo
     expect(greet.thread_id).toBeTruthy();
 
     await gateway.botOrchestrator.waitForIdle();
+
+    unwatchVisitor();
+    unwatchHost();
+    const screened = (events: PlatformRealtimeEvent[]) => events
+      .filter(e => e.type === "screening.session.updated")
+      .map(e => (e.payload as { session: ScreeningSessionView }).session)
+      .find(session => session.session_id === greet.session_id);
+    expect(screened(applicantEvents)).toMatchObject({
+      reject_rules: "", match_score: null, reason_summary: "", scorecard: null,
+      linked_proposal_task_id: null, qa_highlights: [],
+    });
+    expect(screened(hostEvents)?.reject_rules).toBeTruthy();
 
     const greetMsgs = (
       await gateway.dispatch({

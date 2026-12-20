@@ -34,13 +34,14 @@ export interface PlatformRealtimeEvent<T = unknown> {
 export interface PlatformEventAccessChecks {
   readonly quietGroupMessage?: (room: string, viewer: string, sender: string, event: PlatformRealtimeEvent, blocked: boolean) => unknown | null;
   readonly canReadPost?: (postId:string, viewer:string) => boolean;
+  readonly projectThreadMessage?: (threadId: string, messageId: string, viewerActorId: string) => unknown | null;
   readonly isBlockedBetween?: (actorA: string, actorB: string) => boolean;
   readonly resolveActorIdByHandle?: (handle: string) => string | null;
   readonly canAccessThread?: (threadId: string, actorId: string) => boolean;
 }
 
-interface StoredRealtimeEvent {
-  readonly event: PlatformRealtimeEvent;
+interface StoredRealtimeEvent<T = unknown> {
+  readonly event: PlatformRealtimeEvent<T>;
   readonly targetActorIds: ReadonlySet<string> | null;
   readonly senderActorId: string | null;
   readonly threadId: string | null;
@@ -49,9 +50,20 @@ interface StoredRealtimeEvent {
 
 interface PendingDispatchItem {
   readonly stored: StoredRealtimeEvent;
-  readonly preformattedFrame: string;
-  readonly matchedSubscribers: readonly SubscriberEntry[];
-  cursor: number;
+  readonly recipients: IterableIterator<SubscriberEntry>;
+  frame?: string;
+}
+
+interface Publication<T> {
+  readonly type: PlatformEventType;
+  readonly actorHandle?: string | null;
+  readonly senderActorId?: string | null;
+  readonly threadId?: string | null;
+  readonly targetActorIds?: readonly string[] | null;
+  readonly payload: T;
+  readonly timestamp?: string;
+  readonly transformForSubscriber?: (actorId: string) => T | null;
+  readonly projectedMessageId?: string;
 }
 
 export interface ActiveTyperView {
@@ -73,15 +85,31 @@ interface TypingEntry {
   readonly timer: ReturnType<typeof setTimeout>;
 }
 
+interface SubscriptionOptions {
+  readonly sessionToken?: string | null;
+  readonly onEvict?: () => void;
+}
+
 interface SubscriberEntry {
-  readonly subscriberId: string;
   readonly actorId: string;
   readonly sessionToken: string | null;
-  readonly listener: (
-    event: PlatformRealtimeEvent,
-    preformattedFrame: string,
-  ) => void;
+  readonly joinedAfter: number;
+  readonly listener: (event: PlatformRealtimeEvent, frame: string) => void;
+  readonly checks?: PlatformEventAccessChecks;
   readonly onEvict?: () => void;
+}
+
+type SubscriberIndex = Map<string, Set<SubscriberEntry>>;
+
+function indexSubscriber(index: SubscriberIndex, key: string, sub: SubscriberEntry): void {
+  const group = index.get(key);
+  if (group) group.add(sub);
+  else index.set(key, new Set([sub]));
+}
+
+function unindexSubscriber(index: SubscriberIndex, key: string, sub: SubscriberEntry): void {
+  const group = index.get(key);
+  if (group?.delete(sub) && group.size === 0) index.delete(key);
 }
 
 const DEFAULT_TYPING_TTL_MS = 5_000;
@@ -93,6 +121,13 @@ const SSE_FANOUT_SYNC_THRESHOLD = 16;
 const SSE_FANOUT_BATCH_SIZE = 64;
 const SSE_MAX_PENDING_FRAMES = 32;
 const SSE_MAX_PENDING_BYTES = 512 * 1024;
+
+// Private event producers must resolve an explicit audience. In particular a
+// missing job owner cannot turn a workspace notification into a broadcast.
+const PRIVATE_EVENTS = new Set<PlatformEventType>([
+  "im.message.created", "im.message.updated", "im.thread.updated", "im.typing", "im.read",
+  "workspace.task.updated", "screening.session.updated", "cli.memory.updated",
+]);
 
 export class SseSubscriberLimitError extends Error {
   readonly httpStatus = 429;
@@ -153,25 +188,26 @@ export interface ExternalEventEnvelope<T = unknown> {
   readonly payload: T;
   readonly timestamp: string;
   readonly event_id?: string;
+  /** A peer with the same store can hydrate this reference for each viewer. */
+  readonly projected_message_id?: string;
 }
 
 export interface ExternalEventBusAdapter {
   publish(envelope: ExternalEventEnvelope): void | Promise<void>;
   subscribe(
     onEnvelope: (envelope: ExternalEventEnvelope) => void,
+    /** Non-durable transports call this after a gap in their subscription. */
+    onResubscribe?: () => void,
   ): () => void;
   close?(): void | Promise<void>;
 }
 
-export interface PlatformEventHubOptions {
+export interface PlatformEventHubOptions extends PlatformEventAccessChecks {
   readonly nodeId?: string;
   readonly externalBus?: ExternalEventBusAdapter;
   readonly maxHistorySize?: number;
   readonly maxSubscribersTotal?: number;
   readonly maxSubscribersPerActor?: number;
-  readonly isBlockedBetween?: (actorA: string, actorB: string) => boolean;
-  readonly resolveActorIdByHandle?: (handle: string) => string | null;
-  readonly canAccessThread?: (threadId: string, actorId: string) => boolean;
 }
 
 /**
@@ -220,15 +256,15 @@ export class PlatformEventHub {
   readonly nodeId: string;
   private nextSeq = 1;
   private readonly serverEpoch = `ep_${randomUUID().slice(0, 12)}`;
-  private readonly subscribers = new Map<string, SubscriberEntry>();
-  private readonly subscriberIdsByActor = new Map<string, Set<string>>();
+  private readonly subscribers = new Set<SubscriberEntry>();
+  private readonly byActor: SubscriberIndex = new Map();
+  private readonly bySession: SubscriberIndex = new Map();
   private readonly history: StoredRealtimeEvent[] = [];
   private readonly maxHistorySize: number;
   private readonly maxSubscribersTotal: number;
   private readonly maxSubscribersPerActor: number;
   private readonly typingEntries = new Map<string, TypingEntry>();
-  private readonly activeSseCleanups = new Set<() => void>();
-  private readonly sseKeepaliveWriters = new Set<() => void>();
+  private readonly sseWriters = new Map<() => void, () => void>();
   private readonly dispatchQueue: PendingDispatchItem[] = [];
   private dispatchScheduled = false;
   private readonly externalBus: ExternalEventBusAdapter | null;
@@ -242,6 +278,7 @@ export class PlatformEventHub {
   private canAccessThread: ((threadId: string, actorId: string) => boolean) | null =
     null;
   private canReadPost?: PlatformEventAccessChecks["canReadPost"];
+  private projectThreadMessage: PlatformEventAccessChecks["projectThreadMessage"];
   private droppedSlowTotal = 0;
   private closed = false;
 
@@ -266,6 +303,7 @@ export class PlatformEventHub {
       "BOTCAMP_SSE_MAX_SUBSCRIBERS_PER_ACTOR",
       DEFAULT_MAX_SUBSCRIBERS_PER_ACTOR,
     );
+    this.projectThreadMessage = options?.projectThreadMessage;
     this.isBlockedBetween = options?.isBlockedBetween ?? null;
     this.resolveActorIdByHandle = options?.resolveActorIdByHandle ?? null;
     this.canAccessThread = options?.canAccessThread ?? null;
@@ -278,8 +316,15 @@ export class PlatformEventHub {
         if (envelope.origin_node_id === this.nodeId) {
           return;
         }
+        const project = this.projectThreadMessage;
+        const { thread_id: threadId, projected_message_id: messageId } = envelope;
+        const lookup = envelope.type === "sync.applied" && threadId && messageId &&
+          envelope.target_actor_ids && project && this.canAccessThread
+          ? (viewer: string) => project(threadId, messageId, viewer)
+          : undefined;
         this.publishLocal({
-          type: envelope.type,
+          type: lookup ? "im.message.created" : envelope.type,
+          ...(lookup ? { transformForSubscriber: lookup } : {}),
           actorHandle: envelope.actor_handle,
           ...(envelope.sender_actor_id !== undefined
             ? { senderActorId: envelope.sender_actor_id }
@@ -288,9 +333,15 @@ export class PlatformEventHub {
             ? { threadId: envelope.thread_id }
             : {}),
           targetActorIds: envelope.target_actor_ids,
-          payload: envelope.payload,
+          payload: lookup ? { message: { message_id: messageId } } : envelope.payload,
           timestamp: envelope.timestamp,
         });
+      }, () => {
+        if (this.closed) return;
+        // A pub/sub transport cannot replay the disconnected interval. Only
+        // local clients re-fetch their authorized views. Never republish this.
+        this.publishLocal({ type: "sync.applied", payload: Object.freeze({}) });
+        this.publishLocal({ type: "region.updated", payload: Object.freeze({}) });
       });
     }
   }
@@ -298,6 +349,9 @@ export class PlatformEventHub {
   configureAccessChecks(checks: PlatformEventAccessChecks): void {
     if (checks.quietGroupMessage !== undefined) this.quietGroupMessage=checks.quietGroupMessage;
     if (checks.canReadPost) this.canReadPost = checks.canReadPost;
+    if (checks.projectThreadMessage !== undefined) {
+      this.projectThreadMessage = checks.projectThreadMessage;
+    }
     if (checks.isBlockedBetween !== undefined) {
       this.isBlockedBetween = checks.isBlockedBetween;
     }
@@ -359,31 +413,52 @@ export class PlatformEventHub {
     };
   }
 
+  formatWelcome(
+    handle: string,
+    negotiation: ReturnType<PlatformEventHub["computeSseNegotiation"]>,
+    replaying: boolean,
+    id = `conn_${randomUUID().slice(0, 8)}`,
+  ): string {
+    const { latestSeq, historyFloor, resetRequired } = negotiation;
+    // A reconnect must not advance Last-Event-ID past any missing frames.
+    return formatSseFrame({
+      id, type: "connected", seq: latestSeq, timestamp: new Date().toISOString(),
+      actor_handle: handle,
+      payload: {
+        handle, seq: latestSeq, latest_seq: latestSeq, server_epoch: this.serverEpoch,
+        history_floor: historyFloor, reset_required: resetRequired,
+      },
+    }, { omitId: replaying });
+  }
+
   private ensureSharedHeartbeatRunning(): void {
-    if (
-      this.closed ||
-      this.sharedHeartbeatTimer !== null ||
-      this.sseKeepaliveWriters.size === 0
-    ) {
-      return;
-    }
-    this.sharedHeartbeatTimer = setInterval(() => {
-      for (const writeKeepalive of [...this.sseKeepaliveWriters]) {
-        try {
-          writeKeepalive();
-        } catch {
-          // Isolate broken writer from shared heartbeat loop
+    if (this.closed || this.sharedHeartbeatTimer || !this.sseWriters.size) return;
+    // Session validity checks can be synchronous SQL. Yield between groups
+    // instead of checking every open HTTP connection in a single turn.
+    let batch: IterableIterator<() => void> | undefined;
+    const pulse = () => {
+      if (!batch || this.closed || this.sharedHeartbeatTimer !== timer) return;
+      for (let i = 0; i < SSE_FANOUT_BATCH_SIZE; i++) {
+        const next = batch.next();
+        if (next.done) {
+          batch = undefined;
+          return;
         }
+        try { next.value(); } catch { /* Isolate broken sockets. */ }
+      }
+      setImmediate(pulse);
+    };
+    const timer = setInterval(() => {
+      if (!batch) {
+        batch = this.sseWriters.values();
+        pulse();
       }
     }, SSE_KEEPALIVE_INTERVAL_MS);
-    this.sharedHeartbeatTimer.unref();
+    this.sharedHeartbeatTimer = timer.unref();
   }
 
   private stopSharedHeartbeatIfIdle(): void {
-    if (
-      this.sseKeepaliveWriters.size === 0 &&
-      this.sharedHeartbeatTimer !== null
-    ) {
+    if (!this.sseWriters.size && this.sharedHeartbeatTimer) {
       clearInterval(this.sharedHeartbeatTimer);
       this.sharedHeartbeatTimer = null;
     }
@@ -440,12 +515,8 @@ export class PlatformEventHub {
   private resolveDeliveryForActor(
     stored: StoredRealtimeEvent,
     actorId: string,
-    defaultFrame: string | null,
     checks?: PlatformEventAccessChecks,
-  ): {
-    readonly event: PlatformRealtimeEvent;
-    readonly frame: string;
-  } | null {
+  ): PlatformRealtimeEvent | null {
     if (this.invalidated.has(stored)) return null;
     if (stored.targetActorIds !== null && !stored.targetActorIds.has(actorId)) {
       return null;
@@ -486,129 +557,82 @@ export class PlatformEventHub {
       if (transformedPayload === null || transformedPayload === undefined) {
         return null;
       }
-      const customizedEvent: PlatformRealtimeEvent = Object.freeze({
-        id: stored.event.id,
-        seq: stored.event.seq,
-        type: stored.event.type,
-        timestamp: stored.event.timestamp,
-        actor_handle: stored.event.actor_handle,
-        payload: transformedPayload,
-      });
-      return {
-        event: customizedEvent,
-        frame: formatSseFrame(customizedEvent),
-      };
+      return Object.freeze({ ...stored.event, payload: transformedPayload });
     }
-
-    return {
-      event: stored.event,
-      frame: defaultFrame ?? formatSseFrame(stored.event),
-    };
+    return stored.event;
   }
 
-  private deliverStoredToSubscriber(
-    stored: StoredRealtimeEvent,
-    defaultFrame: string,
-    sub: SubscriberEntry,
-  ): void {
-    if (this.closed || !this.subscribers.has(sub.subscriberId)) {
+  // Membership is read lazily. A connection joining while an old frame waits
+  // in the FIFO may replay it from history but must never get it live as well.
+  private *recipients(stored: StoredRealtimeEvent): IterableIterator<SubscriberEntry> {
+    const targets = stored.targetActorIds;
+    if (targets && targets.size < this.subscribers.size) {
+      for (const actor of targets) {
+        const group = this.byActor.get(actor);
+        if (!group) continue;
+        for (const sub of group) {
+          if (sub.joinedAfter >= stored.event.seq) break;
+          yield sub;
+        }
+      }
+    } else {
+      for (const sub of this.subscribers) {
+        if (sub.joinedAfter >= stored.event.seq) break;
+        if (!targets || targets.has(sub.actorId)) yield sub;
+      }
+    }
+  }
+
+  private dispatchNext(): void {
+    const pending = this.dispatchQueue[0];
+    if (!pending) return;
+    const next = pending.recipients.next();
+    if (next.done) {
+      this.dispatchQueue.shift();
       return;
     }
-    const resolved = this.resolveDeliveryForActor(
-      stored,
-      sub.actorId,
-      defaultFrame,
-    );
-    if (!resolved) {
-      return;
-    }
+    const sub = next.value;
+    if (!this.subscribers.has(sub)) return;
+    const event = this.resolveDeliveryForActor(pending.stored, sub.actorId, sub.checks);
+    if (!event || this.closed || !this.subscribers.has(sub)) return;
     try {
-      sub.listener(resolved.event, resolved.frame);
-    } catch {
-      // Isolate misbehaving listener from the fanout loop
-    }
+      // Serialized projections are never shared between recipients.
+      const frame = event === pending.stored.event
+        ? pending.frame ??= formatSseFrame(event)
+        : formatSseFrame(event);
+      sub.listener(event, frame);
+    } catch { /* Isolate a broken subscriber from subsequent deliveries. */ }
   }
 
   private drainDispatchQueue(): void {
-    this.dispatchScheduled = false;
-    if (this.closed) {
-      this.dispatchQueue.length = 0;
-      return;
-    }
-    let remainingBudget = SSE_FANOUT_BATCH_SIZE;
-    while (
-      remainingBudget > 0 &&
-      this.dispatchQueue.length > 0 &&
-      !this.closed
-    ) {
-      const current = this.dispatchQueue[0];
-      if (!current) {
-        this.dispatchQueue.shift();
-        continue;
-      }
-      const end = Math.min(
-        current.cursor + remainingBudget,
-        current.matchedSubscribers.length,
-      );
-      const batchCount = end - current.cursor;
-      for (; current.cursor < end; current.cursor += 1) {
-        const sub = current.matchedSubscribers[current.cursor];
-        if (sub) {
-          this.deliverStoredToSubscriber(
-            current.stored,
-            current.preformattedFrame,
-            sub,
-          );
-        }
-      }
-      remainingBudget -= batchCount;
-      if (current.cursor >= current.matchedSubscribers.length) {
-        this.dispatchQueue.shift();
-      }
-    }
-    if (this.dispatchQueue.length > 0 && !this.closed) {
-      this.dispatchScheduled = true;
-      setImmediate(() => {
-        this.drainDispatchQueue();
-      });
+    let remaining = SSE_FANOUT_BATCH_SIZE;
+    while (this.dispatchQueue.length && remaining-- > 0) this.dispatchNext();
+    if (this.dispatchQueue.length) {
+      setImmediate(() => this.drainDispatchQueue());
+    } else {
+      this.dispatchScheduled = false;
     }
   }
 
-  publish<T>(params: {
-    readonly type: PlatformEventType;
-    readonly actorHandle?: string | null;
-    readonly senderActorId?: string | null;
-    readonly threadId?: string | null;
-    readonly targetActorIds?: readonly string[] | null;
-    readonly payload: T;
-    readonly timestamp?: string;
-    readonly transformForSubscriber?: (actorId: string) => T | null;
-  }): PlatformRealtimeEvent<T> {
-    const event = this.publishLocal(params);
+  publish<T>(params: Publication<T>): PlatformRealtimeEvent<T> {
+    const { event, senderActorId, threadId, targetActorIds } = this.publishLocal(params);
 
-    if (this.externalBus && !this.closed) {
-      const resolvedSenderId = this.resolveSenderActorId(
-        params.senderActorId,
-        params.actorHandle,
-      );
-      const inferredThreadId = this.inferThreadId(
-        params.type,
-        params.payload,
-        params.threadId,
-      );
-      const envelope: ExternalEventEnvelope<T> = Object.freeze({
+    if (this.externalBus && !this.closed && targetActorIds?.size !== 0) {
+      // Functions cannot cross a bus. Never serialize the sender's privileged
+      // view as a substitute. Peers without projection support receive the same
+      // refresh signal as the Redis adapter and re-fetch via authenticated APIs.
+      const projected = params.transformForSubscriber !== undefined;
+      const privateProjection = projected && targetActorIds !== null;
+      const envelope: ExternalEventEnvelope = Object.freeze({
         origin_node_id: this.nodeId,
-        type: event.type,
+        type: privateProjection ? "sync.applied" : event.type,
+        ...(privateProjection && event.type === "im.message.created" && params.projectedMessageId
+          ? { projected_message_id: params.projectedMessageId } : {}),
         actor_handle: event.actor_handle,
-        ...(resolvedSenderId !== null
-          ? { sender_actor_id: resolvedSenderId }
-          : {}),
-        ...(inferredThreadId !== null ? { thread_id: inferredThreadId } : {}),
-        target_actor_ids:
-          params.targetActorIds !== undefined && params.targetActorIds !== null
-            ? Object.freeze([...params.targetActorIds])
-            : null,
-        payload: event.payload,
+        ...(senderActorId !== null ? { sender_actor_id: senderActorId } : {}),
+        ...(threadId !== null ? { thread_id: threadId } : {}),
+        target_actor_ids: targetActorIds ? Object.freeze([...targetActorIds]) : null,
+        payload: projected ? Object.freeze({}) : event.payload,
         timestamp: event.timestamp,
         event_id: event.id,
       });
@@ -651,23 +675,12 @@ export class PlatformEventHub {
       this.invalidated.add(entry);
       return true;
     };
-    for (let i = this.history.length - 1; i >= 0; i--) {
-      const entry = this.history[i];
-      if (entry && invalidate(entry)) this.history.splice(i, 1);
-    }
+    // Replay indexes this bounded array by sequence. Keep invalid slots until eviction.
+    for (const entry of this.history) invalidate(entry);
     for (const item of this.dispatchQueue) invalidate(item.stored);
   }
 
-  private publishLocal<T>(params: {
-    readonly type: PlatformEventType;
-    readonly actorHandle?: string | null;
-    readonly senderActorId?: string | null;
-    readonly threadId?: string | null;
-    readonly targetActorIds?: readonly string[] | null;
-    readonly payload: T;
-    readonly timestamp?: string;
-    readonly transformForSubscriber?: (actorId: string) => T | null;
-  }): PlatformRealtimeEvent<T> {
+  private publishLocal<T>(params: Publication<T>): StoredRealtimeEvent<T> {
     const seq = this.nextSeq++;
     const event: PlatformRealtimeEvent<T> = Object.freeze({
       id: `evt_${String(seq)}_${randomUUID().slice(0, 8)}`,
@@ -678,10 +691,9 @@ export class PlatformEventHub {
       payload: params.payload,
     });
 
-    const targetSet =
-      params.targetActorIds !== undefined && params.targetActorIds !== null
-        ? new Set(params.targetActorIds)
-        : null;
+    const targetSet = params.targetActorIds == null && !PRIVATE_EVENTS.has(params.type)
+      ? null
+      : new Set(params.targetActorIds ?? []);
     const senderActorId = this.resolveSenderActorId(
       params.senderActorId,
       params.actorHandle,
@@ -692,7 +704,7 @@ export class PlatformEventHub {
       params.threadId,
     );
 
-    const stored: StoredRealtimeEvent = {
+    const stored: StoredRealtimeEvent<T> = {
       event,
       targetActorIds: targetSet,
       senderActorId,
@@ -713,180 +725,87 @@ export class PlatformEventHub {
       this.history.shift();
     }
 
-    // Pre-serialize default SSE frame once when no per-subscriber transform is needed
-    const preformattedFrame = stored.transformForSubscriber
-      ? ""
-      : formatSseFrame(event);
-    const matchedSubscribers: SubscriberEntry[] = [];
-    for (const sub of this.subscribers.values()) {
-      if (targetSet !== null && !targetSet.has(sub.actorId)) {
-        continue;
+    if (!this.closed && this.subscribers.size && targetSet?.size !== 0) {
+      // Keep just an iterator per waiting event, not a copy of every listener.
+      // When producers outpace dispatch, complete the oldest deliveries inline
+      // to bound queue growth without silently losing a committed event.
+      this.dispatchQueue.push({ stored, recipients: this.recipients(stored) });
+      while (this.dispatchQueue.length > this.maxHistorySize) this.dispatchNext();
+      if (!this.dispatchScheduled) {
+        this.dispatchScheduled = true;
+        if (this.subscribers.size <= SSE_FANOUT_SYNC_THRESHOLD) this.drainDispatchQueue();
+        else setImmediate(() => this.drainDispatchQueue());
       }
-      matchedSubscribers.push(sub);
     }
-
-    if (matchedSubscribers.length === 0) {
-      return event;
-    }
-
-    // Strict FIFO ordering: deliver synchronously only when queue is empty and subscriber count is small;
-    // otherwise enqueue onto the single FIFO dispatch queue so Event N finishes across all subscribers
-    // before Event N+1 starts.
-    if (
-      this.dispatchQueue.length === 0 &&
-      this.subscribers.size <= SSE_FANOUT_SYNC_THRESHOLD
-    ) {
-      for (const sub of matchedSubscribers) {
-        this.deliverStoredToSubscriber(stored, preformattedFrame, sub);
-      }
-      return event;
-    }
-
-    this.dispatchQueue.push({
-      stored,
-      preformattedFrame,
-      matchedSubscribers,
-      cursor: 0,
-    });
-    if (!this.dispatchScheduled && !this.closed) {
-      this.dispatchScheduled = true;
-      setImmediate(() => {
-        this.drainDispatchQueue();
-      });
-    }
-
-    return event;
+    return stored;
   }
 
   subscribe(
     actorId: string,
     listener: (event: PlatformRealtimeEvent) => void,
-    options?: {
-      readonly sessionToken?: string | null;
-      readonly onEvict?: () => void;
-    },
+    options?: SubscriptionOptions,
   ): () => void {
-    return this.subscribeWithFrame(
-      actorId,
-      (event) => {
-        listener(event);
-      },
-      options,
-    );
+    return this.subscribeWithFrame(actorId, event => listener(event), options);
   }
 
   private assertCanAcceptSubscriber(actorId: string): void {
+    if (this.closed) throw new Error("Realtime event hub is closed.");
     if (this.subscribers.size >= this.maxSubscribersTotal) {
       throw new SseSubscriberLimitError("global", this.maxSubscribersTotal);
     }
-    const actorSubs = this.subscriberIdsByActor.get(actorId);
+    const actorSubs = this.byActor.get(actorId);
     if (actorSubs && actorSubs.size >= this.maxSubscribersPerActor) {
       throw new SseSubscriberLimitError("actor", this.maxSubscribersPerActor);
     }
   }
 
-  private removeSubscriberById(subscriberId: string): boolean {
-    const existing = this.subscribers.get(subscriberId);
-    if (!existing) {
-      return false;
-    }
-    this.subscribers.delete(subscriberId);
-    const actorSubs = this.subscriberIdsByActor.get(existing.actorId);
-    if (actorSubs) {
-      actorSubs.delete(subscriberId);
-      if (actorSubs.size === 0) {
-        this.subscriberIdsByActor.delete(existing.actorId);
-      }
-    }
+  private removeSubscriber(sub: SubscriberEntry): boolean {
+    if (!this.subscribers.delete(sub)) return false;
+    unindexSubscriber(this.byActor, sub.actorId, sub);
+    if (sub.sessionToken) unindexSubscriber(this.bySession, sub.sessionToken, sub);
     return true;
   }
 
   private subscribeWithFrame(
     actorId: string,
-    listener: (event: PlatformRealtimeEvent, preformattedFrame: string) => void,
-    options?: {
-      readonly sessionToken?: string | null;
-      readonly onEvict?: () => void;
-    },
+    listener: SubscriberEntry["listener"],
+    options?: SubscriptionOptions,
+    checks?: PlatformEventAccessChecks,
   ): () => void {
     this.assertCanAcceptSubscriber(actorId);
-    const subscriberId = `sub_${randomUUID()}`;
-    const trimmedSessionToken = options?.sessionToken?.trim() || null;
-    this.subscribers.set(subscriberId, {
-      subscriberId,
-      actorId,
-      sessionToken: trimmedSessionToken,
-      listener,
+    const sessionToken = options?.sessionToken?.trim() || null;
+    const sub: SubscriberEntry = {
+      actorId, sessionToken, listener, joinedAfter: this.getLatestSeq(),
       ...(options?.onEvict ? { onEvict: options.onEvict } : {}),
-    });
-    let actorSubs = this.subscriberIdsByActor.get(actorId);
-    if (!actorSubs) {
-      actorSubs = new Set<string>();
-      this.subscriberIdsByActor.set(actorId, actorSubs);
-    }
-    actorSubs.add(subscriberId);
-    return () => {
-      this.removeSubscriberById(subscriberId);
+      ...(checks ? { checks } : {}),
     };
+    this.subscribers.add(sub);
+    indexSubscriber(this.byActor, actorId, sub);
+    if (sessionToken) indexSubscriber(this.bySession, sessionToken, sub);
+    return () => { this.removeSubscriber(sub); };
+  }
+
+  private evict(group: Set<SubscriberEntry> | undefined, keep?: string): number {
+    if (!group) return 0;
+    let evicted = 0;
+    for (const sub of [...group]) {
+      if (sub.sessionToken === keep || !this.removeSubscriber(sub)) continue;
+      evicted++;
+      try { sub.onEvict?.(); } catch { /* Continue evicting other sessions. */ }
+    }
+    return evicted;
   }
 
   evictSubscribersBySessionToken(sessionToken: string): number {
-    const trimmed = sessionToken.trim();
-    if (trimmed.length === 0) {
-      return 0;
-    }
-    let evicted = 0;
-    for (const sub of [...this.subscribers.values()]) {
-      if (sub.sessionToken === trimmed) {
-        this.removeSubscriberById(sub.subscriberId);
-        evicted += 1;
-        try {
-          sub.onEvict?.();
-        } catch {
-          // Isolate eviction cleanup errors
-        }
-      }
-    }
-    return evicted;
+    return this.evict(this.bySession.get(sessionToken.trim()));
   }
 
   evictSubscribersForActor(actorId: string): number {
-    let evicted = 0;
-    for (const sub of [...this.subscribers.values()]) {
-      if (sub.actorId === actorId) {
-        this.removeSubscriberById(sub.subscriberId);
-        evicted += 1;
-        try {
-          sub.onEvict?.();
-        } catch {
-          // Isolate eviction cleanup errors
-        }
-      }
-    }
-    return evicted;
+    return this.evict(this.byActor.get(actorId));
   }
 
-  evictSubscribersForActorExceptSession(
-    actorId: string,
-    keepSessionToken: string | null,
-  ): number {
-    const keepTrimmed = keepSessionToken?.trim() || null;
-    let evicted = 0;
-    for (const sub of [...this.subscribers.values()]) {
-      if (
-        sub.actorId === actorId &&
-        (keepTrimmed === null || sub.sessionToken !== keepTrimmed)
-      ) {
-        this.removeSubscriberById(sub.subscriberId);
-        evicted += 1;
-        try {
-          sub.onEvict?.();
-        } catch {
-          // Isolate eviction cleanup errors
-        }
-      }
-    }
-    return evicted;
+  evictSubscribersForActorExceptSession(actorId: string, keepSessionToken: string | null): number {
+    return this.evict(this.byActor.get(actorId), keepSessionToken?.trim() || undefined);
   }
 
   getEventsSince(
@@ -899,16 +818,8 @@ export class PlatformEventHub {
       if (entry.event.seq <= sinceSeq) {
         continue;
       }
-      const resolved = this.resolveDeliveryForActor(
-        entry,
-        actorId,
-        null,
-        accessChecks,
-      );
-      if (!resolved) {
-        continue;
-      }
-      out.push(resolved.event);
+      const resolved = this.resolveDeliveryForActor(entry, actorId, accessChecks);
+      if (resolved) out.push(resolved);
     }
     return Object.freeze(out);
   }
@@ -922,7 +833,7 @@ export class PlatformEventHub {
   }
 
   getActorSubscriberCount(actorId: string): number {
-    return this.subscriberIdsByActor.get(actorId)?.size ?? 0;
+    return this.byActor.get(actorId)?.size ?? 0;
   }
 
   getSubscriberLimits(): {
@@ -1138,174 +1049,133 @@ export class PlatformEventHub {
 
     let cleaned = false;
     let unsubscribe = (): void => {};
-    let writeKeepalive = (): void => {};
-    let flushPending = (): void => {};
-    const pendingChunks: string[] = [];
-    let pendingBytes = 0;
-    let waitingForDrain = false;
-
-    const cleanup = (): void => {
-      if (cleaned) {
-        return;
-      }
-      cleaned = true;
-      pendingChunks.length = 0;
-      pendingBytes = 0;
-      waitingForDrain = false;
-      if (typeof res.off === "function") {
-        res.off("drain", flushPending);
-      }
-      this.sseKeepaliveWriters.delete(writeKeepalive);
-      this.stopSharedHeartbeatIfIdle();
-      unsubscribe();
-      this.activeSseCleanups.delete(cleanup);
-      if (!res.writableEnded && !res.destroyed) {
-        try {
-          res.end();
-        } catch {
-          // Ignore socket already closed
-        }
-      }
-    };
-
-    const isSessionRevoked = (): boolean => {
-      if (!isSessionStillValid) {
-        return false;
-      }
-      try {
-        return !isSessionStillValid();
-      } catch {
-        return true;
-      }
-    };
-
-    flushPending = (): void => {
-      waitingForDrain = false;
-      if (cleaned || res.writableEnded || res.destroyed || isSessionRevoked()) {
-        cleanup();
-        return;
-      }
-      while (pendingChunks.length > 0) {
-        if (res.writableNeedDrain) {
-          waitingForDrain = true;
-          return;
-        }
-        const next = pendingChunks.shift();
-        if (next === undefined) {
-          break;
-        }
-        pendingBytes -= Buffer.byteLength(next, "utf8");
-        try {
-          const ok = res.write(next);
-          if (!ok || res.writableNeedDrain) {
-            waitingForDrain = true;
-            return;
-          }
-        } catch {
-          cleanup();
-          return;
-        }
-      }
-    };
-
-    if (typeof res.on === "function") {
-      res.on("drain", flushPending);
-    }
-
-    const writeSafe = (chunk: string, isKeepalive = false): void => {
-      if (cleaned || res.writableEnded || res.destroyed || isSessionRevoked()) {
-        cleanup();
-        return;
-      }
-      if (waitingForDrain || res.writableNeedDrain || pendingChunks.length > 0) {
-        if (isKeepalive) {
-          return;
-        }
-        const chunkBytes = Buffer.byteLength(chunk, "utf8");
-        if (
-          pendingChunks.length + 1 > SSE_MAX_PENDING_FRAMES ||
-          pendingBytes + chunkBytes > SSE_MAX_PENDING_BYTES
-        ) {
-          this.droppedSlowTotal += 1;
-          cleanup();
-          return;
-        }
-        pendingChunks.push(chunk);
-        pendingBytes += chunkBytes;
-        waitingForDrain = true;
-        return;
-      }
-      try {
-        const ok = res.write(chunk);
-        if (!ok || res.writableNeedDrain) {
-          waitingForDrain = true;
-        }
-      } catch {
-        cleanup();
-      }
-    };
-
+    // Keep only a cursor for privileged frames. On drain we must resolve the
+    // current permissions and current per-viewer projection, just as in replay.
+    const pending: { seq: number; bytes: number }[] = [];
     const negotiation = this.computeSseNegotiation({
       ...(sinceSeq !== undefined ? { sinceSeq } : {}),
       ...(lastEpoch !== undefined ? { lastEpoch } : {}),
     });
+    const { latestSeq, requestedSinceSeq, resetRequired } = negotiation;
+    let replayAfter = resetRequired ? latestSeq : requestedSinceSeq ?? latestSeq;
+    let welcome: string | undefined;
+    let pendingBytes = 0;
+    let stalledAt: number | undefined;
 
-    const missedEvents =
-      negotiation.requestedSinceSeq !== null && !negotiation.resetRequired
-        ? this.getEventsSince(
-            negotiation.requestedSinceSeq,
-            actorId,
-            accessChecks,
-          )
-        : [];
-
-    const welcomeEvent: PlatformRealtimeEvent = Object.freeze({
-      id: `conn_${randomUUID().slice(0, 8)}`,
-      seq: negotiation.latestSeq,
-      type: "connected",
-      timestamp: new Date().toISOString(),
-      actor_handle: actorHandle,
-      payload: Object.freeze({
-        handle: actorHandle,
-        seq: negotiation.latestSeq,
-        latest_seq: negotiation.latestSeq,
-        server_epoch: this.serverEpoch,
-        history_floor: negotiation.historyFloor,
-        reset_required: negotiation.resetRequired,
-      }),
-    });
-    // Omit `id:` on `connected` when replaying missed events so Last-Event-ID advances monotonically per replayed frame
-    writeSafe(formatSseFrame(welcomeEvent, { omitId: missedEvents.length > 0 }));
-
-    for (const missed of missedEvents) {
-      if (cleaned) {
-        break;
+    const cleanup = (): void => {
+      if (cleaned) return;
+      cleaned = true;
+      pending.length = 0;
+      pendingBytes = 0;
+      res.off?.("drain", flushPending);
+      res.off?.("close", cleanup);
+      res.off?.("error", cleanup);
+      this.sseWriters.delete(cleanup);
+      this.stopSharedHeartbeatIfIdle();
+      unsubscribe();
+      if (!res.writableEnded && !res.destroyed) {
+        try { res.end(); } catch { /* Already disconnected. */ }
       }
-      writeSafe(formatSseFrame(missed));
-    }
+    };
+    const dropSlow = () => {
+      this.droppedSlowTotal++;
+      // end() alone can retain an unwritable socket and its buffered frames.
+      // An interrupted stream resumes from its last complete event ID.
+      try { res.destroy?.(); } finally { cleanup(); }
+    };
+    const live = (): boolean => {
+      try {
+        if (!cleaned && !res.writableEnded && !res.destroyed && (!isSessionStillValid || isSessionStillValid())) return true;
+      } catch { /* A failed session lookup cannot authorize delivery. */ }
+      cleanup();
+      return false;
+    };
+    const write = (chunk: string) => {
+      try {
+        if (!res.write(chunk) || res.writableNeedDrain) stalledAt ??= Date.now();
+      } catch { cleanup(); }
+    };
+    const resolve = (seq: number) => {
+      const stored = this.history[seq - this.getHistoryFloor()];
+      if (!stored || stored.event.seq !== seq) {
+        dropSlow(); // The next handshake will negotiate a full resync.
+        return null;
+      }
+      return this.resolveDeliveryForActor(stored, actorId, accessChecks);
+    };
+    const nextReplay = () => {
+      while (!cleaned && replayAfter < latestSeq) {
+        const event = resolve(++replayAfter);
+        if (event) return event;
+      }
+      return null;
+    };
+    const flushPending = () => {
+      if (!live()) return;
+      if (res.writableNeedDrain) {
+        stalledAt ??= Date.now();
+        return;
+      }
+      stalledAt = undefined;
+      if (welcome) {
+        write(welcome);
+        welcome = undefined;
+      }
+      // Replayed frames use only a cursor. A large history must not immediately
+      // overflow the small live queue when a socket needs its first drain.
+      while (stalledAt === undefined && !cleaned) {
+        let event = nextReplay();
+        const delayedLive = !event;
+        if (delayedLive) {
+          const item = pending.shift();
+          if (!item) break;
+          pendingBytes -= item.bytes;
+          event = resolve(item.seq);
+        }
+        if (!event) continue;
+        try {
+          const frame = formatSseFrame(event);
+          if (delayedLive && Buffer.byteLength(frame) + pendingBytes > SSE_MAX_PENDING_BYTES) return dropSlow();
+          write(frame);
+        } catch { cleanup(); }
+      }
+    };
 
+    res.on?.("drain", flushPending);
+    res.on?.("close", cleanup);
+    res.on?.("error", cleanup);
+    const sendLive = (event: PlatformRealtimeEvent, frame: string): void => {
+      if (!live()) return;
+      if (stalledAt === undefined && !res.writableNeedDrain && !pending.length) return write(frame);
+      const bytes = Buffer.byteLength(frame);
+      if (pending.length >= SSE_MAX_PENDING_FRAMES || pendingBytes + bytes > SSE_MAX_PENDING_BYTES) {
+        return dropSlow();
+      }
+      pending.push({ seq: event.seq, bytes });
+      pendingBytes += bytes;
+      stalledAt ??= Date.now();
+    };
+
+    if (!live()) return cleanup;
+    const first = nextReplay();
+    welcome = this.formatWelcome(actorHandle, negotiation, first !== null);
+    // Recheck even the first projection after a blocked handshake.
+    if (first) replayAfter = first.seq - 1;
+    flushPending();
     if (cleaned) {
       return cleanup;
     }
 
     unsubscribe = this.subscribeWithFrame(
-      actorId,
-      (_event, preformattedFrame) => {
-        writeSafe(preformattedFrame);
-      },
-      {
-        sessionToken: sessionToken ?? null,
-        onEvict: cleanup,
-      },
+      actorId, sendLive,
+      { sessionToken: sessionToken ?? null, onEvict: cleanup }, accessChecks,
     );
-
-    writeKeepalive = (): void => {
-      writeSafe(": keepalive\n\n", true);
-    };
-    this.sseKeepaliveWriters.add(writeKeepalive);
+    this.sseWriters.set(cleanup, () => {
+      if (!live()) return;
+      if (stalledAt !== undefined && Date.now() - stalledAt >= 2 * SSE_KEEPALIVE_INTERVAL_MS) return dropSlow();
+      if (stalledAt === undefined && !res.writableNeedDrain && !pending.length) write(": keepalive\n\n");
+    });
     this.ensureSharedHeartbeatRunning();
-
-    this.activeSseCleanups.add(cleanup);
     return cleanup;
   }
 
@@ -1325,16 +1195,17 @@ export class PlatformEventHub {
       clearInterval(this.sharedHeartbeatTimer);
       this.sharedHeartbeatTimer = null;
     }
-    this.sseKeepaliveWriters.clear();
     for (const entry of this.typingEntries.values()) {
       clearTimeout(entry.timer);
     }
     this.typingEntries.clear();
-    for (const cleanup of [...this.activeSseCleanups]) {
+    for (const cleanup of this.sseWriters.keys()) {
       cleanup();
     }
-    this.activeSseCleanups.clear();
+    this.sseWriters.clear();
+    this.history.length = 0;
     this.subscribers.clear();
-    this.subscriberIdsByActor.clear();
+    this.byActor.clear();
+    this.bySession.clear();
   }
 }

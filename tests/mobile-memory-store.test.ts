@@ -186,6 +186,40 @@ it("rejects unreviewed imports, forged capture authority and sensitive values wi
   expect(single(list())).toEqual(saved);
 });
 
+it("links reviewed originals across providers without changing trust, expiry or live authorization", () => {
+  const { save, list, replace, circle } = setup();
+  const first = { ...note, source:"ChatGPT", capture:{origin:"chat",reviewed:true,locator:"c1:m3"} };
+  const next = { ...note, source:"豆包", days:90, capture:{origin:"original",reviewed:true,locator:"p2"} };
+  const before = single(save(undefined, first));
+  expect(() => save(undefined,next,{...next,text:"请不要保存或分享这条私密需求"})).toThrow(invalid);
+  expect(single(list())).toEqual(before);
+  const after = single(save(undefined,next));
+  expect(after).toMatchObject({id:before.id,version:2,days:2,expiresAt:before.expiresAt,source:first.source,
+    evidence:{verified:false,confidence:before.evidence?.confidence,locator:"c1:m3",
+      alsoFrom:[{source:"豆包",origin:"original",locator:"p2"}]},
+    history:[{event:"created"},{event:"linked"}]});
+  expect(single(save(undefined,next,first))).toEqual(after);
+  expect(() => replace(before, matching)).toThrow(stale);
+  const id = circle("私人活动");
+  const batch = single(save(id,first,next,next));
+  expect(batch.evidence?.alsoFrom?.map(s=>s.source)).toEqual(["豆包"]);
+  expect(save(id,{...next,source:"Claude",days:1}).items).toHaveLength(2);
+  expect(single(list())).toEqual(after);
+  const granted = single(replace(after,{...matching,source:first.source}));
+  expect(save(undefined,{...first,source:"Codex"}).items).toContainEqual(granted);
+  expect(list().items).toHaveLength(2);
+});
+
+it("keeps unanchored or differently qualified claims independent and discards forged corroboration", () => {
+  const {save}=setup();
+  const candidate={...note,source:"ChatGPT",capture:{origin:"chat",reviewed:true}};
+  const view=save(undefined,candidate,{...candidate,basis:"inferred",source:"豆包"},
+    {...candidate,source:"Claude",capture:{origin:"summary",reviewed:true},evidence:{alsoFrom:[{source:"Codex"}]}},
+    {...candidate,text:note.text+"，不要双打",source:"Codex"});
+  expect(view.items).toHaveLength(4);
+  expect(view.items.every(item=>!item.evidence?.alsoFrom)).toBe(true);
+});
+
 it("serializes stale writers, never extends expiry on grants and keeps only 16 metadata revisions", async () => {
   vi.useFakeTimers({ toFake: ["Date"] });
   const { save, list, replace, db } = setup();

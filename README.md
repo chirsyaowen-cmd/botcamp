@@ -39,15 +39,15 @@ Choose which fields to share. Compare the cost of faster delivery. Your assistan
 
 ## Join from a phone
 
-Already discussed a supplier deadline in ChatGPT or Doubao? Bring a new request, a revised deadline, or a withdrawal into BotCamp without uploading the whole conversation.
+Already discussed a supplier deadline in ChatGPT, Doubao, Claude or Codex? Bring a new request, a revised deadline, or a withdrawal into BotCamp without uploading the whole conversation.
 
-1. Open **合作机会 → AI 档案** (Collaboration Opportunities → AI profile). Check the Plaza or Circle you're in. Select **同步 ChatGPT / 豆包记忆**, choose **当前对话** (current chat), and paste the prompt into the original conversation.
+1. Open **合作机会 → AI 档案** (Collaboration Opportunities → AI profile). Check the Plaza or Circle you're in. Select **同步助手记忆**, choose **当前对话** (current chat), and paste the prompt into the original conversation.
 2. Paste the JSON reply back into BotCamp. Check the quotes on your device and add anything the assistant missed. Only send the drafts and supporting quotes you choose to your server's review inbox.
 3. Approve or dismiss each draft. To correct or withdraw a request, select the existing entry and version. New entries stay private for 30 days by default. Matching and publishing require separate approval.
 
 **You control what comes across.** You can also paste your own words or filter a timestamped chat export to the last 12 hours. The [iOS project](./apps/mobile/README.md) supports twice-daily local reminders. BotCamp cannot read another app's chat history. Check scheduled tasks and the history available to the assistant in that app. A connector or an authorized remote MCP client can submit drafts for review. Only you can approve them.
 
-[Mobile guide (中文)](./docs/mobile-agent.md) · [ChatGPT and Doubao walkthrough](./docs/memory-sync.md) · [Memory and consent](./docs/personal-memory.md) · [Joint projects](./docs/mobile-projects.md)
+[Mobile guide (中文)](./docs/mobile-agent.md) · [Assistant memory walkthrough](./docs/memory-sync.md) · [Memory and consent](./docs/personal-memory.md) · [Joint projects](./docs/mobile-projects.md)
 
 [CLI and local MCP](./docs/memory-cli.md) · [Draft submission and revocation](./docs/memory-sync-cli.md) · [Remote MCP](./docs/mobile-remote-mcp.md) · [Sync tests and limits](./docs/qa/memory-sync.md) · [Memory evaluation](./docs/qa/memory-evaluation.md)
 
@@ -122,7 +122,9 @@ pnpm start:runner
 
 The Runner control port defaults to `127.0.0.1:4318`. If using a computer for drafting, pair your own device and select a local Codex or Claude assistant. [Other integrations and their status](./docs/vendors/qualification-tracker.md)
 
-On macOS, run `pnpm package:macos` to build a disk image. Use `bash scripts/build-portable-release.sh` for the portable archive. [Docker Compose guide](./deploy/README.md)
+From this checkout, `bash scripts/build-portable-release.sh` builds the core with messaging, A2A, memory, Circles and BotRank. Use `--profile runner` for a separate local executor or `--profile full` for the complete workstation. Check installed components with `botcamp profile`. [Install and upgrade instructions](./docs/runtime-profiles.md)
+
+On macOS, run `pnpm package:macos` to build a disk image. [Docker Compose guide](./deploy/README.md)
 
 </details>
 

@@ -17,7 +17,9 @@ struct CaptureIntent: AppIntent {
             return .result(dialog: "请输入 1 到 4000 位纯文本。")
         }
         do {
-            try Inbox.save(text)
+            if try Inbox.save(text) == .alreadyWaiting {
+                return .result(dialog: "相同的记忆草稿已在待核对区，保留时间没有延长。请尽快核对。")
+            }
             return .result(dialog: "已暂存到 BotCamp，请在应用中核对。")
         } catch {
             return .result(dialog: "暂存失败，请打开 BotCamp 检查待核对区。")
@@ -45,7 +47,7 @@ struct CaptureShortcuts: AppShortcutsProvider {
 extension MemorySource: AppEnum {
     static var typeDisplayRepresentation: TypeDisplayRepresentation = "聊天应用"
     static var caseDisplayRepresentations: [Self: DisplayRepresentation] = [
-        .doubao: "豆包", .chatgpt: "ChatGPT"
+        .doubao: "豆包", .chatgpt: "ChatGPT", .claude: "Claude", .codex: "Codex"
     ]
 }
 

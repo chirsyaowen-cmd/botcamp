@@ -202,9 +202,9 @@ export default function PersonalAgentPanel({ name, scopeName, circleId, sharedTe
         </div>
         {stage === "empty" && data && <button className="v55-soft pa-sync-entry" data-testid="open-memory-sync"
           type="button" disabled={busy} onClick={() => setSyncInput("")}>
-          <RefreshCw /> 同步 ChatGPT / 豆包记忆 <ArrowRight />
+          <RefreshCw /> 同步助手记忆 <ArrowRight />
         </button>}
-        {importing && <PersonalMemoryImport sharedText={sharedText} busy={busy || !data} top={top} onStage={setStage}
+        {importing && <PersonalMemoryImport archive={current} sharedText={sharedText} busy={busy || !data} top={top} onStage={setStage}
           initialDirect={direct} openSync={setSyncInput}
           clearError={() => setError("")} save={items => void send({ kind: "save", items, confirmed: true })} />}
         {!importing && data && <>
@@ -281,7 +281,7 @@ const origins = {
   original: "原文摘录", chat: "对话摘录", summary: "助手摘要", manual: "手动录入", transfer: "档案迁移",
   outcome: "合作记录", preference: "合作反馈", legacy: "早期档案", edit: "本人修订",
 };
-const events = { created: "新建", edited: "修订", granted: "允许匹配", revoked: "撤回授权", adopted: "采纳建议", legacy: "原有档案" };
+const events = { created: "新建", edited: "修订", linked: "合并来源", granted: "允许匹配", revoked: "撤回授权", adopted: "采纳建议", legacy: "原有档案" };
 
 function fromSuggestion(item: PersonalMemory) {
   return item.evidence?.origin === "outcome" || item.evidence?.origin === "preference";
@@ -294,6 +294,7 @@ function Evidence({ memory }: { memory: PersonalMemory }) {
     <summary>查看来源与修订</summary>
     {evidence && <>
       <small>{origins[evidence.origin]} {evidence.locator} · 记录于 {date(evidence.observedAt)} · 确认于 {date(evidence.confirmedAt)}</small>
+      {evidence.alsoFrom?.map(ref=><small key={ref.source}>同一内容也来自 {ref.source} · {origins[ref.origin]} {ref.locator} · 确认于 {date(ref.confirmedAt)}</small>)}
       {evidence.comparison && <small>{evidence.comparison === "exact" ? "已在本机对照，保存内容与所选原话一致。" : "已在本机对照，保存内容经过改写。"}</small>}
       {!!evidence.redactions && <small>导入时已遮盖 {evidence.redactions} 处内容</small>}
       {!!evidence.spans.length && <>

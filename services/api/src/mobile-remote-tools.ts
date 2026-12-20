@@ -1,4 +1,4 @@
-import { memorySyncPacketLimit, personalPrompt } from "@botcamp/contracts";
+import { isSyncMode, isSyncSource, memorySyncPacketLimit, memoryProviders, syncModes, syncSources, syncTemplate, personalPrompt } from "@botcamp/contracts";
 import type { PlatformStore } from "./platform-store.js";
 import type { ApiGatewayRequest, ApiGatewayResponse } from "./index.js";
 import { botRankFor } from "./botrank/service.js";
@@ -9,8 +9,8 @@ import { access } from "./botrank/store.js";
 export const permissions = {
   "project.review": "读取指定版本的合并成果正文与待复核状态，不能签收",
   "botrank.delegate": "仅向指定对象发送一次已预先批准的试探方案，不能正式报价",
-  "personal.prompt": "获取整理模板，不读取你的记忆或档案",
-  "personal.sync": "把你选定的 ChatGPT 或豆包记忆草稿送到私人待核对列表，不能读档、采纳、修改或删除档案",
+  "personal.prompt": "获取档案或记忆同步模板，不读取你的记忆或档案，也不会创建定时任务",
+  "personal.sync": `把你选定的助手记忆草稿（${memoryProviders.map(p => p.name).join("、")}）送到私人待核对列表，不能读档、采纳、修改或删除档案`,
   "botrank.preview": "根据发来的文字生成匹配预览，不保存或发布",
   "botrank.list": "读取所选范围内已发布的简介及推荐卡片，记录推荐曝光",
   "circle.discover": "查找可发现的圈子，不返回你的加入状态和成员信息",
@@ -45,8 +45,11 @@ function describe(name: Scope) {
     annotations: {readOnlyHint: name !== "botrank.delegate" && name !== "personal.sync", destructiveHint: false, openWorldHint: name === "botrank.delegate"},
     inputSchema: {
       type: "object", additionalProperties: false, required: required ? [key] : [],
-      properties: !key ? {} : {[key]: {type: "string", minLength: 1, maxLength,
-        ...(name === "personal.sync" ? {description: "botcamp.sync v1 JSON string containing only selected changes. Never send chat history, credentials or decisions."} : {})}},
+      properties: name === "personal.prompt" ? {
+        source: {type:"string", minLength:1, maxLength, description:`For sync mode, choose ${syncSources.join(", ")}.`},
+        mode: {type:"string", enum:syncModes, description:"Request a sync template. Omit to use the original profile template."},
+      } : !key ? {} : {[key]: {type: "string", minLength: 1, maxLength,
+        ...(name === "personal.sync" ? {description: `botcamp.sync v1 JSON string containing only selected changes. Set source to one of ${syncSources.join(", ")}. Never send chat history, credentials or decisions.`} : {})}},
     },
   };
 }
@@ -57,6 +60,10 @@ function object(value: unknown): value is Dict {
 }
 function validArgs(name: Scope, args: unknown): args is Dict {
   if (!object(args)) return false;
+  if (name === "personal.prompt" && Object.hasOwn(args, "mode")) {
+    return Object.keys(args).every(k => k === "mode" || k === "source") &&
+      isSyncMode(args.mode) && isSyncSource(args.source);
+  }
   const field = inputs[name];
   if (!field) return Object.keys(args).length === 0;
   const [key, max, required] = field;
@@ -71,6 +78,7 @@ async function run(store: PlatformStore, grant: Delegation, name: Scope, args: D
   if (name === "project.review" || name === "botrank.delegate")
     return pinnedAction(store, owner, name, grant.pins[name], grant.alive);
   if (name === "personal.prompt") {
+    if (Object.hasOwn(args, "mode")) return {template: syncTemplate(args.source, args.mode).prompt};
     return {template: personalPrompt(typeof args.source === "string" ? args.source : "其他 AI")};
   }
   if (name === "personal.sync") {

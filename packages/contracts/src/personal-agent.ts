@@ -66,13 +66,21 @@ export interface MemoryEvidence {
   locator?: string;
   confidence: number;
   verified: boolean;
+  /** Other approved copies of this statement. A source label isn't proof. */
+  alsoFrom?: Array<{
+    source: string;
+    origin: MemoryOrigin;
+    observedAt: number;
+    confirmedAt: number;
+    locator?: string;
+  }>;
   // Offsets refer only to the selected text. Unselected chat messages stay on the device.
   spans: MemorySpan[];
 }
 export interface MemoryRevision {
   version: number;
   at: number;
-  event: "created" | "edited" | "granted" | "revoked" | "adopted" | "legacy";
+  event: "created" | "edited" | "granted" | "revoked" | "adopted" | "legacy" | "linked";
   scope: PersonalEntry["scope"];
 }
 export interface MemoryTransfer {
@@ -187,6 +195,17 @@ export function personalText(value: unknown, max: number): string {
   return value.trim();
 }
 
+export function classifyMemory(text: string): PersonalKind {
+  if (/从未|不考虑|暂不|禁止|不接受|不愿|never (?:led|worked)|not open to/iu.test(text) &&
+      !/寻找|想找|求购|采购|招聘|looking for/iu.test(text)) return "boundary";
+  if (/采购|购买|求购|寻找|想找|招[募聘]|需要|找.{0,16}搭[子档]|求职|希望融资|\b(?:looking for|need|buy|want|seek|hiring)\b/iu.test(text)) return "need";
+  if (/供应|供货|提供服务|可提供|能提供|接单|承接|\b(?:supply|supplier|offer|provide)\b/iu.test(text)) return "offer";
+  if (/负责|主导|独立完成|参与过|\bI (?:led|worked|implemented)\b/iu.test(text)) return "ability";
+  if (/不能接受|不要/u.test(text)) return "boundary";
+  if (/兴趣|爱好|喜欢|\bhobb(?:y|ies)\b/iu.test(text)) return "interest";
+  return "preference";
+}
+
 export function parsePersonalSummary(text:string,source:string):PersonalEntry[] {
   const label = personalText(source,40);
   if (!text.trim()) return [];
@@ -220,12 +239,7 @@ export function parsePersonalSummary(text:string,source:string):PersonalEntry[] 
     // A pasted paragraph is one statement. Splitting at commas can lose a conditional price.
     for (const line of raw.split(/\n\s*\n/u)) {
       if (!line.trim()) continue;
-      const kind=/求购|采购|寻找|想找|需要|looking for/iu.test(line) ? "need"
-        : /供应|提供服务|可提供|供货|offer/iu.test(line) ? "offer"
-        : /我负责|本人负责|我主导|独立完成|参与过|I led/iu.test(line) ? "ability"
-        : /禁止|不要|不接受|不能接受/iu.test(line) ? "boundary"
-        : /兴趣|爱好|喜欢/iu.test(line) ? "interest" : "preference";
-      add(kind,line,"inferred");
+      add(classifyMemory(line),line,"inferred");
     }
   }
   return result;

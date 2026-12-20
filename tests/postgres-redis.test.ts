@@ -156,6 +156,10 @@ it.skipIf(!binary)("preserves local delivery while disconnected and resubscribes
   const origin = new PlatformEventHub({ nodeId: "node-1", externalBus: pub });
   cleanup.push(() => origin.close());
   sub.subscribe(e => remote.push(e));
+  const peer = new PlatformEventHub({ nodeId: "node-2", externalBus: sub });
+  cleanup.push(() => peer.close());
+  const received: PlatformRealtimeEvent[] = [];
+  peer.subscribe("observer", e => received.push(e));
   origin.subscribe("observer", e => local.push(e));
   const post = () => origin.publish({ type: "social.post.created", payload: { title: "public" } });
   post();
@@ -168,6 +172,13 @@ it.skipIf(!binary)("preserves local delivery while disconnected and resubscribes
   await start();
   expect(await pub.ready(5_000)).toBe(true);
   expect(await sub.ready(5_000)).toBe(true);
+  // A missed pub/sub interval should wake the browser without a new write.
+  expect(received.slice(-2)).toMatchObject([
+    { type: "sync.applied", payload: {}, actor_handle: null },
+    { type: "region.updated", payload: {}, actor_handle: null },
+  ]);
+  expect(sub.status.published).toBe(0);
+  expect(JSON.stringify(received)).not.toContain("public");
   post();
   await eventually(() => remote.length === 2);
   expect(pub.status.reconnects).toBeGreaterThan(0);

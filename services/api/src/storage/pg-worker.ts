@@ -26,10 +26,11 @@ function reply(result:object) {
   Atomics.store(status,0,1);
   Atomics.notify(status,0);
 }
-function failure(e:unknown) {
+const commits=/(?:^|;)\s*COMMIT\s*;?\s*$/i;
+function failure(e:unknown,inTransaction?:boolean) {
   const err=e as {message?:string;code?:string;position?:string;constraint?:string};
   reply({error:lost?"PostgreSQL session unavailable":err.message?.replace(/postgres(?:ql)?:\/\/\S+/gi,"[database]")??"PostgreSQL query failed",
-    code:err.code,position:err.position,constraint:err.constraint,lost});
+    code:err.code,position:err.position,constraint:err.constraint,lost,inTransaction});
 }
 try {
   await client.connect();
@@ -40,8 +41,21 @@ try {
       const name=reusePlan && args.length ? planName(sql) : undefined;
       const res=name ? await client.query({name,text:sql,values:args}) : await client.query(sql,args);
       const last=Array.isArray(res)?res.at(-1):res;
-      reply({rows:last?.rows??[],changes:last?.rowCount??0});
-    } catch(e){failure(e);}
+      const inTransaction=client.getTransactionStatus()!=="I";
+      if(last?.command==="ROLLBACK" && commits.test(sql))
+        return failure(new Error("PostgreSQL transaction aborted"),inTransaction);
+      reply({rows:last?.rows??[],changes:last?.rowCount??0,inTransaction});
+    } catch(e){
+      // A failed RELEASE leaves its savepoint available for rollback. A
+      // deferred constraint failure at COMMIT instead ends the transaction.
+      // An empty query awaits ReadyForQuery without retrying any operation.
+      if(!lost && commits.test(sql)){
+        try{await client.query(";");}
+        catch{lost=true;}
+        return failure(e,client.getTransactionStatus()!=="I");
+      }
+      failure(e);
+    }
   });
   reply({rows:[],changes:0});
 }catch(e){lost=true;failure(e);port.close();}

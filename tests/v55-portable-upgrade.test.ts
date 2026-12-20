@@ -159,3 +159,28 @@ it("retains the active runtime and the original note on conflicts during migrati
   expect(fs.realpathSync(path.join(bin, "botcamp"))).toBe(path.join(prior, "bin/botcamp"));
   expect(fs.readFileSync(file, "utf8")).toBe(legacy);
 }, 15_000);
+
+it("keeps help available during installation and advertises only installed components", () => {
+  const { dir, env } = fixture();
+  const root = path.join(dir, "fixture");
+  const launcher = path.join(root, "bin/botcamp");
+  const run = (command: string) => execFileSync("/bin/bash", [launcher, command], {
+    cwd: dir, env, encoding: "utf8", stdio: "pipe",
+  });
+  const api = path.join(root, "services/api/dist/cli.js");
+  const runner = path.join(root, "apps/runner/dist/cli.js");
+  fs.unlinkSync(api);
+  expect(run("help")).toContain("botcamp collab");
+  expect(JSON.parse(run("profile"))).toEqual({ core: false, runner: false });
+  fs.mkdirSync(path.dirname(runner), { recursive: true });
+  fs.writeFileSync(runner, "console.log('runner')");
+  expect(run("help")).toContain("botcamp runner");
+  expect(run("help")).not.toContain("botcamp collab");
+  expect(JSON.parse(run("profile"))).toEqual({ core: false, runner: true });
+  fs.writeFileSync(api, "console.log('api')");
+  expect(JSON.parse(run("profile"))).toEqual({ core: true, runner: true });
+  expect(run("collab").trim()).toBe("api");
+  fs.unlinkSync(runner);
+  expect(JSON.parse(run("profile"))).toEqual({ core: true, runner: false });
+  expect(() => run("runner")).toThrow(/--runner-tarball/);
+});

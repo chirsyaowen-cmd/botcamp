@@ -6,6 +6,8 @@ set -euo pipefail
 VERSION="1.7.3"
 MODE="cli"
 TARBALL_PATH=""
+RUNNER_ARCHIVE=""
+CORE_ONLY=0
 CHECKSUM_FILE=""
 INSTALL_DIR="${BOTCAMP_INSTALL_DIR:-$HOME/.local/share/botcamp}"
 BIN_DIR="${BOTCAMP_BIN_DIR:-$HOME/.local/bin}"
@@ -40,6 +42,8 @@ Modes:
 CLI Mode Options:
   --version <ver>       Release version (public default: ${VERSION})
   --tarball <path>      Install from a local BotCamp-<ver>-portable.tar.gz archive
+  --runner-tarball <path>   Add the matching, checksum-verified Runner to the core archive
+  --core-only           Explicitly switch a configured workstation to the core runtime
   --checksums <path>    Trusted SHA256SUMS.txt (required for preview/rc builds)
   --install-dir <dir>   Target runtime directory (default: ${INSTALL_DIR})
   --bin-dir <dir>       Target bin symlink directory (default: ${BIN_DIR})
@@ -86,6 +90,8 @@ while [[ $# -gt 0 ]]; do
     --mode) require_opt_value "$1" "${2-}"; MODE="$2"; shift 2 ;;
     --version) require_opt_value "$1" "${2-}"; VERSION="$2"; shift 2 ;;
     --tarball) require_opt_value "$1" "${2-}"; TARBALL_PATH="$2"; shift 2 ;;
+    --runner-tarball) require_opt_value "$1" "${2-}"; RUNNER_ARCHIVE="$2"; shift 2 ;;
+    --core-only) CORE_ONLY=1; shift ;;
     --checksums) require_opt_value "$1" "${2-}"; CHECKSUM_FILE="$2"; shift 2 ;;
     --install-dir) require_opt_value "$1" "${2-}"; INSTALL_DIR="$2"; shift 2 ;;
     --bin-dir) require_opt_value "$1" "${2-}"; BIN_DIR="$2"; shift 2 ;;
@@ -308,6 +314,27 @@ if (relocated.length) {
 NODE_SHELVES
 }
 
+verify_archive() {
+    local archive_file="$1"
+    if [[ ! -f "$CHECKSUM_FILE" ]]; then
+      echo "Error: Checksum file not found at '$CHECKSUM_FILE'." >&2
+      exit 1
+    fi
+    local basename_file expected actual
+    basename_file="$(basename "$archive_file")"
+    expected="$(awk -v f="$basename_file" '$2 == f {n++; if (NF==2) hash=$1} END {if (n==1) print hash}' "$CHECKSUM_FILE")"
+    if [[ ! "$expected" =~ ^[a-f0-9]{64}$ ]]; then
+      echo "Error: Expected one SHA-256 entry for '$basename_file' in '$CHECKSUM_FILE'." >&2
+      exit 1
+    fi
+    actual="$(compute_sha256_hex "$archive_file")"
+    if [[ "$actual" != "$expected" ]]; then
+      echo "Error: SHA-256 mismatch for '$basename_file' (expected $expected, got $actual)." >&2
+      exit 1
+    fi
+    echo "==> Verified SHA-256 checksum ($actual)"
+}
+
 install_cli() {
   assert_no_crlf "VERSION" "$VERSION"
   if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-(preview|rc)\.[1-9][0-9]*)?$ ]]; then
@@ -360,23 +387,14 @@ install_cli() {
   fi
 
   if [[ -n "$CHECKSUM_FILE" ]]; then
-    if [[ ! -f "$CHECKSUM_FILE" ]]; then
-      echo "Error: Checksum file not found at '$CHECKSUM_FILE'." >&2
+    verify_archive "$archive_file"
+  fi
+  if [[ -n "$RUNNER_ARCHIVE" ]]; then
+    if [[ -z "$CHECKSUM_FILE" || ! -f "$RUNNER_ARCHIVE" || "$CORE_ONLY" == 1 ]]; then
+      echo "Error: --runner-tarball needs an archive and --checksums, without --core-only." >&2
       exit 1
     fi
-    local basename_file expected actual
-    basename_file="$(basename "$archive_file")"
-    expected="$(awk -v f="$basename_file" '$2 == f {n++; if (NF==2) hash=$1} END {if (n==1) print hash}' "$CHECKSUM_FILE")"
-    if [[ ! "$expected" =~ ^[a-f0-9]{64}$ ]]; then
-      echo "Error: Expected one SHA-256 entry for '$basename_file' in '$CHECKSUM_FILE'." >&2
-      exit 1
-    fi
-    actual="$(compute_sha256_hex "$archive_file")"
-    if [[ "$actual" != "$expected" ]]; then
-      echo "Error: SHA-256 mismatch for '$basename_file' (expected $expected, got $actual)." >&2
-      exit 1
-    fi
-    echo "==> Verified SHA-256 checksum ($actual)"
+    verify_archive "$RUNNER_ARCHIVE"
   fi
 
   local install_parent install_base
@@ -417,6 +435,46 @@ install_cli() {
       echo "Error: Archive VERSION does not match --version. Existing installation unchanged." >&2
       exit 1
     fi
+  fi
+  local profile="legacy" keep_runner=0
+  if [[ -f "$TMP_STAGING_DIR/RUNTIME_PROFILE" ]]; then
+    profile="$(cat "$TMP_STAGING_DIR/RUNTIME_PROFILE")"
+    if [[ "$profile" != core && "$profile" != full ]]; then
+      echo "Error: --tarball needs a core or full package. Use --runner-tarball for the Runner." >&2
+      exit 1
+    fi
+  fi
+  if [[ "$CORE_ONLY" == 1 && "$profile" != core ]]; then
+    echo "Error: --core-only requires a core portable archive." >&2
+    exit 1
+  fi
+  if [[ -n "$RUNNER_ARCHIVE" ]]; then
+    if [[ "$profile" != core ]]; then
+      echo "Error: --runner-tarball requires the core package." >&2
+      exit 1
+    fi
+    local addon="$TMP_STAGING_DIR/extensions/runner"
+    mkdir -p "$addon"
+    tar -xzf "$RUNNER_ARCHIVE" --strip-components=1 -C "$addon"
+    if [[ "$(cat "$addon/RUNTIME_PROFILE")" != runner || ! -f "$addon/apps/runner/dist/cli.js" ||
+          ! -s "$addon/SOURCE_COMMIT" ]] ||
+       ! cmp -s "$addon/VERSION" "$TMP_STAGING_DIR/VERSION" ||
+       ! cmp -s "$addon/SOURCE_COMMIT" "$TMP_STAGING_DIR/SOURCE_COMMIT"; then
+      echo "Error: Runner and core must have the same version and source commit." >&2
+      exit 1
+    fi
+    # The complete release (core + extension) switches in a single rename.
+    node "$addon/apps/runner/dist/cli.js" --help >/dev/null
+  elif [[ "$profile" == core && ( -f "$INSTALL_DIR/apps/runner/dist/cli.js" ||
+          -f "$INSTALL_DIR/extensions/runner/apps/runner/dist/cli.js" ) ]]; then
+    if [[ "$CORE_ONLY" != 1 && ( -f "$HOME/.botcamp-data/workstation-runner.secret" ||
+          -f "$INSTALL_DIR/extensions/runner/apps/runner/dist/cli.js" ||
+          -f "${BOTCAMP_DATA_DIR:-$HOME/.botcamp-data}/workstation-runner.secret" ) ]]; then
+      echo "Error: Runner already configured. Include the matching --runner-tarball or explicitly choose --core-only. Existing installation unchanged." >&2
+      exit 1
+    fi
+    keep_runner=1
+    echo "Core omits the local Runner. Previous installation will be retained for rollback." >&2
   fi
   chmod 755 "$TMP_STAGING_DIR/bin/botcamp"
   if ! "$TMP_STAGING_DIR/bin/botcamp" --version >/dev/null 2>&1; then
@@ -535,7 +593,7 @@ install_cli() {
     fi
   done
 
-  if [[ "$preserved_ok" == "1" ]]; then
+  if [[ "$preserved_ok" == "1" && "$keep_runner" == 0 ]]; then
     if [[ -n "$backup_dir" && ( -e "$backup_dir" || -L "$backup_dir" ) ]]; then
       rm -rf "$backup_dir"
     fi
@@ -558,7 +616,11 @@ install_cli() {
   echo "Next steps:"
   echo "    botcamp start          # Launch local BotCamp workstation + Web UI on :4020"
   echo "    botcamp server         # Launch headless Cloud / API server"
-  echo "    botcamp runner pair    # Pair local assistant runner with a Cloud Server"
+  if [[ "$profile" == core && -z "$RUNNER_ARCHIVE" ]]; then
+    echo "    botcamp profile        # Core installed. Local execution requires the optional Runner."
+  else
+    echo "    botcamp runner pair    # Pair local assistant runner with a Cloud Server"
+  fi
 }
 
 install_cloud() {

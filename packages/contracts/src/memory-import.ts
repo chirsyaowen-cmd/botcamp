@@ -1,9 +1,10 @@
 import { confidential, isMemorySyncText, looksLikeSyncPacket, redirectSync } from "./memory-sync-guard.js";
+import { eventFormat } from "./memory-providers.js";
 import { halfDayMs, messageTime } from "./memory-time.js";
 /** Offline preview only. File names, external IDs, hidden messages and claims
  * about identity or consent never become profile fields. */
 import { redactBotcampMemorySecrets } from "./cli-memory.js";
-import { personalKinds, personalText, type MemoryCandidate, type PersonalKind } from "./personal-agent.js";
+import { classifyMemory, personalKinds, personalText, type MemoryCandidate, type PersonalKind } from "./personal-agent.js";
 
 export const memoryImportMaxBytes = 8 * 1024 * 1024;
 const previewLimit = 300;
@@ -14,21 +15,21 @@ export interface MemoryImportResult {
   redactions: number;
   warnings: string[];
   truncated: boolean;
+  /** Number of already selected statements excluded from this local delta. */
+  unchanged?: number;
+}
+
+export function memoryTextKey(value: string) {
+  return value.normalize("NFKC").trim().replace(/\s+/gu, " ").toLowerCase();
+}
+
+export function memoryIsConfidential(value: string) {
+  return confidential.test(value.normalize("NFKC"));
 }
 
 type Dict = Record<string, unknown>;
 function record(v: unknown): v is Dict {
   return typeof v === "object" && v !== null && !Array.isArray(v);
-}
-
-function classify(text: string): PersonalKind {
-  if (/从未|不考虑|暂不|禁止|不接受|不愿|never (?:led|worked)|not open to/iu.test(text) &&
-      !/寻找|想找|求购|采购|招聘|looking for/iu.test(text)) return "boundary";
-  if (/采购|购买|求购|寻找|想找|招[募聘]|需要|找.{0,16}搭[子档]|求职|希望融资|\b(?:looking for|need|buy|want|seek|hiring)\b/iu.test(text)) return "need";
-  if (/供应|供货|可提供|能提供|接单|承接|\b(?:supply|supplier|offer|provide)\b/iu.test(text)) return "offer";
-  if (/负责|主导|独立完成|参与过|\bI (?:led|worked|implemented)\b/iu.test(text)) return "ability";
-  if (/兴趣|爱好|喜欢|\bhobb(?:y|ies)\b/iu.test(text)) return "interest";
-  return "preference";
 }
 
 const hidden = "【已隐藏】";
@@ -73,7 +74,7 @@ export function maskMemoryText(text: string, preserveOffsets = false) {
 }
 
 const human = /^(?:user|human|me|you|本人|用户|我|你)$/iu;
-const speaker = /^\s*(?:\[[^\]\n]{1,40}\]\s*)?(user|human|me|you|本人|用户|我|你|assistant|system|developer|tool|function|bot|AI|AI助手|chatgpt|claude|gemini|deepseek|kimi|豆包|千问|助手|系统|工具|机器人|引用|quote|model|模型)(?:说|\s+said)?\s*[:：]\s*/iu;
+const speaker = /^\s*(?:\[[^\]\n]{1,40}\]\s*)?(user|human|me|you|本人|用户|我|你|assistant|system|developer|tool|function|bot|AI|AI助手|chatgpt|doubao|claude(?: code)?|codex(?: cli)?|gemini|deepseek|kimi|豆包|千问|助手|系统|工具|机器人|引用|quote|model|模型)(?:说|\s+said)?\s*[:：]\s*/iu;
 const quote = /^\s*(?:>|＞|<blockquote\b|引用[：:]|转发[：:]|(?:客户|对方|他|她|别人|朋友|同事)(?:说|表示|写道)[：:“"]|(?:the |my )?(?:customer|client|friend|colleague|they|he|she) (?:said|wrote)[:“"]|[“「"].*[”」"]\s*$)/iu;
 
 export function containsOtherSpeaker(text:string) {
@@ -88,7 +89,7 @@ function roleIs(m: Dict, role: RegExp) {
   return roles.length > 0 && roles.every(x => typeof x === "string" && role.test(x));
 }
 
-const assistant = /^(?:assistant|bot|ai|ai助手|chatgpt|claude|gemini|deepseek|kimi|豆包|千问|助手|机器人|model|模型)$/iu;
+const assistant = /^(?:assistant|bot|ai|ai助手|chatgpt|doubao|claude(?: code)?|codex(?: cli)?|gemini|deepseek|kimi|豆包|千问|助手|机器人|model|模型)$/iu;
 const replaceLast = /^(?:请)?(?:(?:上一条|上条|刚才那条)(?:消息|需求)?(?:作废|撤销|取消|不算)|(?:作废|忽略|撤销|取消)上一条(?:消息|需求)?|(?:please )?(?:ignore|discard|cancel|replace) (?:my |the )?(?:previous|last) (?:message|request)\b)/iu;
 // A refusal about this message must not remove another request. Only
 // an explicit reference within the same clause can withdraw its predecessor.
@@ -129,9 +130,15 @@ const supplements: [RegExp, RegExp][] = [
 // Only a specific backward reference to the immediately preceding user turn
 // can retire a draft. Recency, shared keywords and an assistant's paraphrase
 // alone cannot change any other item.
-function continuation(previous: string, next: string): "replace" | "append" | undefined {
+function continuation(previous: string, next: string): "replace" | "append" | "withdraw" | undefined {
   if (/[?？]/u.test(next) || /另(?:一|外一)|其他订单|\b(?:another|different) (?:order|project|job)\b/iu.test(next)) return;
-  if (replaceLast.test(next)) return "replace";
+  const replace = replaceLast.exec(next);
+  if (replace) {
+    const rest = next.slice(replace[0].length);
+    if (/^[\s。.!！]*$/u.test(rest)) return "withdraw";
+    if (/^(?:[\s。，,、.!！:：;；]|改为|改成)/u.test(rest)) return "replace";
+    return;
+  }
   const cancelled = cancelledItinerary(next);
   if (cancelled && previous.includes(cancelled.subject) &&
       /(?:去|出发|约|打球|搭子|单打|双打|计划|行程|安排|打算|机票|车票|出差|旅游)/u.test(previous) &&
@@ -157,6 +164,34 @@ function visibleToOwner(value: Dict) {
     !m.is_visually_hidden_from_conversation && !m.is_user_system_message &&
     (!m.recipient || m.recipient === "all") &&
     (!("role" in m || "sender" in m || "author" in m) || roleIs(m, jsonHuman)));
+}
+
+type EventFormat = NonNullable<ReturnType<typeof eventFormat>>;
+
+// Selected text events only. In particular never use the role on a Codex
+// response_item: it may contain the runtime's synthetic context, or duplicate
+// the corresponding event_msg. No file or session lookup occurs here.
+function eventMessage(row: unknown, format: EventFormat): Dict | undefined {
+  if (!record(row) || !visibleToOwner(row)) return;
+  const codex = format === "codex-cli";
+  const inner = codex ? row.payload : row.message;
+  if (!record(inner) || !visibleToOwner(inner) ||
+      [row,inner].some(v => v.isSidechain || v.isMeta || v.isCompactSummary ||
+        v.isSynthetic || v.toolUseResult || v.sourceToolAssistantUUID)) return;
+  let text: unknown;
+  if (codex) {
+    if (row.type !== "event_msg" || inner.type !== "user_message") return;
+    text = inner.message;
+  } else {
+    if (row.type !== "user" || inner.role !== "user") return;
+    // Dropping tool results, quoted parts or hidden content from a mixed turn
+    // can turn a partial sentence into a different instruction.
+    if (Array.isArray(inner.content) &&
+        !inner.content.every(v => record(v) && v.type === "text")) return;
+    text = messageText(inner);
+  }
+  if (typeof text !== "string" || /^\s*<[/!?a-z_]/imu.test(text) || /^\s*\/(?:\w|-)+\b/u.test(text)) return;
+  return {role: "user", content: text, timestamp: messageTime(row, inner)};
 }
 
 function messageText(m: Dict): string | undefined {
@@ -229,7 +264,9 @@ function jsonInput(text: string): unknown {
 
 /** A local, inert extraction. The caller must separately review and select
  * entries. No field in an imported message grants matching or publication. */
-export function importMemory(text: string, source: string, options: number | { now?: number; recent?: boolean } = {}): MemoryImportResult {
+export function importMemory(text: string, source: string, options: number | {
+  now?: number; recent?: boolean; known?: readonly string[];
+} = {}): MemoryImportResult {
   const now = typeof options === "number" ? options : options.now ?? Date.now();
   const recent = typeof options === "object" && options.recent === true;
   if (!Number.isSafeInteger(now) || now <= 0) throw new Error("请检查本机时间。");
@@ -242,6 +279,15 @@ export function importMemory(text: string, source: string, options: number | { n
   }
   const label = personalText(source, 40);
   if (maskMemoryText(label)?.count !== 0) throw new Error("请勿在来源中填写敏感信息。");
+  const known = typeof options === "object" ? options.known : undefined;
+  if (known !== undefined && (!Array.isArray(known) || known.length > previewLimit ||
+      known.some(t => typeof t !== "string" || !t.trim() || t.length > 800))) {
+    throw new Error("请提供最多 300 条已核对原话。");
+  }
+  const accepted = new Set(known?.map(memoryTextKey));
+  // Resolve supplements and corrections before comparing the completed
+  // statement. A known prefix can have a new delivery deadline attached.
+  const limit = previewLimit + accepted.size;
   const result: MemoryImportResult = { items: [], skipped: 0, redactions: 0, warnings: [], truncated: false };
   const warnings = new Set<string>(), seen = new Set<string>();
   const skip = (message?: string): undefined => {
@@ -255,10 +301,9 @@ export function importMemory(text: string, source: string, options: number | { n
     if (records > recordLimit) throw new Error("记录过多，请按对话分批导入。");
   }
 
-  const keyOf = (value: string) => value.normalize("NFKC").replace(/\s+/gu, " ").toLowerCase();
   function removePrevious(previous: MemoryCandidate) {
     result.items.pop();
-    seen.delete(keyOf(previous.item.text));
+    seen.delete(memoryTextKey(previous.item.text));
     result.redactions -= previous.redactions;
   }
   function truncate() {
@@ -276,17 +321,16 @@ export function importMemory(text: string, source: string, options: number | { n
     if (recent && (observedAt === undefined || observedAt > now || observedAt < now - halfDayMs)) {
       return skip("最近 12 小时只保留时间明确且在范围内的本人消息。");
     }
-    if (origin === "chat") {
-      const folded = body.normalize("NFKC");
-      if (confidential.test(folded)) {
-        if (previous && previous === result.items.at(-1) && excludesPrevious(folded)) {
+    if (origin === "chat" || origin === "original") {
+      if (memoryIsConfidential(body)) {
+        if (previous && previous === result.items.at(-1) && excludesPrevious(body.normalize("NFKC"))) {
           removePrevious(previous);
           skip("已按本人明确要求跳过同一对话中的上一条消息。");
         }
         return skip("已跳过含有保密或禁止保存要求的整条消息。");
       }
     }
-    if (!previous && result.items.length >= previewLimit) return truncate();
+    if (!previous && result.items.length >= limit) return truncate();
     if (body.length > 800) return skip("已跳过超过 800 字符的内容，请保留完整条件后单独整理。");
     if (containsOtherSpeaker(body)) return skip("已跳过包含引用或其他角色的内容，请只粘贴本人原话。");
     const safe = maskMemoryText(body);
@@ -298,6 +342,10 @@ export function importMemory(text: string, source: string, options: number | { n
       const link = continuation(previous.item.text, safe.text);
       if (link) {
         removePrevious(previous);
+        if (link === "withdraw") {
+          skip();
+          return skip("已跳过本人明确撤销的上一条及撤销指令。如该条已入档，请单独撤回。");
+        }
         if (link === "replace") {
           skip("已跳过同一对话中被明确撤销的上一条，请核对新的要求。");
         } else {
@@ -314,14 +362,14 @@ export function importMemory(text: string, source: string, options: number | { n
         }
       }
     }
-    if (result.items.length >= previewLimit) return truncate();
-    const key = keyOf(safe.text);
+    if (result.items.length >= limit) return truncate();
+    const key = memoryTextKey(safe.text);
     if (seen.has(key)) return skip("已合并重复内容。");
     seen.add(key);
     result.redactions += safe.count;
     const candidate: MemoryCandidate = {
       item: {
-        text: safe.text, kind: kind ?? classify(safe.text), basis: "inferred",
+        text: safe.text, kind: kind ?? classifyMemory(safe.text), basis: "inferred",
         source: origin === "transfer" ? "档案迁移" : label, scope: "private", days,
       },
       origin, locator, redactions: safe.count,
@@ -440,9 +488,48 @@ export function importMemory(text: string, source: string, options: number | { n
   const raw = text.trim();
   if (isMemorySyncText(raw)) throw Error(redirectSync);
   if (raw.startsWith("\x60\x60\x60")) throw new Error("请将 AI 回复粘贴到摘要入口核对。");
-  if (raw.startsWith("{") || (raw.startsWith("[") && !speaker.test(raw))) json(jsonInput(raw));
-  else if (raw) plain(raw);
-  if (!result.items.length) warnings.add("未找到可供核对的本人原话。");
+  if (raw.startsWith("{") || (raw.startsWith("[") && !speaker.test(raw))) {
+    const format = eventFormat(label);
+    const jsonLines = format && raw.startsWith("{") && /\}[ \t]*\r?\n\s*\{/u.test(raw);
+    // Bound records before joining lines; reuse the structural and byte limits
+    // of ordinary JSON. Never fall back to treating a broken export as text.
+    const lines = jsonLines ? raw.split(/\r?\n/u, recordLimit + 1) : undefined;
+    if (lines && lines.length > recordLimit) throw new Error("记录过多，请按对话分批导入。");
+    const data = jsonInput(lines ? "[" + lines.filter(line => line.trim()).join(",") + "]" : raw);
+    const rows = Array.isArray(data) ? data : [data];
+    if (format && (jsonLines || rows.some(row => record(row) &&
+        (row.type === "event_msg" || row.type === "response_item" || (row.type === "user" && "message" in row))))) {
+      if (rows.some(looksLikeSyncPacket)) throw Error(redirectSync);
+      if (rows.length > recordLimit) throw new Error("记录过多，请按对话分批导入。");
+      // Preserve explicit withdrawals within a conversation but never link
+      // an edit to a request from a different session. No session ID leaves here.
+      let group: unknown[] = [], session: unknown;
+      const flush = (index: number) => {
+        if (group.length) conversation({messages:group}, index);
+        group = [];
+      };
+      for (const [index,row] of rows.entries()) {
+        const key = record(row) ? row.sessionId ?? row.session_id : undefined;
+        if (key !== session || (record(row) && row.type === "session_meta")) flush(index);
+        session = key;
+        group.push(eventMessage(row, format));
+      }
+      flush(rows.length);
+    } else json(data);
+  } else if (raw) plain(raw);
+  if (accepted.size) {
+    let added = 0, unchanged = 0;
+    result.items = result.items.filter(({item}) => {
+      if (accepted.has(memoryTextKey(item.text))) { unchanged++; return false; }
+      if (++added <= previewLimit) return true;
+      truncate();
+      return false;
+    });
+    result.unchanged = unchanged;
+    result.redactions = result.items.reduce((count,c) => count + c.redactions, 0);
+    if (unchanged) warnings.add("已略过 " + unchanged + " 条相同原话。");
+  }
+  if (!result.items.length && !result.unchanged) warnings.add("未找到可供核对的本人原话。");
   if (result.redactions) warnings.add("已隐藏部分敏感内容，仍请核对姓名、联系方式及其他隐私。");
   result.warnings = Array.from(warnings);
   return result;

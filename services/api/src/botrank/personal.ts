@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { scopedSuggestions } from "./memory-learning.js";
 import { isPersonalSelection, maskMemoryText, reviewMemory, type MemorySuggestion, type MemoryEvidence, type MemoryRevision, type MemoryCapture,
-  personalKinds, personalText, type PersonalAction, type PersonalEntry, type PersonalMemory,
+  memoryProviders, memoryIsConfidential, memoryTextKey, personalKinds, personalText, type PersonalAction, type PersonalEntry, type PersonalMemory,
   type PersonalRef, type PersonalView } from "@botcamp/contracts";
 import { invalid } from "../circle-rules.js";
 import { rankContext } from "../storage/pg-runtime.js";
@@ -61,11 +61,67 @@ function sanitize(item:PersonalEntry,previous?:PersonalMemory):PersonalEntry {
     const revokeOnly=item.scope==="private"&&previous?.scope==="matching"&&previous.text===text&&
       previous.source===source&&previous.basis===item.basis&&previous.kind===item.kind&&previous.days===item.days;
     if(!revokeOnly&&(maskMemoryText(text)?.count!==0 || maskMemoryText(source)?.count!==0))throw Error();
+    if(!revokeOnly&&item.capture&&memoryIsConfidential(text))throw Error();
     return {kind:item.kind,text,source,basis:item.basis,scope:item.scope,days:item.days};
   } catch { return invalid("请移除敏感信息，检查来源和正文长度。"); }
 }
 const fingerprint=(v:PersonalEntry,circle?:string)=>digest(...(circle?["circle",circle]:[]),
-  v.kind,v.source.normalize("NFKC").toLowerCase(),v.text.normalize("NFKC").replace(/\s+/gu," ").toLowerCase());
+  v.kind,v.source.normalize("NFKC").toLowerCase(),memoryTextKey(v.text));
+
+const providerNames = new Map(memoryProviders.flatMap(p=>[
+  [memoryTextKey(p.name),p.name] as const,[p.id,p.name] as const,
+]));
+function provider(item:Stored) {
+  // An unanchored summary is an independent claim, not corroborating evidence.
+  const e=item.evidence;
+  if (item.scope!=="private" || !e || e.redactions || item.text.includes("【已隐藏】")) return;
+  const source=providerNames.get(memoryTextKey(item.source));
+  if (source && (e.origin==="chat" || e.origin==="original" || (e.origin==="summary" && e.comparison==="exact")))
+    return {source,origin:e.origin,observedAt:e.observedAt,confirmedAt:e.confirmedAt,...(e.locator?{locator:e.locator}:{})};
+}
+
+// In the existing owner transaction. Look up the finite set of assistant
+// aliases using the existing scoped index, without migrating fingerprints.
+// Never change a live grant, TTL, confidence, or the original statement.
+function mergeSources(db:DatabaseSync,owner:string,circleId:string|undefined,items:Stored[],now:number) {
+  type Group={item:Stored; row?:Row};
+  const key=(item:Stored)=>fingerprint({...item,source:item.basis},circleId);
+  const groups=new Map<string,Group>();
+  const keys=items.filter(provider).flatMap(item=>Array.from(providerNames.keys(),source=>
+    fingerprint({...item,source},circleId)));
+  if (!keys.length) return {pending:items,linked:0};
+  const previous=db.prepare(`SELECT ${columns} ${scopedRows}
+    AND fingerprint IN (SELECT value FROM json_each(?)) ORDER BY updated DESC,id`)
+    .all(owner,circleId??"",JSON.stringify(keys)) as Row[];
+  for (const row of previous) {
+    const item=JSON.parse(row.entry_json) as Stored;
+    if (provider(item) && !groups.has(key(item))) groups.set(key(item),{item,row});
+  }
+  const changed=new Set<Group>();
+  let linked=0;
+  const pending=items.filter(item=>{
+    const incoming=provider(item);
+    if (!incoming) return true;
+    const k=key(item), group=groups.get(k);
+    if (!group) { groups.set(k,{item});return true; }
+    const evidence=group.item.evidence;
+    if (!evidence || provider(group.item)?.source===incoming.source ||
+        evidence.alsoFrom?.some(s=>s.source===incoming.source)) return false;
+    // A shorter source consent cannot be attached to a longer-lived entry.
+    if ((group.row?.expires ?? now+group.item.days*day)>now+item.days*day) return true;
+    (evidence.alsoFrom??=[]).push(incoming);
+    linked++;
+    if (group.row) changed.add(group);
+    return false;
+  });
+  for (const {item,row} of changed) {
+    if (!row) continue;
+    item.history=revision(item,"linked",now,decode(row));
+    if (db.prepare(`UPDATE br_personal SET version=version+1,updated=?,entry_json=?
+      WHERE id=? AND version=? AND owner=?`).run(now,JSON.stringify(item),row.id,row.version,owner).changes!==1) stale();
+  }
+  return {pending,linked};
+}
 
 // Called in the same transaction as opting out. Suggestions cannot be
 // matched. A separate human edit strips adoptedId and becomes a new statement.
@@ -217,18 +273,22 @@ export function personalRequest(db:DatabaseSync,index:BotRankIndex,owner:string,
       if(a.kind==="adopt"&&!suggestion)stale("来源已改变或不可用，请刷新建议。");
       const items=a.kind==="save"?a.items:suggestion?[suggestion.item]:[];
       if(!Array.isArray(items)||!items.length||items.length>30)invalid("请选择 1 至 30 条资料。");
-      const values=items.flatMap(rawItem=>{
+      const prepared=items.map(rawItem=>{
         const item=sanitize(rawItem);
         const capture=readCapture(rawItem,now);
         const stored:Stored={...item,...partition,evidence:evidence(item,now,capture,suggestion),
           history:revision(item,suggestion?"adopted":"created",now),...(suggestion?{adoptedId:suggestion.id}:{})};
-        return [randomUUID(),owner,now,now+item.days*day,JSON.stringify(stored),fingerprint(item,circleId)];
+        return stored;
       });
-      const inserted=Number(db.prepare(`INSERT INTO br_personal(id,owner,version,updated,expires,entry_json,fingerprint)
-        VALUES ${items.map(()=>"(?,?,1,?,?,?,?)").join(",")} ON CONFLICT(owner,fingerprint) DO NOTHING`).run(...values).changes);
+      const {pending,linked}=mergeSources(db,owner,circleId,prepared,now);
+      const values=pending.flatMap(item=>
+        [randomUUID(),owner,now,now+item.days*day,JSON.stringify(item),fingerprint(item,circleId)]);
+      const inserted=!pending.length?0:Number(db.prepare(`INSERT INTO br_personal(id,owner,version,updated,expires,entry_json,fingerprint)
+        VALUES ${pending.map(()=>"(?,?,1,?,?,?,?)").join(",")} ON CONFLICT(owner,fingerprint) DO NOTHING`).run(...values).changes);
       const count=db.prepare("SELECT COUNT(*) AS n FROM br_personal WHERE owner=?").get(owner);
       if(Number(count?.n)>300)invalid("最多保留 300 条资料，请先清理旧资料。");
-      return {...view(inserted>0),notice:"新增 "+inserted+" 条，跳过 "+(items.length-inserted)+" 条重复资料。"};
+      return {...view(inserted>0||linked>0),notice:"新增 "+inserted+" 条，"+
+        (linked?"合并 "+linked+" 个来源，":"")+"跳过 "+(items.length-inserted-linked)+" 条重复资料。"};
     }
     if(a.kind==="clear"){
       if(!before || a.revision!==revisionOf(before))stale();
