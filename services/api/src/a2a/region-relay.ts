@@ -46,6 +46,7 @@ const route = "/v1/regions/exchange";
 const maxBody = 4 * 1024 * 1024;
 const maxPacket = 6 * 1024 * 1024;
 const maxMessages = 8;
+const maxBackoffMs = 60_000;
 type Delivery = { head: QueueRow; frames: Frame[] };
 function chat(body: unknown): body is Record<string, unknown> {
   return isRecord(body) && body.type === "message" && typeof body.projectId === "string";
@@ -168,6 +169,14 @@ function unavailable(): never {
     "The regional exchange could not be confirmed. Retry later.", true);
 }
 
+function retryDelay(response: Response): number {
+  if (response.status !== 429 && response.status !== 503) return 0;
+  const hint = response.headers.get("retry-after")?.trim();
+  if (!hint) return 0;
+  const ms = /^\d+$/.test(hint) ? Number(hint) * 1000 : Date.parse(hint) - Date.now();
+  return ms > 0 ? Math.min(ms, maxBackoffMs) : 0;
+}
+
 function serialize(body: unknown): string {
   const payload = JSON.stringify(body);
   if (!payload || Buffer.byteLength(payload) > maxBody) {
@@ -257,6 +266,8 @@ export class RegionRelay {
         assertRegionLock(db, config);
         db.exec(`
           CREATE INDEX IF NOT EXISTS region_lane_pending ON region_outbox(lane,seq) WHERE done=0;
+          CREATE INDEX IF NOT EXISTS region_lane_retry ON region_outbox(retry_after,lane,seq)
+            WHERE done=0 AND retry_after>0;
           CREATE INDEX IF NOT EXISTS region_lane_out ON region_outbox(lane,seq);
           CREATE INDEX IF NOT EXISTS region_lane_in ON region_inbox(lane,seq);
           UPDATE region_home SET peer_origin='v2:' || peer_origin WHERE singleton=1 AND peer_origin NOT LIKE 'v2:%';
@@ -323,10 +334,14 @@ export class RegionRelay {
 
   // Keep a content-free cancellation in sequence. If a request already committed
   // but its response was lost, the peer returns the original receipt.
-  cancel(id: string): void {
+  cancel(id: string | readonly string[]): void {
+    const events = typeof id === "string" ? [id] : id;
+    if (!events.length) return;
     this.#recordReceipt(() => {
+      // Revoking a backlogged project should not require one SQL round trip
+      // per message. The ordinary receipt trigger still fires for each change.
       this.#db.prepare(`UPDATE region_outbox SET payload=NULL, state='rejected', retry_after=0
-        WHERE id=? AND state='pending'`).run(id);
+        WHERE id IN (SELECT value FROM json_each(?)) AND state='pending'`).run(JSON.stringify(events));
     });
   }
 
@@ -495,7 +510,7 @@ export class RegionRelay {
     return (await this.#exchangeFrames([frame]))[0];
   }
 
-  async #exchangeFrames(frames: Frame[]): Promise<unknown[]> {
+  async #exchangeFrames(frames: Frame[], retry?: (delay: number) => void): Promise<unknown[]> {
     const packets = frames.map(frame => this.#seal(frame));
     const response = await fetch(this.#endpoint, {
       method: "POST", redirect: "error", credentials: "omit",
@@ -503,6 +518,7 @@ export class RegionRelay {
       headers: { "content-type": "application/json" }, body: JSON.stringify(packets.length === 1 ? packets[0] : packets),
     });
     if (!response.ok || !response.body) {
+      retry?.(retryDelay(response));
       await response.body?.cancel();
       unavailable();
     }
@@ -553,13 +569,14 @@ export class RegionRelay {
     if (!append(head, Number(head.previous))) return frames;
     if (!this.#peerAcceptsBatch || budget < 2 || Number(head.attempts) || !chat(frames[0]?.body) ||
         Buffer.byteLength(String(head.payload)) > 65536) return frames;
-    const rows = tail ?? this.#db.prepare(`SELECT id,seq,payload,attempts FROM region_outbox
+    const rows = tail ?? this.#db.prepare(`SELECT id,seq,payload,attempts,retry_after FROM region_outbox
       WHERE done=0 AND lane=? AND seq>? ORDER BY seq LIMIT ?`)
       .all(lane, Number(head.seq), Math.min(maxMessages, budget) - 1);
     let previous = Number(head.seq);
     for (const row of rows) {
       // Leave large payloads for individual delivery, below the HTTP limit.
-      if (Number(row.attempts) || Buffer.byteLength(String(row.payload)) > 65536 || !append(row, previous)) break;
+      if (Number(row.attempts) || Number(row.retry_after) > Date.now() ||
+          Buffer.byteLength(String(row.payload)) > 65536 || !append(row, previous)) break;
       previous = Number(row.seq);
     }
     return frames;
@@ -586,7 +603,8 @@ export class RegionRelay {
   async flush(): Promise<void> {
     // A slow peer request must not hold otherwise idle slots until its timeout.
     // Overlapping timer ticks may fill those slots, but never claim a busy lane.
-    this.#failed.clear();
+    // A tick without a free slot must not reset the current outage budget.
+    if (this.#workers.size < this.#concurrency) this.#failed.clear();
     // A shared 64-event cap starves even fast peers above 64 events per
     // second. Pool one batch per slot, still serializing each lane. During
     // an outage keep the previous bound on distinct failed lanes per tick.
@@ -613,13 +631,19 @@ export class RegionRelay {
       const head = db.prepare("SELECT * FROM region_outbox WHERE done=0 ORDER BY seq LIMIT 1").get();
       return head && Number(head.retry_after) <= Date.now() ? head : undefined;
     }
-    // Consider only the oldest unfinished event per lane, even during backoff.
+    // An ordered scan already finds the oldest event in each eligible lane.
+    // Exclude delayed heads up front using the sparse retry index, instead of
+    // probing the same head for every queued message behind a stalled project.
+    // A delayed suffix in a restored queue must not block an earlier event.
     const candidate = `SELECT ${isPostgres(db) ? "o.id,o.lane" : "o.*"}, coalesce(
         (SELECT max(seq) FROM region_outbox WHERE lane=o.lane AND seq<o.seq),
         (SELECT max(seq) FROM region_outbox WHERE lane=''), 0) AS previous
       FROM region_outbox o
-      WHERE o.done=0 AND o.retry_after<=? AND o.lane NOT IN (SELECT value FROM json_each(?))
-        AND o.seq=(SELECT p.seq FROM region_outbox p WHERE p.lane=o.lane AND p.done=0 ORDER BY p.seq LIMIT 1)
+      WHERE o.done=0 AND o.lane NOT IN (
+        SELECT d.lane FROM region_outbox d WHERE d.done=0 AND d.retry_after>0 AND d.retry_after>?
+          AND d.seq=(SELECT p.seq FROM region_outbox p WHERE p.lane=d.lane AND p.done=0 ORDER BY p.seq LIMIT 1)
+        UNION ALL SELECT value FROM json_each(?)
+      )
       ORDER BY o.seq LIMIT 1`;
     // Keep the volatile lock call outside LIMIT so only one lane is acquired.
     const query = isPostgres(db) ? `SELECT c.id,c.lane,c.previous, pg_try_advisory_lock(
@@ -685,17 +709,22 @@ export class RegionRelay {
       this.#busy.add(lane);
       try {
         let states: unknown[];
+        let retryAfter = 0;
         try {
           if (!frames.length) unavailable(); // Corrupt head: retain it and back off this lane.
-          states = await this.#exchangeFrames(frames);
+          states = await this.#exchangeFrames(frames, delay => { retryAfter = delay; });
           if (states.some(state => state !== "delivered" && state !== "rejected")) unavailable();
         } catch {
           if (!db.isOpen || this.#stop.signal.aborted || this.#paused()) return;
           // Fall back to an individual replay on response loss or a peer downgrade.
           if (frames.length > 1) this.#peerAcceptsBatch = false;
-          const backoff = Number(head.attempts) === 0 ? 0 : Math.min(60_000, 500 * 2 ** Number(head.attempts));
-          db.prepare("UPDATE region_outbox SET attempts=attempts+1,retry_after=? WHERE id=? AND done=0")
-            .run(Date.now() + backoff, String(head.id));
+          const attempts = Number(head.attempts);
+          const backoff = attempts ? Math.min(maxBackoffMs, 500 * 2 ** attempts) : 0;
+          // Persist overload hints per head, without stalling unrelated projects.
+          // A cancellation committed during fetch already reset its own deadline.
+          db.prepare(`UPDATE region_outbox SET attempts=attempts+1,retry_after=?
+            WHERE id=? AND done=0 AND (payload IS NOT NULL OR ?='cancel')`)
+            .run(Date.now() + Math.max(backoff, retryAfter), String(head.id), frames[0]?.op ?? "deliver");
           if (this.#concurrency === 1) break;
           this.#failed.add(lane);
           continue;

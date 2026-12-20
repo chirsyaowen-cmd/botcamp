@@ -525,11 +525,12 @@ describe("Wave 4 Mounted BC Routes + BC11 SRE, Compatibility, Backup/Restore & D
     const bobPostId = (bobPost.body as { post: PlatformSocialPostView }).post
       .post_id;
 
+    const moderationHeaders = {authorization: "Bearer " + gw.platformStore.loginHumanAccount({handle:"alice"}).session_token};
     // Report Bob's post
     const reportRes = await gw.dispatch({
       method: "POST",
       path: "/v1/platform/moderation/report",
-      headers: aliceHeaders,
+      headers: moderationHeaders,
       body: {
         target_kind: "post",
         target_id: bobPostId,
@@ -543,7 +544,7 @@ describe("Wave 4 Mounted BC Routes + BC11 SRE, Compatibility, Backup/Restore & D
     const blockRes = await gw.dispatch({
       method: "POST",
       path: "/v1/platform/moderation/block",
-      headers: aliceHeaders,
+      headers: moderationHeaders,
       body: { blocked_handle: "bob", reason: "mute_test" },
     });
     expect(blockRes.status).toBe(201);
@@ -551,7 +552,7 @@ describe("Wave 4 Mounted BC Routes + BC11 SRE, Compatibility, Backup/Restore & D
     const feedWhileBlocked = await gw.dispatch({
       method: "GET",
       path: "/v1/platform/social/feed?q=ModerationTestUniqueToken9876",
-      headers: aliceHeaders,
+      headers: moderationHeaders,
     });
     expect(
       (feedWhileBlocked.body as { items: PlatformSocialPostView[] }).items.some(
@@ -562,7 +563,7 @@ describe("Wave 4 Mounted BC Routes + BC11 SRE, Compatibility, Backup/Restore & D
     const searchWhileBlocked = await gw.dispatch({
       method: "GET",
       path: "/v1/platform/search?q=ModerationTestUniqueToken9876&scope=posts",
-      headers: aliceHeaders,
+      headers: moderationHeaders,
     });
     expect(
       (searchWhileBlocked.body as { posts: { post_id: string }[] }).posts.some(
@@ -574,14 +575,14 @@ describe("Wave 4 Mounted BC Routes + BC11 SRE, Compatibility, Backup/Restore & D
     const unblockRes = await gw.dispatch({
       method: "DELETE",
       path: "/v1/platform/moderation/block/bob",
-      headers: aliceHeaders,
+      headers: moderationHeaders,
     });
     expect(unblockRes.status).toBe(200);
 
     const feedAfterUnblock = await gw.dispatch({
       method: "GET",
       path: "/v1/platform/social/feed?q=ModerationTestUniqueToken9876",
-      headers: aliceHeaders,
+      headers: moderationHeaders,
     });
     expect(
       (feedAfterUnblock.body as { items: PlatformSocialPostView[] }).items.some(
@@ -593,11 +594,14 @@ describe("Wave 4 Mounted BC Routes + BC11 SRE, Compatibility, Backup/Restore & D
     const adminRemove = await gw.dispatch({
       method: "POST",
       path: "/v1/platform/moderation/admin-action",
-      headers: aliceHeaders,
+      headers: moderationHeaders,
       body: {
         target_kind: "post",
         target_id: bobPostId,
         action: "admin_remove",
+        report_id: (reportRes.body as {report:{report_id:string}}).report.report_id,
+        feedback_code: "spam",
+        version: (bobPost.body as { post: PlatformSocialPostView }).post.created_at,
         moderator_role: "admin",
         reason: "policy_violation_test",
       },

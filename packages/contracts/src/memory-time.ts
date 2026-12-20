@@ -17,8 +17,10 @@ function observed(raw: unknown): number | undefined {
   return Math.round(raw < 10_000_000_000 ? raw * 1000 : raw);
 }
 
-export function messageTime(message: Record<string, unknown>): number | undefined {
-  const values = ["create_time", "created_at", "timestamp", "createdAt"]
-    .filter(key => Object.hasOwn(message, key)).map(key => observed(message[key]));
+// Imported events may have a timestamp on both the event and its message.
+// A conflicting or invalid time must not be hidden by the other envelope.
+export function messageTime(...messages: Record<string, unknown>[]): number | undefined {
+  const values = messages.flatMap(message => ["create_time", "created_at", "timestamp", "createdAt"]
+    .filter(key => Object.hasOwn(message, key)).map(key => observed(message[key])));
   return values.every(at => at === values[0]) ? values[0] : undefined;
 }

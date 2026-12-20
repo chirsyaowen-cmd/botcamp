@@ -251,3 +251,38 @@ it("separates local MCP previews from write delegation and keeps human decisions
   store.revokeSessionToken(owner.sessionToken);
   expect(await drafts.call("sync_preview",input)).toMatchObject({error:{data:{http_status:401}}});
 });
+
+it("discovers provider adapters and keeps source-specific write and review permissions across CLI and MCP", async () => {
+  const {owner,peer,apiUrl} = await scenario();
+  const sources = ["chatgpt","doubao","claude","codex"];
+  expect(await cli(["providers"])).toMatchObject({ok:true,data:{
+    providers:sources.map(id=>({id})),modes:["once","halfday","scheduled"],
+  }});
+  expect(await cli(["providers","--token"])).toMatchObject(bad);
+  expect((await owner.view()).sources.map(s=>s.source)).toEqual(sources);
+  for (const [source,label] of [["codex","Codex"],["claude","Claude"]] as const) {
+    const {writeKey} = await owner.view({kind:"issue",source,days:1,confirmed:true});
+    if (!writeKey) throw Error("No write key");
+    const bridge = new LocalReverseMcpBridge({apiUrl,collaboration:{
+      sessionToken:owner.sessionToken,projectIds:[],personal:{drafts:true,syncWriteKey:writeKey},
+    }});
+    const call=(name:string,args:object)=>bridge.handleMcpJsonRpcMessage({
+      jsonrpc:"2.0",id:3,method:"tools/call",params:{name:"personal."+name,arguments:args},
+    });
+    const prompt = await cli(["prompt",source,"scheduled"]);
+    if (!prompt.ok) throw Error("No prompt");
+    expect(await call("sync_prompt",{source,mode:"scheduled"})).toMatchObject({result:{structuredContent:prompt.data}});
+    const selected={...packet,source};
+    const input={packet:JSON.stringify(selected)};
+    expect(await call("sync",{packet:JSON.stringify(packet)})).toMatchObject({error:{data:{http_status:403}}});
+    expect(await call("sync",input)).toMatchObject({result:{structuredContent:{status:pending}}});
+    expect((await peer.view()).pending).toEqual([]);
+    const drafts = (await owner.view()).pending;
+    expect(drafts).toMatchObject([{source,item}]);
+    expect((await owner.archive()).some(x=>x.source===label)).toBe(false);
+    await owner.view({kind:"revoke",source,confirmed:true});
+    expect(await call("sync",input)).toMatchObject({error:{data:{http_status:403}}});
+    await owner.view({kind:"decide",decision:"accept",id:drafts[0]?.id,confirmed:true});
+    expect(await owner.archive()).toContainEqual(expect.objectContaining({text,source:label,scope:"private"}));
+  }
+});

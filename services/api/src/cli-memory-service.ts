@@ -26,6 +26,7 @@ import {
   type OarRuntimeFamily,
 } from "@botcamp/contracts";
 import type { PlatformEventHub } from "./platform-events.js";
+import { collectPostDrafts } from "./post-drafts.js";
 import {
   computeNextScheduleRunAt,
   isValidIanaTimeZone,
@@ -1722,7 +1723,9 @@ export class CliMemoryService {
     return row ?? null;
   }
 
-  private ensureStateRow(ownerActorId: string): CliMemoryStateRow {
+  // Pairing a device in the integrated inbox can create a state row before
+  // any request. Pairing or a single review never opts the owner into a timer.
+  private ensureStateRow(ownerActorId: string, daily = !this.store.inbox.enabled): CliMemoryStateRow {
     const existing = this.getStateRowOrNull(ownerActorId);
     if (existing) {
       return existing;
@@ -1730,7 +1733,7 @@ export class CliMemoryService {
     const nowIso = new Date().toISOString();
     const scheduleId = `cmsched_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
     const nextRunAt = computeNextPulseRunIso({
-      enabled: true,
+      enabled: daily,
       cadenceKind: "daily",
       runTimeLocal: DEFAULT_RUN_TIME_LOCAL,
       timezone: DEFAULT_TIMEZONE,
@@ -1750,11 +1753,12 @@ export class CliMemoryService {
            pulse_interval_hours, pulse_cron_expr, pulse_preferred_cli_family,
            pulse_next_run_at, pulse_last_run_at, pending_feedback_json,
            created_at, updated_at
-         ) VALUES (?, 1, 0, NULL, NULL, '', NULL, NULL, 'idle', ?, 1, 'daily', ?, ?, NULL, NULL, NULL, 'auto', ?, NULL, '[]', ?, ?)`,
+         ) VALUES (?, 1, 0, NULL, NULL, '', NULL, NULL, 'idle', ?, ?, 'daily', ?, ?, NULL, NULL, NULL, 'auto', ?, NULL, '[]', ?, ?)`,
       )
       .run(
         ownerActorId,
         scheduleId,
+        daily ? 1 : 0,
         DEFAULT_RUN_TIME_LOCAL,
         DEFAULT_TIMEZONE,
         nextRunAt,
@@ -1947,6 +1951,12 @@ export class CliMemoryService {
     ownerActorId: string,
     bots: readonly PublicActorView[],
   ): string {
+    // This is an owner-only system callback, never a public or social group.
+    // An old room with a guest must not receive a new notebook or new bots.
+    if (bots.some(bot => bot.kind !== "bot" || bot.bot_engine !== "local_oar" ||
+        this.store.getBotOwnerActorId(bot.actor_id) !== ownerActorId)) {
+      throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403, "请检查本机助手的归属。");
+    }
     const state = this.ensureStateRow(ownerActorId);
     if (state.memory_thread_id) {
       const exists = this.db
@@ -1954,7 +1964,12 @@ export class CliMemoryService {
           `SELECT t.thread_id
            FROM im_threads t
            INNER JOIN im_members m ON m.thread_id = t.thread_id
-           WHERE t.thread_id = ? AND m.actor_id = ?`,
+           WHERE t.thread_id = ? AND m.actor_id = ? AND t.created_by_actor_id=m.actor_id
+             AND t.is_public=0 AND t.thread_kind='group'
+             AND NOT EXISTS (SELECT 1 FROM im_members g WHERE g.thread_id=t.thread_id
+               AND g.actor_id<>m.actor_id AND NOT EXISTS (SELECT 1 FROM platform_actors a
+                 WHERE a.actor_id=g.actor_id AND a.owner_actor_id=m.actor_id
+                   AND a.kind='bot' AND a.bot_engine='local_oar'))`,
         )
         .get(state.memory_thread_id, ownerActorId) as
         | { readonly thread_id: string }
@@ -1970,6 +1985,7 @@ export class CliMemoryService {
     }
 
     const created = this.store.createGroupThread({
+      consent: this.store.inbox,
       creatorActorId: ownerActorId,
       title: CLI_MEMORY_CALLBACK_THREAD_TITLE,
       description: CLI_MEMORY_CALLBACK_THREAD_DESCRIPTION,
@@ -2280,7 +2296,9 @@ export class CliMemoryService {
     readonly ownerActorId: string;
     readonly inspections: readonly ConnectionInspection[];
   }): { readonly autoAdoptedBots: readonly PublicActorView[] } {
-    const autoAdoptedBots = this.autoAdoptReadyClisForOwner({
+    // In the inbox flow, discovery and explicit assistant selection are separate.
+    // Keep the legacy workstation's automatic adoption policy unchanged.
+    const autoAdoptedBots = this.store.inbox.enabled ? [] : this.autoAdoptReadyClisForOwner({
       ownerActorId: params.ownerActorId,
       inspections: params.inspections,
       skipOnboardingAdvance: true,
@@ -2493,6 +2511,7 @@ export class CliMemoryService {
   enqueuePulse(params: {
     readonly ownerActorId: string;
     readonly mode?: CliMemoryPulseMode;
+    readonly oneShot?: boolean;
     readonly feedbackText?: string;
     readonly cliFamily?: string;
   }): CliMemoryPulseEnqueueResult {
@@ -2510,12 +2529,14 @@ export class CliMemoryService {
       );
     }
 
-    const state = this.ensureStateRow(params.ownerActorId);
+    const state = this.ensureStateRow(params.ownerActorId, params.oneShot ? false : undefined);
     const live = this.getLiveRunnerStatus(params.ownerActorId);
     if (live.runnerOnline) {
       this.autoAdoptReadyClisForOwner({
         ownerActorId: params.ownerActorId,
-        inspections: live.inspections,
+        inspections: this.store.inbox.enabled && params.cliFamily
+          ? live.inspections.filter(item => parseOarFamilyFromConnectorId(item.connector_id) === params.cliFamily)
+          : live.inspections,
         skipOnboardingAdvance: true,
       });
     }
@@ -4108,6 +4129,13 @@ export class CliMemoryService {
       callbackMessage,
       upsertedIntentsCount,
       publish: () => {
+        // The receipt has committed. A draft failure cannot invalidate the
+        // worker receipt. The next authorized read retries the same insert.
+        try {
+          collectPostDrafts(this.store, ownerActorId);
+        } catch {
+          // Never log a private source or a device credential.
+        }
         publishMessage?.();
         this.publishMemoryUpdatedEvent({
           ownerActorId,

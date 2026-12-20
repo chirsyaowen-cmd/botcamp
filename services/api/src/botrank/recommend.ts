@@ -1,10 +1,17 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import type { BotRankIntent, BotRankPlan, BotRankWeights, RankCard, RankListing, RankView } from "@botcamp/contracts";
+import type { PlatformStore } from "../platform-store.js";
+import { visibleDiscovery } from "./peer-discovery.js";
+import { peerFirst } from "./prechat-grant.js";
 import { matchDrafts } from "../circle-rules.js";
-import { effectiveFacts, evaluatePair } from "./constraints.js";
+import { rankContext } from "../storage/pg-runtime.js";
+import { effectiveFacts, evaluatePair, fieldLabel } from "./constraints.js";
+import { contactAllowed, contactToken } from "./contact-policy.js";
 import { comparePlans } from "./market.js";
 import { rankPair } from "./ranking.js";
+import { directionFor, explicitDirection, suppressionFilter } from "./recommendation-rules.js";
+import { currentIdentity } from "./privacy-policy.js";
 import type { BotRankIndex } from "./retrieval.js";
 import type { Introduction } from "./exchange.js";
 import {
@@ -29,6 +36,27 @@ export function active(db:DatabaseSync,owner:string,g:Access,id:string) {
   if(!row || !validAgent(db,row))unavailable();
   return row;
 }
+
+// Custom listings have no mandatory topic. When two expressly stated activities
+// conflict, a listing for one must not fill a vacancy for the other. Do not infer
+// a conflict from a broad domain or from the other party's undisclosed text.
+function explicitActivity(direction:ReturnType<typeof directionFor>) {
+  return direction && explicitDirection(direction.label)?.key===direction.key ? direction.key : undefined;
+}
+function conflicts(activity:string|undefined,peer:IntentRow) {
+  const other=activity && explicitDirection(peer.summary)?.key;
+  return !!other && other!==activity;
+}
+
+// Starting a new approach requires a fresh check. Reading an existing
+// negotiation only requires resolveMatch's original, bilateral access checks.
+function excludedByRule(db:DatabaseSync,mine:IntentRow,peer:IntentRow,since?:number,now=Date.now()) {
+  const direction=directionFor(mine,db);
+  return suppressionFilter(db,mine.owner,now,since)(peer.owner,direction?.key,[mine,peer]) || conflicts(explicitActivity(direction),peer);
+}
+export function assertAllowed(db:DatabaseSync,mine:IntentRow,peer:IntentRow,since?:number,now=Date.now()) {
+  if(excludedByRule(db,mine,peer,since,now))unavailable();
+}
 export function resolveMatch(db:DatabaseSync,owner:string,g:Access,id:string) {
   const rows=db.prepare(`SELECT i.* FROM br_matches m JOIN br_intents i ON i.id IN (m.a,m.b)
     WHERE m.id=? AND m.scope=? AND i.scope=m.scope AND i.status='active' AND i.version=? AND i.expires>?`)
@@ -36,17 +64,38 @@ export function resolveMatch(db:DatabaseSync,owner:string,g:Access,id:string) {
   const mine=rows.find(r=>r.owner===owner),peer=rows.find(r=>r.owner!==owner);
   if(!mine || !peer || !validAgent(db,mine) || !validAgent(db,peer) || blocked(db,owner,peer.owner,g.scope))unavailable();
   access(db,peer.owner,g.circle,true);
-  const decision=evaluatePair(decode(mine),decode(peer));
+  const left=decode(mine),right=decode(peer);
+  const decision=evaluatePair(left,right);
   if(decision.status==="VIOLATED")unavailable();
+  if(left.profileIdentity)mine.alias=currentIdentity(db,mine.owner).name;
+  if(right.profileIdentity)peer.alias=currentIdentity(db,peer.owner).name;
   return {mine,peer,decision};
 }
-export function questions(db:DatabaseSync,matchId:string,recipient:string,labels:string[]) {
+// A matching role, place or date alone does not establish the subject.
+// A contact policy can separately attest a mutually agreed topic.
+const subjects = ["skill","activity","product","industry","capability"].map(fieldLabel);
+export function sharedSubject({mine,peer,decision}:ReturnType<typeof resolveMatch>, topic=false) {
+  const a=decode(mine), b=decode(peer);
+  if (!!a.profileIdentity!==!!b.profileIdentity || a.domain!==b.domain || !decision.satisfied.includes(fieldLabel("role"))) return false;
+  return topic || subjects.some(label=>decision.satisfied.includes(label)) ||
+    a.needs.some(need=>b.offers.includes(need)) || b.needs.some(need=>a.offers.includes(need));
+}
+
+// Only evaluate the delivery predicate in the recipient's row-security
+// context. An authorized, active peer listing supplies both actor and scope.
+// The sender's recommendation and response do not reveal that decision.
+function acceptsPrompt(db:DatabaseSync,owner:string,peer:IntentRow,matchId:string) {
+  return rankContext(db,peer.owner,peer.scope,()=>!suppressionFilter(db,peer.owner,Date.now())(owner,peer,matchId));
+}
+export function questions(db:DatabaseSync,matchId:string,recipient:string,labels:string[],automated?:{owner:string;peer:IntentRow}) {
+  if(automated && !acceptsPrompt(db,automated.owner,automated.peer,matchId))return;
   const insert=db.prepare("INSERT OR IGNORE INTO br_questions(match_id,recipient,label,created) VALUES(?,?,?,?)");
   for(const label of labels.slice(0,6))insert.run(matchId,recipient,label,Date.now());
 }
-function project(row:IntentRow):RankListing {
-  const {domain,role,autonomy,organizationName}=decode(row);
-  return {intentId:row.id,domain,role,autonomy,...(organizationName?{organizationName}:{}),summary:row.summary,alias:row.alias,disclosed:disclosedKeys(row),expiresAt:row.expires};
+export function project(row:IntentRow):RankListing {
+  const {domain,role,autonomy,organizationName,profileIdentity}=decode(row);
+  return {intentId:row.id,domain,role,autonomy,...(profileIdentity?{managed:true}:{}),
+    ...(organizationName?{organizationName}:{}),summary:row.summary,alias:row.alias,disclosed:disclosedKeys(row),expiresAt:row.expires};
 }
 export function subjectFor(candidate:BotRankIntent,person:string,listing:string,scope:string) {
   if(candidate.organizationName)return {subjectKind:"organization" as const,peerId:"org:"+digest(scope)};
@@ -57,6 +106,77 @@ export function subjectFor(candidate:BotRankIntent,person:string,listing:string,
 export function taskFor(supplier:BotRankIntent) {
   return supplier.domain==="agent"?String(supplier.facts.capability??"").slice(0,96):"";
 }
+// A text edit replaces the listing id, but it does not create a new
+// opportunity or clear feedback. A fresh search has no prior lineage.
+// Before a candidate has made the slate it has no br_matches row yet.
+// Use the same roots then as we do for issued cards and delivery receipts.
+export function opportunityKey(db:DatabaseSync,match:string|readonly [IntentRow,IntentRow]) {
+  if(typeof match!=="string"){
+    const [a,b]=match;
+    if(a.scope!=="members" || (!a.previous && !b.previous))return pairKey(a.scope,a.id,b.id);
+    const root=db.prepare("SELECT root FROM br_prechat_revisions WHERE intent=?");
+    return pairKey(a.scope,String(root.get(a.id)?.root??a.id),String(root.get(b.id)?.root??b.id));
+  }
+  const pair=db.prepare(`SELECT COALESCE(l.root,m.a) AS a,COALESCE(r.root,m.b) AS b
+    FROM br_matches m LEFT JOIN br_prechat_revisions l ON l.intent=m.a
+    LEFT JOIN br_prechat_revisions r ON r.intent=m.b WHERE m.id=? AND m.scope='members'`).get(match);
+  return pair?pairKey("members",String(pair.a),String(pair.b)):match;
+}
+
+export function hasMatchRoom(db:DatabaseSync,matchId:string) {
+  return table(db,"br_group_rooms") && !!db.prepare("SELECT 1 FROM br_group_rooms WHERE pair=?").get(matchId);
+}
+
+// Only the two listings that led to a room have finished matching. Edits
+// retain the original pair, while a fresh search gets an independent root.
+// Load the grouped peers once per slate, before deduplication by participant.
+function groupedPeers(db:DatabaseSync,mine:IntentRow) {
+  if(mine.scope!=="members" || !table(db,"br_group_rooms"))return ()=>false;
+  const root=db.prepare("SELECT root FROM br_prechat_revisions WHERE intent=?");
+  const original=(row:IntentRow)=>row.previous ? String(root.get(row.id)?.root??row.id) : row.id;
+  const me=original(mine);
+  const rows=db.prepare(`WITH revisions AS (
+      SELECT id FROM br_intents WHERE id=?
+      UNION ALL SELECT intent FROM br_prechat_revisions WHERE root=?
+    ), partners AS (
+      SELECT b AS peer FROM br_matches m JOIN br_group_rooms g ON g.pair=m.id WHERE a IN (SELECT id FROM revisions)
+      UNION ALL
+      SELECT a AS peer FROM br_matches m JOIN br_group_rooms g ON g.pair=m.id WHERE b IN (SELECT id FROM revisions)
+    ) SELECT COALESCE(r.root,p.peer) AS peer FROM partners p
+      LEFT JOIN br_prechat_revisions r ON r.intent=p.peer`).all(me,me);
+  const peers=new Set(rows.map(r=>String(r.peer)));
+  return (peer:IntentRow)=>peers.size>0 && peers.has(original(peer));
+}
+
+function hiddenEarlier(db:DatabaseSync,mine:IntentRow,peer:IntentRow) {
+  if(mine.scope!=="members" || (!mine.previous && !peer.previous))return false;
+  const root=db.prepare("SELECT root FROM br_prechat_revisions WHERE intent=?");
+  const a=String(root.get(mine.id)?.root??mine.id),b=String(root.get(peer.id)?.root??peer.id);
+  const last=db.prepare(`SELECT e.kind,e.at FROM botrank_events e
+    JOIN botrank_recommendations r ON r.id=e.recommendation
+    LEFT JOIN br_prechat_revisions u ON u.intent=r.intent
+    LEFT JOIN br_prechat_revisions v ON v.intent=r.candidate
+    WHERE e.viewer=? AND e.scope='members' AND e.source='human' AND e.kind<>'viewed'
+    AND COALESCE(u.root,r.intent)=? AND COALESCE(v.root,r.candidate)=?
+    ORDER BY e.at DESC,e.rowid DESC LIMIT 1`);
+  return [last.get(mine.owner,a,b),last.get(peer.owner,b,a)].some(event=>
+    event?.kind==="mismatch" || (event?.kind==="later" && Date.now()-Number(event.at)<7*86_400_000));
+}
+
+// Feedback can change after the sweep, even after delivery. Consult both
+// parties again without producing a new exposure.
+export function hiddenOpportunity(db:DatabaseSync,mine:IntentRow,peer:IntentRow,matchId:string) {
+  return excludedByRule(db,mine,peer) || hiddenFeedback(db,mine,peer,matchId);
+}
+export function hiddenFeedback(db:DatabaseSync,mine:IntentRow,peer:IntentRow,matchId:string) {
+  const a=decode(mine), b=decode(peer), scope=mine.scope;
+  const context={scope,matchId,domain:a.domain,task:taskFor(a.role==="supply"?a:b)};
+  return hiddenEarlier(db,mine,peer) || learning(db).signals([
+    {...context,viewerId:mine.owner,...subjectFor(b,peer.owner,peer.id,scope)},
+    {...context,viewerId:peer.owner,...subjectFor(a,mine.owner,mine.id,scope)},
+  ]).some(s=>s.hidden);
+}
+
 function planFor(card:RankCard,mine:BotRankIntent,reliability?:number):BotRankPlan {
   const p=card.facts.unit_price??card.facts.call_cost;
   const amount=card.facts.price_basis==="total" ? 1 : mine.facts.quantity??1;
@@ -74,7 +194,8 @@ function planFor(card:RankCard,mine:BotRankIntent,reliability?:number):BotRankPl
 // Revalidate all candidates in one statement against the current authorities,
 // including creators who changed, revoked agents and both block directions.
 function visibleCandidates(db:DatabaseSync, owner:string, grant:Access, ids:string[], now:number) {
-  if(!ids.length)return new Map<string,IntentRow>();
+  type Candidate=IntentRow & {display_name:string;avatar_hue:number};
+  if(!ids.length)return new Map<string,Candidate>();
   const args:(string|number)[]=[...ids,owner,grant.scope,grant.version,now];
   const filters=[
     "i.id IN ("+ids.map(()=>"?").join(",")+")",
@@ -101,29 +222,37 @@ function visibleCandidates(db:DatabaseSync, owner:string, grant:Access, ids:stri
     args.push(owner,owner);
   }
   if(table(db,"v55_discovery_feedback")){
+    // A V55 mode is only meaningful on a V55 opportunity. A BotRank
+    // document without a mode cannot match a legacy direction refusal.
     filters.push(`NOT EXISTS (SELECT 1 FROM v55_discovery_feedback f
-      WHERE f.until_ms>? AND (f.reason='block' OR (f.circle_id=? AND f.reason IN ('busy','direction')))
+      WHERE f.until_ms>? AND (f.reason='block' OR (f.circle_id=? AND f.reason='busy'))
         AND ((f.owner=? AND f.peer=i.owner) OR (f.owner=i.owner AND f.peer=?)))`);
     args.push(now,grant.circle??"",owner,owner);
   }
-  const rows=db.prepare(`SELECT i.* FROM br_intents i JOIN platform_actors a ON a.actor_id=i.owner
-    AND a.kind='human' WHERE ${filters.join(" AND ")}`).all(...args) as unknown as IntentRow[];
+  const rows=db.prepare(`SELECT i.*,a.display_name,a.avatar_hue FROM br_intents i JOIN platform_actors a ON a.actor_id=i.owner
+    AND a.kind='human' WHERE ${filters.join(" AND ")}`).all(...args) as unknown as Candidate[];
   return new Map(rows.map(row=>[row.id,row]));
+}
+
+// Private digest links and visible cards use the same stable pair. Recording a
+// pair alone neither exposes a card nor starts a conversation.
+export function savePairs(db:DatabaseSync,id:string,scope:string,local:{row:IntentRow;card:RankCard}[]) {
+  if(!local.length)return;
+  db.prepare("INSERT OR IGNORE INTO br_matches(id,scope,a,b) VALUES "+
+    local.map(()=>"(?,?,?,?)").join(",")).run(...local.flatMap(({row,card})=>[card.matchId,scope,...[id,row.id].sort()]));
 }
 
 // One insert per relation and one inbox read for the final page. Preserve
 // existing negotiations and deduplicate questions using their primary keys.
 function saveMatches(db: DatabaseSync, owner:string, id:string, scope:string,
-  clarify:boolean, slate: {row:IntentRow;card:RankCard}[], now:number) {
+  slate: {row:IntentRow;card:RankCard}[]) {
   const local=slate.filter(item=>!item.card.external);
   if(!local.length)return;
-  db.prepare("INSERT OR IGNORE INTO br_matches(id,scope,a,b) VALUES "+
-    local.map(()=>"(?,?,?,?)").join(",")).run(...local.flatMap(({row,card})=>[card.matchId,scope,...[id,row.id].sort()]));
-  if(clarify){
-    const prompts=local.flatMap(({row,card})=>card.status==="UNKNOWN"?
-      card.missing.slice(0,6).map(label=>[card.matchId,row.owner,label,now]):[]);
-    if(prompts.length)db.prepare("INSERT OR IGNORE INTO br_questions(match_id,recipient,label,created) VALUES "+
-      prompts.map(()=>"(?,?,?,?)").join(",")).run(...prompts.flat());
+  savePairs(db,id,scope,local);
+  for(const {row,card} of local){
+    if(card.status!=="UNKNOWN")continue;
+    const token=contactToken(db,card.matchId,owner,row.owner);
+    if(token)card.contactToken=token;
   }
   const inbox=new Map<string,string[]>();
   for(const {card} of local){
@@ -136,16 +265,27 @@ function saveMatches(db: DatabaseSync, owner:string, id:string, scope:string,
   }
 }
 
-export function recommendations(db:DatabaseSync,index:BotRankIndex,owner:string,g:Access,selected?:string,weights?:BotRankWeights):RankView {
-  const now=Date.now(),ledger=learning(db),scope=g.scope,requestId=randomUUID();
-  const intents=(db.prepare(`SELECT * FROM br_intents WHERE owner=? AND scope=? AND version=? AND status='active'
-    AND expires>? ORDER BY created DESC,rowid DESC LIMIT 100`).all(owner,scope,g.version,now) as unknown as IntentRow[]).map(project);
-  const id=selected??intents[0]?.intentId;
-  const out:RankView={intents,cards:[],learning:ledger.consent(owner,scope)};
-  if(!id || g.policy?.autoMatch===false)return out;
-  const me=active(db,owner,g,id);
-  const mine=decode(me);
-  out.intentId=id;
+// Only the initial authorized publication can proactively ask questions.
+// Ranking and refreshes (including delegated calls) never contact a peer.
+export function clarifyPublished(db:DatabaseSync, owner:string, grant:Access, cards:RankCard[]) {
+  const suppressed=suppressionFilter(db,owner,Date.now());
+  for(const card of cards){
+    if(card.external || card.managed || card.status!=="UNKNOWN")continue;
+    const {mine,peer,decision}=resolveMatch(db,owner,grant,card.matchId);
+    if(decision.status==="UNKNOWN" && decode(mine).autonomy!=="none" && !suppressed(peer.owner,mine,card.matchId) && contactAllowed(db,mine,peer)
+        && !db.prepare("SELECT 1 FROM br_prechat_grants WHERE intent IN (?,?)").get(mine.id,peer.id))
+      questions(db,card.matchId,peer.owner,decision.missing,{owner,peer});
+  }
+}
+
+// Compute a slate without writing questions, recommendation exposures or
+// messages. Background matching and visible results use identical policies.
+export function candidateSlate(db:DatabaseSync,index:BotRankIndex,me:IntentRow,g:Access,now:number,
+  filter?:(row:IntentRow)=>boolean,out?:RankView) {
+  const {id,owner}=me,scope=g.scope,ledger=learning(db),mine=decode(me);
+  const direction=directionFor(me,db);
+  const activity=explicitActivity(direction);
+  const suppressed=suppressionFilter(db,owner,now);
   const candidates=new Map(index.search(indexDocument(me),160,now).map(h=>[h.id,h.score]));
   const pinned=db.prepare(`SELECT m.id,m.a,m.b,m.negotiation FROM br_matches m WHERE
     (a=? OR b=?) AND (negotiation IS NOT NULL OR EXISTS (SELECT 1 FROM br_questions q WHERE q.match_id=m.id))
@@ -156,11 +296,13 @@ export function recommendations(db:DatabaseSync,index:BotRankIndex,owner:string,
     if(!candidates.has(other))candidates.set(other,0);
     if(pair.negotiation)opened.set(other,String(pair.negotiation));
   }
+  const grouped=groupedPeers(db,me);
   const selectedRows=visibleCandidates(db,owner,g,[...candidates.keys()],now);
   const peers:{row:IntentRow;similarity:number;external:boolean}[]=[];
   for(const [candidateId,similarity] of candidates){
     const row=selectedRows.get(candidateId);
-    if(!row)continue;
+    if(!row || grouped(row) || (filter && !filter(row)))continue;
+    if(!opened.has(row.id) && (suppressed(row.owner,direction?.key,[me,row]) || conflicts(activity,row)))continue;
     if(g.policy){
       const other=decode(row);
       const tolerance=mine.domain==="sport" && other.domain==="sport" ?
@@ -169,7 +311,7 @@ export function recommendations(db:DatabaseSync,index:BotRankIndex,owner:string,
     }
     peers.push({row,similarity,external:false});
   }
-  if(g.policy?.botRank?.allowExchange!==false)for(const r of db.prepare("SELECT doc FROM br_exchange WHERE owner=? AND scope=? AND revoked=0 AND expires>? ORDER BY rowid DESC LIMIT 50").all(owner,scope,now)){
+  if(!filter && g.policy?.botRank?.allowExchange!==false)for(const r of db.prepare("SELECT doc FROM br_exchange WHERE owner=? AND scope=? AND revoked=0 AND expires>? ORDER BY rowid DESC LIMIT 50").all(owner,scope,now)){
     const doc=JSON.parse(String(r.doc)) as Introduction;
     if(doc.domain!==mine.domain)continue;
     const external:BotRankIntent={...mine,goal:doc.summary,role:doc.role,facts:doc.facts,disclosure:"scope",actorId:digest(doc.issuer),
@@ -195,7 +337,7 @@ export function recommendations(db:DatabaseSync,index:BotRankIndex,owner:string,
   const rescore=ledger.makeRescorer(owner,scope);
   const scored=compatible.flatMap(({row,similarity,external,other,ctx,matchId},position)=>{
     const left=signals[2*position],right=signals[2*position+1];
-    if(!left || !right || ((left.hidden || right.hidden) && !opened.has(row.id)))return [];
+    if(!left || !right || ((left.hidden || right.hidden || (!external && hiddenEarlier(db,me,row))) && !opened.has(row.id)))return [];
     const pair=rankPair(mine,other,{now,left,right,similarity,...(g.policy?.botRank?.strategy?{strategy:g.policy.botRank.strategy}:{})});
     if(pair.status==="VIOLATED")return [];
     const features={base:pair.score,similarity,affinity:left.affinity,preference:left.preference,reputation:left.reputation,
@@ -204,8 +346,7 @@ export function recommendations(db:DatabaseSync,index:BotRankIndex,owner:string,
     const status=pair.status,score=model.score;
     const reasons=[mine.role==="buddy"?"双方都在找搭档":"双方供需互补"];
     const profile=capabilityOf(row);
-    if(profile)reasons.push(profile.source==="delivery"?"分工由共同验收的合作方确认":profile.verified?"有共同验收的团队项目":"工作经历由对方提供，尚未核验");
-    if(left.samples>0)reasons.push("有可核对的历史合作记录");
+    if(profile)reasons.push(profile.verified?"已核对对方提供的能力证明":"工作经历由对方提供，尚未核验");
     const facts=publicFacts(row);
     const effective=effectiveFacts(other,mine);
     if(Object.hasOwn(facts,"unit_price") && effective.unit_price!==undefined)facts.unit_price=effective.unit_price;
@@ -213,21 +354,97 @@ export function recommendations(db:DatabaseSync,index:BotRankIndex,owner:string,
     const card:RankCard={matchId,recommendationId:"",status,score:Math.round(score*100),alias:row.alias,summary:row.summary,facts,
       satisfied:pair.satisfied,missing:external?["外部介绍，需另行核对双方条件"]:pair.missing,reasons,samples:left.samples,
       next:external?"请通过原介绍渠道核对":status==="UNKNOWN"?"先核对缺失条件":negotiationId?"查看协商进度":"可以发起协商"};
+    if(!external && (mine.profileIdentity||other.profileIdentity)){
+      card.managed=true;
+      card.next="双方核对预聊授权后可沟通";
+      const current=selectedRows.get(row.id);
+      if(other.profileIdentity && current){
+        card.alias=current.display_name;
+        if(mine.profileIdentity)card.peer={id:row.owner,name:current.display_name,hue:current.avatar_hue};
+      }
+    }
     if(other.organizationName)card.organizationName=other.organizationName;
-    if(profile){const safe={...profile};delete safe.projectId;card.capability=safe;}
+    if(profile){
+      // A specifically submitted proof can support matching without making
+      // the underlying project, dates, duties or evaluation public.
+      const {projectId:_id,...safe}=profile;
+      card.capability=profile.source==="local" ? safe : {
+        source:profile.source, verified:profile.verified, name:profile.name, confidence:profile.confidence,
+        contribution:"participant", context:"", responsibility:"", completedAt:"", tools:[], result:"",
+      };
+    }
     if(negotiationId)card.negotiationId=negotiationId;
+    if(!external && ctx.subjectKind==="human"){
+      card.canGiveFeedback=true;
+      if(direction)card.direction=direction.label;
+    }
     if(external)card.external=true;
     return [{row,card,score,status,features,model,ctx,reliability:left.reliabilityLower}];
   });
   scored.sort((a,b)=>Number(!!b.card.negotiationId)-Number(!!a.card.negotiationId)||
     Number(a.status==="UNKNOWN")-Number(b.status==="UNKNOWN")||b.score-a.score||a.card.matchId.localeCompare(b.card.matchId));
+  // Re-read the rules inside this transaction just before selecting the
+  // slate and writing questions. History never competes for a slot, creates
+  // an impression or enqueues another prompt.
+  const excluded=suppressionFilter(db,owner,Date.now());
+  const eligible=scored.filter(({row,card})=>{
+    if(card.external || (!excluded(row.owner,direction?.key,[me,row]) && !conflicts(activity,row)))return true;
+    if(out && card.negotiationId)(out.history??=[]).push(card);
+    return false;
+  });
   const seen=new Set<string>();
-  const slate=scored.filter(c=>{
+  return eligible.filter(c=>{
     if(seen.has(c.row.owner)&&!c.card.negotiationId)return false;
     seen.add(c.row.owner);return true;
   }).slice(0,24);
+}
+
+// A hidden candidate is usable only by the authenticated discovery worker.
+// Keep it out of serialized views, recommendation history and impression logs.
+const outreach = new WeakMap<RankView,RankView>();
+export function discoverySlate(view:RankView) {
+  return outreach.get(view)??view;
+}
+
+export function recommendations(store:PlatformStore,index:BotRankIndex,owner:string,g:Access,
+  selected?:string,weights?:BotRankWeights,filter?:(row:IntentRow)=>boolean,delegated=false):RankView {
+  const db=store.getDatabaseHandle();
+  // A filtered slate is an internal grant recheck at introduction/resumption,
+  // never a user impression. Contact still requires the caller's own recheck.
+  if(filter && selected){
+    const me=active(db,owner,g,selected);
+    const slate=candidateSlate(db,index,me,g,Date.now(),filter);
+    savePairs(db,selected,g.scope,slate);
+    return {intentId:selected,intents:[],cards:slate.map(c=>c.card)};
+  }
+  const now=Date.now(),ledger=learning(db),scope=g.scope,requestId=randomUUID();
+  const intents=(db.prepare(`SELECT * FROM br_intents WHERE owner=? AND scope=? AND version=? AND status='active'
+    AND expires>? ORDER BY created DESC,rowid DESC LIMIT 100`).all(owner,scope,g.version,now) as unknown as IntentRow[]).map(project);
+  const id=selected??intents[0]?.intentId;
+  const out:RankView={intents,cards:[],learning:ledger.consent(owner,scope)};
+  if(!id || g.policy?.autoMatch===false)return out;
+  const me=active(db,owner,g,id);
+  const mine=decode(me);
+  out.intentId=id;
+  let slate=candidateSlate(db,index,me,g,now,undefined,out);
+  if(scope==="members" && peerFirst(db,id)){
+    const local=slate.filter(({card})=>!card.external);
+    savePairs(db,id,scope,local);
+    if(!delegated)outreach.set(out,{intentId:id,intents:[],cards:local.map(c=>c.card)});
+    delete out.history;
+    slate=local.filter(({row,card})=>{
+      const discovery=visibleDiscovery(store,me,row,card.matchId,delegated);
+      if(!discovery)return false;
+      // The impression log is not revocable. Resolve words only on evidence
+      // reads, never copy them into the learning ledger.
+      card.reasons=["双方已实际交流"];
+      card.missing=discovery.pending;
+      card.next="查看这次预聊的发现";
+      return true;
+    });
+  }
   const ordered=ledger.explore(owner,scope,requestId,slate,r=>r.score,r=>r.status);
-  saveMatches(db,owner,id,scope,mine.autonomy!=="none",ordered.map(item=>item.row),now);
+  saveMatches(db,owner,id,scope,ordered.map(item=>item.row));
   const references=ledger.recordRecommendations(ordered.map(({row:item,propensity},position)=>{
     const {row,card,ctx,features,model}=item;
     return {...model,...ctx,peerOwnerId:row.owner,candidateId:row.id,requestId,features,propensity,position:position+1,

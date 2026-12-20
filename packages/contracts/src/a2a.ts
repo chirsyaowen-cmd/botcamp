@@ -1,3 +1,9 @@
+import type { MessageSelection } from "./selected-message.js";
+import type { RecommendationFeedbackAction } from "./botrank.js";
+import type { ForwardArtifactInput } from "./forward-artifact.js";
+import type { ConfirmedPostInput } from "./confirmed-post.js";
+import type { DraftSource } from "./draft-activity.js";
+import type { DelegatedVisitorQuestions } from "./visitor-questions.js";
 import type { RegionCode } from "./region.js";
 /**
  * Frozen V54 A2A (Agent-to-Agent) Five-Pillar Contracts:
@@ -346,15 +352,37 @@ export type ReverseMcpToolName =
   | "personal.parse"
   | "personal.import"
   | "personal.review"
+  | "personal.report_status"
   | "personal.pending"
+  | "personal.specialist_turn"
+  | "personal.main_turn"
+  | "personal.timeline"
+  | "personal.direct_status"
+  | "personal.collaboration_records"
+  | "personal.visitor_questions"
+  | "personal.schedule_run"
+  | "personal.read_message"
+  | "personal.assistant_status"
+  | "personal.prechat"
+  | "personal.file_preview"
+  | "personal.share_public_work"
+  | "personal.compare_drafts"
+  | "personal.post_drafts"
+  | "personal.forward_receipt"
+  | "personal.publish_confirmed"
+  | "personal.recommendation_feedback"
   | "personal.sync"
   | "personal.sync_prompt"
   | "personal.sync_preview"
   | "personal.sync_supplement"
   | "botrank.list"
+  | "botrank.evidence"
   | "botrank.preview"
   | "botrank.feedback"
   | "botrank.ask"
+  | "botrank.prechat_status"
+  | "botrank.search_status"
+  | "botrank.introductions"
   | "botrank.negotiate"
   | "botrank.arrange"
   | "botrank.allocate"
@@ -362,11 +390,108 @@ export type ReverseMcpToolName =
   | "region.suggest"
   | "region.search";
 
+/** The host selects a single match, a recipient-bound link or an exact public revision.
+ * These operations never carry an owner confirmation or a download grant. */
+export type DelegatedPrivacyAction =
+  | {op: "view"; matchId: string}
+  | {op: "access"; token: string}
+  | {op: "share"; matchId: string; clientId: string; peerId: string; workId: string; revision: number};
+
+/** A timeline grant never includes the complete directory or any other execution context. */
+export type DelegatedTimelineAction =
+  | {readonly main_id: string; readonly action: "read"; readonly thread_id: string}
+  | {readonly main_id: string; readonly action: "move"; readonly message_id: string; readonly thread_id: string | null};
+
+/** A private, owner-relative projection. The partner key can be scoped to one anonymous project. */
+export interface CollaborationRecord {
+  id: string;
+  partnerKey: string;
+  partner: string;
+  title: string;
+  contribution: string;
+  partnerWork: string;
+  date: string;
+  chat?: string;
+  workId?: string;
+  review?: string;
+  actorId?: string;
+}
+
+export type DelegatedCollaborationRecord = Omit<CollaborationRecord, "partnerKey" | "actorId" | "chat" | "workId">;
+export interface ReconnectStatus {
+  match_id: string;
+  intent_id: string;
+  body: string;
+  state: "queued" | "sent";
+}
+export type DelegatedRecordSelection =
+  | {readonly main_id: string; readonly match_id: string}
+  | {readonly main_id: string; readonly id: string}
+  | {readonly main_id: string; readonly query: string};
+
+/** Search only fields visible to the caller. Search grants do not include private reviews. */
+export function matchesCollaborationRecord(record: DelegatedCollaborationRecord, query: string) {
+  const normalize = (text: string) => text.normalize("NFKC").toLowerCase();
+  const fields = [record.partner, record.title, record.contribution, record.partnerWork, record.review ?? ""].map(normalize);
+  return normalize(query).trim().split(/\s+/u).every(term => fields.some(field => field.includes(term)));
+}
+
 /** Explicit local delegation. A V54 task grant never implies access to a project. */
 export interface CollaborationMcpScope {
   /** Independent delegations. syncWriteKey is held by the trusted host only.
    * It can submit drafts to one inbox, never read an archive or confirm a change. */
   readonly personal?: {
+    /** An immutable, owner-specified request. No DM listing or permission changes. */
+    readonly specialistTurn?: {readonly id:string; readonly client_id:string; readonly text:string};
+    readonly mainTurn?: {
+      /** Permit only the exact role lookup below, never browsing or saved preferences. */
+      readonly allowContactSuggestions?: true;
+      readonly main_id: string;
+      readonly client_message_id: string;
+      readonly body: string;
+      /** Read only this visible post in the main chat. No task or settings changes. */
+      readonly post_id?: string;
+      /** Only supplied after the owner has resolved an ambiguous request. */
+      readonly confirm_thread_id?: string;
+      /** Omit both fields for automatic routing. */
+      readonly task_title?: string;
+      readonly task_thread_id?: string;
+      /** The owner chooses a delivery in that task. The caller cannot substitute another. */
+      readonly reply_to_message_id?: string;
+      readonly draft_source?: DraftSource;
+      readonly attachments?: readonly {
+        readonly upload_id: string;
+        readonly title: string;
+        readonly kind: "file" | "doc" | "image";
+      }[];
+    };
+    /** Read only the outcome of one report. No report text, decisions, or blocks. */
+    readonly reportStatus?: {readonly report_id: string};
+    readonly timeline?: DelegatedTimelineAction;
+    /** Read only the recipient's status for one invitation. Only the recipient can decide. */
+    readonly directInvitation?: {readonly thread_id: string};
+    /** A pinned detail or search for the current main assistant. No general listing. */
+    readonly collaborationRecords?: DelegatedRecordSelection;
+    /** Read only a specific conversation, without permission to list or send. */
+    readonly visitorQuestions?: DelegatedVisitorQuestions;
+    /** A read-only grant for one run, never a schedule listing or a confirmation. */
+    readonly scheduleRun?: ScheduleRunSelection;
+    readonly selectedMessage?: MessageSelection;
+    /** Observe one request. No permission to connect, approve, or read its prompt and files. */
+    readonly assistantRequest?: AssistantRequestSelection;
+    readonly prechat?: {readonly matchId: string};
+    readonly filePreview?: {readonly token: string};
+    readonly publicWork?: Omit<Extract<DelegatedPrivacyAction, {op:"share"}>, "op">;
+    /** The host fixes both deliveries. Does not grant task history access. */
+    readonly compareDrafts?: DraftComparisonInput;
+    /** Reconcile authorized recent-work receipts, or count pending drafts. Never approves publication. */
+    readonly postDrafts?: {readonly main_id:string; readonly kind:"collect"|"status"};
+    /** The trusted host supplies only the exact post already confirmed by the owner. */
+    readonly confirmedPost?: ConfirmedPostInput;
+    /** Read one existing receipt. This scope cannot initiate or retry a send. */
+    readonly forwardReceipt?: {readonly main_id: string; readonly delivery: ForwardArtifactInput};
+    /** A single owner-authorized operation. The caller cannot supply or alter its parameters. */
+    readonly recommendationFeedback?: Readonly<RecommendationFeedbackAction>;
     readonly drafts?: boolean;
     readonly pendingCount?: boolean;
     readonly syncWriteKey?: string;
@@ -378,11 +503,19 @@ export interface CollaborationMcpScope {
   readonly circleIds?: readonly string[];
   /** Independent, immutable BotRank delegation. Never implies the right to confirm a transaction. */
   readonly botrank?: {
+    /** A single, read-only selection. Neither membership nor a feedback grant includes this. */
+    readonly evidence?: { readonly matchId: string; readonly recommendationId?: string; readonly circleId?: string };
     readonly members?: boolean;
     readonly circleIds?: readonly string[];
     readonly feedback?: boolean;
     readonly clarify?: boolean;
+    /** Relay private prompts or progress an authorized match, never grant or decide. */
+    readonly introductions?: boolean;
     readonly counteroffer?: boolean;
+    /** Read status only on these member matches. Never includes transcripts or private instructions. */
+    readonly prechatMatchIds?: readonly string[];
+    /** Status and deadline only. Does not grant listing, history or decision access. */
+    readonly searchIntentIds?: readonly string[];
   };
   readonly allowPropose?: boolean;
   /** Only the trusted host can preselect the literal search and destination. */
@@ -391,6 +524,89 @@ export interface CollaborationMcpScope {
     readonly allowSuggest?: boolean;
     readonly search?: {readonly query: string; readonly consentTo: RegionCode};
   };
+}
+
+export interface AssistantRequestSelection {
+  readonly thread_id: string;
+  readonly message_id: string;
+  readonly family: "codex" | "claude";
+}
+
+const assistantStates = ["pending", "cancelled", "declined", "queued", "running", "revoked",
+  "failed", "expired", "completed", "uncertain"] as const;
+
+export interface AssistantRequestStatus extends AssistantRequestSelection {
+  readonly state: typeof assistantStates[number];
+  readonly revision: number;
+}
+
+function isAssistantSelection(selection: Partial<AssistantRequestSelection>): selection is AssistantRequestSelection {
+  const {thread_id, message_id, family} = selection;
+  return typeof thread_id === "string" && /^[\w-]{1,160}$/.test(thread_id) &&
+    typeof message_id === "string" && /^[\w-]{1,160}$/.test(message_id) &&
+    (family === "codex" || family === "claude") && Object.keys(selection).length === 3;
+}
+
+export function assistantRequestEndpoint(selection: Partial<AssistantRequestSelection>): string | undefined {
+  if (!isAssistantSelection(selection)) return;
+  const {thread_id, message_id, family} = selection;
+  return "/v1/platform/im/assistant-requests?" + new URLSearchParams({thread_id, message_id, family});
+}
+
+/** Never pass through a full owner response to a delegated reader. */
+export function assistantRequestStatus(value: unknown): AssistantRequestStatus | undefined {
+  if (!value || typeof value !== "object") return;
+  const {thread_id, message_id, family, state, revision} = value as AssistantRequestStatus;
+  if (!isAssistantSelection({thread_id, message_id, family}) ||
+      !assistantStates.includes(state) || !Number.isSafeInteger(revision) || revision < 1) return;
+  return {thread_id, message_id, family, state, revision};
+}
+
+export interface ScheduleRunSelection {
+  readonly schedule_id: string;
+  readonly run_id: string;
+}
+
+export function scheduleRunEndpoint(input: Partial<ScheduleRunSelection>): string | undefined {
+  const {schedule_id, run_id} = input;
+  if (typeof schedule_id !== "string" || !/^[\w-]+$/.test(schedule_id) ||
+      typeof run_id !== "string" || !/^[\w-]+$/.test(run_id)) return undefined;
+  return "/v1/platform/schedules/" + schedule_id + "/runs?run_id=" + run_id;
+}
+
+export interface DraftComparisonInput {
+  readonly task_id: string;
+  readonly from_artifact_id: string;
+  readonly to_artifact_id: string;
+}
+
+export function draftComparisonEndpoint(input: Partial<DraftComparisonInput>): string | undefined {
+  const {task_id, from_artifact_id, to_artifact_id} = input;
+  if (typeof task_id !== "string" || !task_id.trim() || task_id === "." || task_id === ".." ||
+      typeof from_artifact_id !== "string" || !from_artifact_id.trim() ||
+      typeof to_artifact_id !== "string" || !to_artifact_id.trim()) return undefined;
+  const query = new URLSearchParams({from_artifact_id, to_artifact_id});
+  return "/v1/platform/workspace/tasks/" + encodeURIComponent(task_id) + "/compare?" + query;
+}
+
+/** Only the two requested deliveries may leave the authenticated client.
+ * Never forward a server's entire task or unrelated revision history. */
+export function draftComparisonResult(selection: Partial<DraftComparisonInput>, response: unknown) {
+  if (!draftComparisonEndpoint(selection) || !response || typeof response !== "object") return;
+  const {task_id, from, to, unified_diff} = response as Record<string, unknown>;
+  if (typeof task_id !== "string" || task_id !== selection.task_id ||
+      (unified_diff !== null && typeof unified_diff !== "string")) return;
+  function delivery(value: unknown, expected: string | undefined) {
+    if (!value || typeof value !== "object") return;
+    const {artifact_id, revision, filename, content} = value as Record<string, unknown>;
+    if (typeof artifact_id !== "string" || artifact_id !== expected || typeof revision !== "number" ||
+        !Number.isSafeInteger(revision) || revision < 1 || typeof filename !== "string" || typeof content !== "string") return;
+    return {artifact_id, revision, filename, content};
+  }
+  const left = delivery(from, selection.from_artifact_id);
+  const right = delivery(to, selection.to_artifact_id);
+  if (!left || !right || left.revision === right.revision || left.artifact_id === right.artifact_id) return;
+  return {task_id, from:left, to:right, unified_diff};
 }
 
 /** A dedicated route prevents an old server from silently treating a circle action as global. */

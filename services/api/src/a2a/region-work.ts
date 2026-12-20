@@ -312,15 +312,18 @@ export class RegionWork {
   }
 
   tick(): void {
-    const due = this.db.prepare(
-      "SELECT project_id,owner_id,host,round FROM region_work_rounds WHERE due<=? ORDER BY due LIMIT 100",
-    ).all(Date.now());
-    for (const row of due) {
-      this.store.runAtomicTransaction(() => {
+    // Idle replicas need no writer lock. Re-read after taking it so only the
+    // still-due rounds advance, including after another scheduler ran first.
+    if (!this.db.prepare("SELECT 1 FROM region_work_rounds WHERE due<=? LIMIT 1").get(Date.now())) return;
+    this.store.runAtomicTransaction(() => {
+      const due = this.db.prepare(
+        "SELECT project_id,owner_id,host,round FROM region_work_rounds WHERE due<=? ORDER BY due LIMIT 100",
+      ).all(Date.now());
+      for (const row of due) {
         const ctx = { projectId: String(row.project_id), ownerId: String(row.owner_id), isHost: !!row.host };
         const current = this.latest(ctx);
         if (current && current.round === row.round) this.save(ctx, this.reconcile(ctx, current));
-      });
-    }
+      }
+    });
   }
 }

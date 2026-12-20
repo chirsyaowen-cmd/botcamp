@@ -353,9 +353,12 @@ class Host {
   addEventListener(type: string, listener: (event: { type: string; target: Host }) => void, capture: boolean) {
     if (!capture) this.listeners.set(type, listener);
   }
+  querySelector(tag: string) { return this.nodes().find(n => n.tagName === tag.toUpperCase()) ?? null; }
+  focus = noop;
   showModal = noop;
   close = noop;
   scrollTo = noop;
+  scrollIntoView = noop;
   nodes(): Host[] { return [this, ...this.children.flatMap((node) => node.nodes())]; }
   find(tag: string, label = "") {
     const node = this.nodes().find((item) => item.tagName === tag.toUpperCase() &&
@@ -383,7 +386,7 @@ describe("V55 — mounted client state", () => {
     const storage = new Map<string, string>();
     if (offline) {
       storage.set("botcamp_v08_session_token", "demo");
-      vi.stubGlobal("navigator", { onLine: false });
+      vi.stubGlobal("navigator", { onLine: false, userAgent: "vitest" });
     }
     const doc = Object.assign(new EventTarget(), {
       oninput: null,
@@ -413,6 +416,186 @@ describe("V55 — mounted client state", () => {
     await act(async () => root.render(element));
     return container;
   }
+  describe("workspace timeline", () => {
+    afterEach(() => { vi.useRealTimers(); });
+
+    const room = (id: string, running = false) => ({
+      thread: { thread_id: id, title: id, last_message_at: at(0) },
+      has_delivery: true,
+      task_cards: [{ task_id: id, thread_id: id, status: running ? "running" : "delivered" }],
+      task: id,
+      messages: [{ message_id: "m-" + id, body: "body-" + id, sender: { kind: "human" },
+        task_card: id, attachments: [], created_at: at(0) }],
+    });
+    async function openTimeline(fetch: typeof globalThis.fetch, extra = {}) {
+      const { Tasks } = await vi.importActual<{
+        Tasks: (props: Record<string, unknown>) => ReturnType<typeof createElement>;
+      }>("../workspace/tasks.jsx");
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      vi.stubGlobal("fetch", fetch);
+      vi.stubGlobal("location", new URL("https://camp.example/#agent"));
+      vi.stubGlobal("requestAnimationFrame", noop);
+      type Node = ReturnType<typeof createElement>;
+      const view = await mount(createElement(Tasks, {
+        agent: { mainId: "bot", account: { actor: me }, thread: [], showChatPages: noop, ...extra },
+        children: (bar: Node, props: { preview: Node }, timeline: () => Node) =>
+          createElement("div", null, bar, props.preview, timeline()),
+      }), true);
+      vi.stubGlobal("navigator", { onLine: true, userAgent: "vitest" });
+      await act(async () => { window.dispatchEvent(new Event("online")); });
+      return view;
+    }
+    const query = (init?: RequestInit) => JSON.parse(String(init?.body)) as Record<string, unknown>;
+    const advance = async (ms: number) => { await act(async () => { await vi.advanceTimersByTimeAsync(ms); }); };
+
+    it("polls the same compact page by version, then reads older rooms and the full directory on demand", async () => {
+      const fetch = vi.fn<typeof globalThis.fetch>()
+        .mockResolvedValueOnce(Response.json({ rooms: [room("first", true)], version: "v1", has_more: true }))
+        .mockResolvedValueOnce(Response.json({ version: "v1", unchanged: true }))
+        .mockResolvedValueOnce(Response.json({ rooms: [room("first"), room("older")], version: "v2", has_more: true }))
+        .mockResolvedValueOnce(Response.json({ rooms: [room("first"), room("older"), room("oldest")], version: "v3" }));
+      const view = await openTimeline(fetch);
+      const first = view.find("p", "body-first");
+      const base = { action: "read", main_id: "bot", compact: true, if_version: "" };
+      expect(query(fetch.mock.calls[0]?.[1])).toEqual({ ...base, limit: 8 });
+      await advance(450);
+      expect(query(fetch.mock.calls[1]?.[1])).toEqual({ ...base, limit: 8, if_version: "v1" });
+      expect(view.find("p", "body-first")).toBe(first);
+      await view.click("查看更早的记录");
+      expect(query(fetch.mock.calls[2]?.[1])).toEqual({ ...base, limit: 16 });
+      expect(view.find("p", "body-older")).toBeDefined();
+      await view.click("最近在做");
+      await view.click("查看全部任务");
+      expect(query(fetch.mock.calls[3]?.[1])).toEqual(base);
+      expect(view.find("button", "oldest")).toBeDefined();
+    });
+
+    it("clears denied history, cancels stale reads and does not reuse a version on refocus", async () => {
+      const late = Promise.withResolvers<Response>();
+      const fetch = vi.fn<typeof globalThis.fetch>()
+        .mockResolvedValueOnce(Response.json({ rooms: [room("private")], version: "v1" }))
+        .mockReturnValueOnce(late.promise)
+        .mockResolvedValueOnce(Response.json({ error: { message: "无权查看" } }, { status: 403 }));
+      const view = await openTimeline(fetch);
+      expect(view.find("p", "body-private")).toBeDefined();
+      await advance(3000);
+      await act(async () => {
+        Object.assign(document, { hidden: true });
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      expect(fetch.mock.calls[1]?.[1]?.signal?.aborted).toBe(true);
+      await act(async () => late.resolve(Response.json({ rooms: [room("stale")], version: "v2" })));
+      await advance(6000);
+      expect(fetch).toHaveBeenCalledTimes(2);
+      expect(view.nodes().some(n => n.textContent.startsWith("body-"))).toBe(false);
+      await act(async () => {
+        Object.assign(document, { hidden: false });
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      expect(query(fetch.mock.calls[2]?.[1]).if_version).toBe("");
+      expect(fetch).toHaveBeenCalledTimes(3);
+      expect(view.nodes().some(n => n.textContent.startsWith("body-"))).toBe(false);
+    });
+
+    it("requests older daily messages only for a missing item moved into the opened task", async () => {
+      const showChatPages = vi.fn();
+      const fetch = vi.fn<typeof globalThis.fetch>()
+        .mockResolvedValueOnce(Response.json({ rooms: [room("work")], version: "v1", moves: {} }))
+        .mockResolvedValueOnce(Response.json({ rooms: [room("work")], version: "v2", moves: { old: "work" } }))
+        .mockResolvedValueOnce(Response.json({}, { status: 403 }));
+      const view = await openTimeline(fetch, { delivery: "work", hasOlderChat: true, showChatPages });
+      expect(query(fetch.mock.calls[0]?.[1])).not.toHaveProperty("limit");
+      expect(view.find("dialog", "work")).toBeDefined();
+      expect(showChatPages).not.toHaveBeenCalled();
+      await advance(3000);
+      expect(showChatPages).toHaveBeenCalledExactlyOnceWith(Infinity);
+      await advance(3000);
+      expect(view.nodes().some(n => n.textContent === "body-work")).toBe(false);
+    });
+
+    it("loads a search target outside the first page and accepts the old full response", async () => {
+      const fetch = vi.fn<typeof globalThis.fetch>()
+        .mockResolvedValueOnce(Response.json({}, { status: 400 }))
+        .mockResolvedValueOnce(Response.json({ rooms: [{
+          thread: { thread_id: "old" },
+          messages: [{ message_id: "hit", body: "早期结果", sender: {kind: "human"}, attachments: [], created_at: at(0) }],
+        }] }));
+      const view = await openTimeline(fetch, { focusMessageId: "hit" });
+      expect(query(fetch.mock.calls[0]?.[1])).not.toHaveProperty("limit");
+      expect(query(fetch.mock.calls[1]?.[1])).toEqual({ action: "read", main_id: "bot" });
+      expect(view.find("p", "早期结果")).toBeDefined();
+    });
+  });
+
+  it.each(["close", "cancel", "confirm"] as const)("applies only the confirmed transfer while the private panel is open (%s)", async mode => {
+    const { PrivatePanel } = await vi.importActual<{
+      PrivatePanel: (props: Record<string, unknown>) => ReturnType<typeof createElement>;
+    }>("../workspace/live-agent.jsx");
+    const receipt = Promise.withResolvers<Response>();
+    const fetch = vi.fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(Response.json({ items: [] }))
+      .mockReturnValueOnce(receipt.promise);
+    vi.stubGlobal("fetch", fetch);
+    const place = vi.fn();
+    const view = await mount(createElement(PrivatePanel, {
+      agent: { discuss: noop, warn: noop, thread: [
+        { mine: true, message_id: "req", forwarded_message: { message_id: "source" } },
+        { message_id: "msg_draft_1", thread_id: "dm", sender: { actor_id: "bot" },
+          reply_to: { message_id: "req" }, streaming_state: "final", draft_count: 1 },
+      ] },
+      source: { room: "group", id: "source", text: "原消息", updated: "v1" },
+      close: noop, place, hasDraft: mode !== "close",
+    }), true);
+    await view.click("放入群草稿 ·");
+    if (mode !== "close") {
+      // Double-clicking an option must not bypass the replacement question.
+      await view.click("放入群草稿 ·");
+      expect(fetch).toHaveBeenCalledTimes(1);
+      await view.click("确认替换");
+    }
+    expect(fetch).toHaveBeenCalledTimes(2);
+    if (mode === "close") {
+      await act(async () => unmount());
+      unmount = noop;
+    } else if (mode === "cancel") await view.click("取消");
+    await act(async () => receipt.resolve(Response.json({ body: "迟到的私密草稿" })));
+    if (mode === "confirm") expect(place).toHaveBeenCalledExactlyOnceWith("迟到的私密草稿");
+    else expect(place).not.toHaveBeenCalled();
+  });
+
+  it("removes both compared draft bodies when a fresh permission check is denied", async () => {
+    const { DraftCompare } = await vi.importActual<{
+      DraftCompare: (props: Record<string, unknown>) => ReturnType<typeof createElement>;
+    }>("../workspace/draft-compare.jsx");
+    const from = { revision: 1, artifact_id: "a", filename: "draft.txt" };
+    const to = { ...from, revision: 2, artifact_id: "b" };
+    const target = { revision: 2, from: 1, artifacts: [to] };
+    const fetch = vi.fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(Response.json({ task_id: "t", unified_diff: null, from: { ...from, content: "原文" }, to: { ...to, content: "改稿" } }))
+      .mockResolvedValueOnce(Response.json({}, { status: 403 }));
+    vi.stubGlobal("fetch", fetch);
+    vi.stubGlobal("ResizeObserver", class { observe = noop; disconnect = noop; });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const view = await mount(createElement(DraftCompare, {
+        taskId: "t", versions: [{ revision: 1, artifacts: [from] }, target], target, close: noop,
+      }), true);
+      vi.stubGlobal("navigator", { onLine: true, userAgent: "vitest" });
+      await act(async () => {
+        window.dispatchEvent(new Event("online"));
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(view.find("del", "原文")).toBeDefined();
+      expect(view.find("ins", "改稿")).toBeDefined();
+      await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+      expect(fetch).toHaveBeenCalledTimes(2);
+      expect(view.nodes().some(n => ["原文", "改稿"].includes(n.textContent))).toBe(false);
+      expect(view.find("p", "无法读取这两版稿件，请检查访问权限或重新打开任务。")).toBeDefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   const privateItem: contracts.PersonalMemory = {
     kind: "need", text: "杭州周六上午找网球搭子", source: "手机分享", scope: "private", basis: "inferred", days: 30,
     id: "item-1", version: 4, updatedAt: Date.now(), expiresAt: Date.now() + 86400_000,
@@ -771,7 +954,7 @@ describe("V55 — mounted client state", () => {
         return typeof regionAvailable === "function" ? regionAvailable() : Response.json({ region: null });
       }
       if (offline && path === "/v1/platform/ai/providers") return Response.json({ items: [] });
-      if (path === "/v1/platform/im/threads" && init?.method === "POST") {
+      if (path === "/v1/platform/im/main-agent" && init?.method === "POST") {
         return Response.json({ thread: { thread_id: "new-task" } });
       }
       if (path === "/v1/platform/im/threads/new-task/messages" && init?.method === "POST") {
@@ -888,22 +1071,40 @@ describe("V55 — mounted client state", () => {
     await view.click("登录其他账号");
     expect(view.find("button", "已有账号登录")).toBeDefined();
   });
+  it("keeps project access in settings and revokes only the displayed grant", async () => {
+    const view = await openApp();
+    await authenticate(view, "login");
+    await view.click("rail-im");
+    const main = {...me, kind: "bot" as const, actor_id: "writer"};
+    vi.spyOn(platformApi, "draftAgents").mockResolvedValue({agents: [main], selected: main.actor_id});
+    const data = {main, bots: [{actor_id: "codex", display_name: "Codex", oar_runtime_family: "codex"}],
+      devices: [{device_id:"pc", device_label:"电脑",online:true}], scopes: []};
+    const settings = vi.spyOn(platformApi, "projectReviews").mockResolvedValueOnce({...data, scopes: [
+      {grant_id:"g1", task_id:null, bot_id:"codex", device_id:"pc", directory:"/work/product", expires_at:at(0)},
+    ]}).mockResolvedValue(data);
+    expect(view.find("div", "home-composer-card").nodes().some(n => n.tagName === "SELECT")).toBe(false);
+    await view.click("主 Agent 设置");
+    expect(view.find("div", "/work/product")).toBeDefined();
+    await view.click("撤销授权");
+    expect(settings).toHaveBeenLastCalledWith({action:"revoke", grant_id:"g1"});
+    expect(view.nodes().some(n => n.textContent === "/work/product")).toBe(false);
+  });
+
   it("clears the submitted draft on acknowledgement even if subsequent reads fail", async () => {
     const view = await openApp();
     await authenticate(view, "login");
     await view.click("rail-im");
     const text = view.find("textarea", "home-composer-input");
+    expect(view.nodes().some(n => n.attributes["data-testid"]?.startsWith("home-collab-mode"))).toBe(false);
     text.value = "已发出的任务";
     await view.emit("input", text);
-    await view.click("home-collab-mode-split_roles");
     await view.click("home-composer-send-btn");
     expect(fetch).toHaveBeenCalledWith("/v1/platform/im/threads/new-task/messages",
-      expect.objectContaining({ body: expect.stringContaining("split_roles") }));
+      expect.objectContaining({ body: expect.not.stringContaining("collab_execution_mode") }));
     await view.click("sidebar-new-task-home-btn");
     expect(view.find("textarea", "home-composer-input").value).toBe("");
-    expect(view.find("button", "home-collab-mode-single").attributes["aria-checked"]).toBe("true");
   });
-  it("drops the previous actor's project route, body, mode and pending file on account switch", async () => {
+  it("drops the previous actor's project route, body and pending file on account switch", async () => {
     const view = await openApp();
     await authenticate(view, "login");
     vi.mocked(v55Api.links).mockResolvedValue([{ ...project, needsAction: false }]);
@@ -912,7 +1113,6 @@ describe("V55 — mounted client state", () => {
     const text = view.find("textarea", "home-composer-input");
     text.value = "上个账号的草稿";
     await view.emit("input", text);
-    await view.click("home-collab-mode-split_roles");
     const file = new File(["private"], "私人文件.txt");
     await view.emit("change", Object.assign(view.find("div", "home-composer-card").find("input"), { files: [file] }));
     const reading = Promise.withResolvers<string>();
@@ -935,7 +1135,6 @@ describe("V55 — mounted client state", () => {
     expect(view.find("h1", "今天可以一起做什么？")).toBeDefined();
     await view.click("rail-im");
     expect(view.find("textarea", "home-composer-input").value).toBe("");
-    expect(view.find("button", "home-collab-mode-single").attributes["aria-checked"]).toBe("true");
     expect(view.nodes().some((node) => node.textContent === file.name)).toBe(false);
   });
   let receiveChange: () => void;
@@ -1183,7 +1382,6 @@ describe("V55 — mounted client state", () => {
     const text = view.find("textarea", "home-composer-input");
     text.value = "第一行\n第二行";
     await view.emit("input", text);
-    await view.click("home-collab-mode-compare_two");
     const picker = Object.assign(view.find("div", "home-composer-card").find("input"), { files: [file] });
     await view.emit("change", picker);
     await view.click("rail-plaza");
@@ -1191,13 +1389,11 @@ describe("V55 — mounted client state", () => {
     await view.click("rail-im");
     expect(view.children[0]?.attributes["data-mobile-im-view"]).toBe("chat");
     expect(view.find("textarea", "home-composer-input").value).toBe("第一行\n第二行");
-    expect(view.find("button", "home-collab-mode-compare_two").attributes["aria-checked"]).toBe("true");
     await view.click("home-composer-send-btn");
     expect(read.mock.calls[0]?.[0]).toBe(file);
     expect(view.find("span", file.name)).toBeDefined();
     await view.click("清空草稿");
     expect(view.find("textarea", "home-composer-input").value).toBe("");
-    expect(view.find("button", "home-collab-mode-single").attributes["aria-checked"]).toBe("true");
     expect(view.nodes().some((node) => node.textContent === file.name)).toBe(false);
   });
 
@@ -1255,10 +1451,10 @@ describe("V55 — mounted client state", () => {
     upload_id: "upload-id", filename: "明细.txt", byte_length: 3, mime_type: "text/plain", sha256: "hash",
     is_image: false, url: "/attachment", thread_id: null, created_at: at(0),
   } as const;
-  it("stages the complete upload before creating a new group, then reuses it on a send retry", async () => {
+  it("stages the complete upload before opening the main DM, then reuses it on a send retry", async () => {
     const view = await openApp();
     await authenticate(view, "login");
-    const create = vi.spyOn(platformApi, "createGroupThread").mockRejectedValueOnce(new Error("建群回包丢失"));
+    const create = vi.spyOn(platformApi, "openMainAgent").mockRejectedValueOnce(new Error("私聊回包丢失"));
     const send = vi.spyOn(platformApi, "sendMessage").mockRejectedValueOnce(new Error("中断"));
     const read = vi.spyOn(clientUtils, "readFileAsBase64").mockResolvedValue("YWJj");
     const put = vi.spyOn(platformApi, "uploadFile")
@@ -1279,7 +1475,6 @@ describe("V55 — mounted client state", () => {
     await view.click("home-composer-send-btn");
     await view.click("home-composer-send-btn");
     expect(create).toHaveBeenCalledTimes(2);
-    expect(create.mock.calls[0]?.[0].client_thread_id).toBeTruthy();
     expect(create.mock.calls[0]).toEqual(create.mock.calls[1]);
     expect(put).toHaveBeenCalledTimes(2);
     expect(send).toHaveBeenCalledTimes(2);

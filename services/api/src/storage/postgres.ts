@@ -9,6 +9,10 @@ export interface PostgresOptions {
   blobDirectory?:string;
   createSchema?:boolean|"exclusive";
   bootstrap?:boolean;
+  taskPoolSize?:number;
+  taskQueueSize?:number;
+  quotaPartitions?:number;
+  metricsUrl?:string;
 }
 export function postgresFromEnv(env:NodeJS.ProcessEnv):PostgresOptions|undefined {
   const driver=env.BOTCAMP_STORAGE_DRIVER?.trim();
@@ -16,7 +20,23 @@ export function postgresFromEnv(env:NodeJS.ProcessEnv):PostgresOptions|undefined
   if(driver!=="postgres")throw new Error("Unsupported BOTCAMP_STORAGE_DRIVER");
   const url=env.BOTCAMP_POSTGRES_URL?.trim();
   if(!url)throw new Error("PostgreSQL mode requires BOTCAMP_POSTGRES_URL");
+  const metricsUrl=env.BOTCAMP_PG_METRICS_URL?.trim();
+  if(metricsUrl && !/^postgres(?:ql)?:\/\//i.test(metricsUrl))throw new Error("Invalid BOTCAMP_PG_METRICS_URL");
+  const limit=(key:string,min:number,max:number)=>{
+    const raw=env[key]?.trim();
+    if(!raw)return;
+    const n=Number(raw);
+    if(!/^\d+$/.test(raw)||!Number.isSafeInteger(n)||n<min||n>max)throw new Error("Invalid "+key);
+    return n;
+  };
+  const taskPoolSize=limit("BOTCAMP_PG_TASK_POOL",1,64);
+  const taskQueueSize=limit("BOTCAMP_PG_TASK_QUEUE",0,1024);
+  const quotaPartitions=limit("BOTCAMP_PG_QUOTA_PARTITIONS",1,32);
   return {url,schema:env.BOTCAMP_POSTGRES_SCHEMA?.trim()||"botcamp",
+    ...(taskPoolSize===undefined?{}:{taskPoolSize}),
+    ...(taskQueueSize===undefined?{}:{taskQueueSize}),
+    ...(quotaPartitions===undefined?{}:{quotaPartitions}),
+    ...(metricsUrl?{metricsUrl}:{}),
     ...(env.BOTCAMP_PG_BLOB_DIR?{blobDirectory:env.BOTCAMP_PG_BLOB_DIR}:{})};
 }
 export function checkSchema(schema:string) {
@@ -27,7 +47,7 @@ export function checkSchema(schema:string) {
 
 type Row=Record<string,SQLOutputValue>;
 interface Result {rows:Row[];changes:number}
-type Reply=Result & {error?:string;code?:string;constraint?:string;position?:string;lost?:boolean};
+type Reply=Result & {inTransaction?:boolean;error?:string;code?:string;constraint?:string;position?:string;lost?:boolean};
 type Meta={columns:string[];primary:string[]};
 const none=():Result=>({rows:[],changes:0});
 
@@ -96,6 +116,11 @@ class PostgresStore {
     }
     const response=receiveMessageOnPort(this.channel.port1)?.message as Reply|undefined;
     if(!response){this.dispose();throw new Error("PostgreSQL transport unavailable");}
+    // PG reports the actual state of the session in ReadyForQuery.
+    if(response.inTransaction!==undefined){
+      this.tx=response.inTransaction;
+      if(!this.tx){this.savepoints.length=0;this.implied=false;}
+    }
     if(response.error){
       if(response.lost)this.dispose();
       const hint=response.code==="23505"?"UNIQUE constraint failed: ":response.code==="23503"?"FOREIGN KEY constraint failed: ":"";
@@ -115,10 +140,6 @@ class PostgresStore {
         console.error("PG statement:",sql.slice(0,1600),error instanceof Error?error.message:"error");
       throw error;
     }
-    if(/^\s*BEGIN\b/i.test(sql))this.tx=true;
-    if(/^\s*(?:COMMIT|END|ROLLBACK(?!\s+TO))\b/i.test(sql)){
-      this.tx=false;this.savepoints.length=0;this.implied=false;
-    }
     if(/^\s*(?:CREATE|DROP|ALTER|ROLLBACK)\b/i.test(sql)){this.plans.clear();this.metadata.clear();}
     return result;
   }
@@ -136,12 +157,12 @@ class PostgresStore {
     return info;
   }
 
-  private begin(lock:boolean){
-    if(!lock){this.native("BEGIN");return;}
+  private begin(lock:boolean,savepoint=""){
     // One simple-query round trip. The schema is restricted by checkSchema,
     // and the lock key stays identical across rolling upgrades.
-    try{this.native("BEGIN; SELECT pg_advisory_xact_lock(hashtextextended('writer:"+this.schema+"',0))");}
-    catch(e){this.native("ROLLBACK");throw e;}
+    const writer=lock ? "; SELECT pg_advisory_xact_lock(hashtextextended('writer:"+this.schema+"',0))" : "";
+    try{this.native("BEGIN"+writer+(savepoint ? "; "+savepoint : ""));}
+    catch(e){if(!this.closed)this.native("ROLLBACK");throw e;}
   }
 
   private statement(text:string,args:SQLInputValue[],reusePlan=false):Result{
@@ -154,15 +175,16 @@ class PostgresStore {
     if(sp){
       const name=String(sp[2]).toLowerCase();
       if(/^SAVEPOINT/i.test(sql)){
-        if(!this.tx){this.begin(!/read$/.test(name));this.implied=true;}
-        this.native(sql);this.savepoints.push(name);
+        if(!this.tx){this.begin(!/read$/.test(name),sql);this.implied=true;}
+        else this.native(sql);
+        this.savepoints.push(name);
       }else{
         const i=this.savepoints.lastIndexOf(name);
         if(i===-1)throw new Error("Unknown savepoint");
-        this.native(sql);
         const release=/^RELEASE/i.test(sql);
+        // An aborted transaction must fail RELEASE, not silently COMMIT as ROLLBACK.
+        this.native(release && this.implied && i===0 ? sql+"; COMMIT" : sql);
         this.savepoints.length=i+(release?0:1);
-        if(release && this.implied && !this.savepoints.length)this.native("COMMIT");
       }
       return none();
     }
@@ -174,7 +196,10 @@ class PostgresStore {
     if(plan===undefined) {
       plan=translateQuery(sql,t=>this.meta(t));
       if(/^INSERT\s+INTO\s+botrank_catalog\b/i.test(plan) && !/RETURNING/i.test(plan))plan+=" RETURNING seq";
-      if(this.plans.size>=2048)this.plans.clear();
+      if(this.plans.size>=2048){
+        const oldest=this.plans.keys().next().value;
+        if(oldest!==undefined)this.plans.delete(oldest);
+      }
       this.plans.set(sql,plan);
     }
     if(!plan.trim())return none();

@@ -7,6 +7,11 @@ import type { Node } from "typescript";
 import { BotCampApiGateway } from "../services/api/src/index.js";
 import { mobileNotifyFor } from "../services/api/src/mobile-notify.js";
 import { botRankFor } from "../services/api/src/botrank/service.js";
+import { timelineRequest } from "../services/api/src/agent-routing.js";
+import { memberProfile } from "../services/api/src/member-profile.js";
+import { privacyRequest } from "../services/api/src/privacy.js";
+import { specialistService } from "../services/api/src/specialists.js";
+import { revokeSpecialistShares } from "../services/api/src/specialist-share.js";
 import { pgNative } from "../services/api/src/storage/postgres.js";
 import { translateQuery } from "../services/api/src/storage/pg-query.js";
 import { splitStatements } from "../services/api/src/storage/pg-schema.js";
@@ -57,7 +62,17 @@ it.runIf(url)("prepares the API's static queries on a new PostgreSQL schema",asy
   });
   const db=gateway.platformStore.getDatabaseHandle();
   try{
-    botRankFor(gateway.platformStore);
+    // Exercise the same lazy schema initialization as an opted-in deployment
+    // before preparing invitation, matching, evidence and assistant queries.
+    const store=gateway.platformStore;
+    store.inbox.enable();
+    const owner=store.registerHumanAccount({handle:"probe_owner",display_name:"Probe",home_region:"cn",password:randomUUID()+"aA!"}).actor.actor_id;
+    memberProfile(store,owner,owner);
+    timelineRequest(store,owner,{action:"read",main_id:store.projectReviews.main(owner)?.actor_id});
+    specialistService(store,owner,undefined,()=>true);
+    revokeSpecialistShares(store,owner,randomUUID());
+    privacyRequest(store,owner,{op:"state"});
+    botRankFor(store).sweep(Date.now());
     // Initialize the optional subscription store via the same constructor as
     // the status route. No push provider, subscription or network is needed.
     mobileNotifyFor(gateway.platformStore);

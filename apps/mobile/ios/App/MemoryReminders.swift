@@ -45,9 +45,15 @@ final class MemoryReminders: NSObject, UIApplicationDelegate, UNUserNotification
     @Published var showPrompt = false
     @Published private(set) var busy = false
     @Published private(set) var notice: MemoryReminderPlan.Notice?
+    private var pending: [MemoryReminderPlan.Action] = []
 
     var enabled: Bool { plan.enabled }
     var schedule: MemorySchedule { plan.schedule }
+    func window(for source: MemorySource) -> MemoryReviewWindow? { plan.window(for: source) }
+
+    func applicationSignificantTimeChange(_ application: UIApplication) {
+        apply(.refresh)
+    }
 
     func application(_ application: UIApplication,
                      didFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
@@ -65,18 +71,22 @@ final class MemoryReminders: NSObject, UIApplicationDelegate, UNUserNotification
         guard response.actionIdentifier == UNNotificationDefaultActionIdentifier else { return }
         let id = response.notification.request.identifier
         await MainActor.run {
-            if MemoryReminderPlan.ids.contains(id) { self.showPrompt = true }
+            if self.enabled && MemoryReminderPlan.ids.contains(id) { self.showPrompt = true }
         }
     }
 
     func apply(_ action: MemoryReminderPlan.Action) {
+        // Foreground and clock events may arrive during the permission dialog.
+        // Coalesce refreshes while preserving the order of explicit decisions.
+        if case .refresh = action, case .refresh? = pending.last { return }
+        pending.append(action)
         guard !busy else { return }
         busy = true
         Task {
-            let result = await plan.apply(action)
-            if case .refresh = action, result == nil {
-                if enabled { notice = nil }
-            } else {
+            while !pending.isEmpty {
+                let request = pending.removeFirst()
+                let result = await plan.apply(request)
+                if case .refresh = request, result == nil, !enabled { continue }
                 notice = result
             }
             busy = false

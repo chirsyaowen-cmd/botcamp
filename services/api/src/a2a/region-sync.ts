@@ -50,11 +50,18 @@ export class RegionRevisions {
   /** Read committed changes once per pump. Multiple writes in a burst wake
    * only one subscriber group per owner. Clients still authenticate on sync. */
   notifyOwners(notify: (actorId: string) => void) {
+    // Bound work after a restart before grouping by owner. Even a deleted
+    // project advances the cursor. If publishing fails, replay the window.
     const rows = this.db.prepare(`SELECT p.owner, max(v.revision) AS revision
-      FROM temp.region_revisions v JOIN region_projects p ON p.id=v.project
-      WHERE v.revision>? GROUP BY p.owner`).all(this.announcedRevision);
-    for (const row of rows) notify(String(row.owner));
-    for (const row of rows) this.announcedRevision = Math.max(this.announcedRevision, Number(row.revision));
+      FROM (SELECT project,revision FROM temp.region_revisions
+        WHERE revision>? ORDER BY revision LIMIT 1024) v
+      LEFT JOIN region_projects p ON p.id=v.project GROUP BY p.owner`).all(this.announcedRevision);
+    let end = this.announcedRevision;
+    for (const row of rows) {
+      if (row.owner != null) notify(String(row.owner));
+      end = Math.max(end, Number(row.revision));
+    }
+    this.announcedRevision = end;
   }
 
   private postgresSnapshot(owner: string): Snapshot | undefined {

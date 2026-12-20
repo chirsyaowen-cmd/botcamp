@@ -1,3 +1,4 @@
+export * from "./assistant-intent.js";
 export * from "./envelopes.js";
 export * from "./errors.js";
 export * from "./capabilities.js";
@@ -9,6 +10,10 @@ export * from "./oar-runtimes.js";
 export * from "./cli-memory.js";
 export * from "./commercial-deal-os.js";
 export * from "./a2a.js";
+export * from "./selected-message.js";
+export * from "./visitor-questions.js";
+export * from "./confirmed-post.js";
+export * from "./forward-artifact.js";
 
 export type PackageLayer = "app" | "service" | "package";
 
@@ -52,9 +57,24 @@ export * from "./botrank-market.js";
 export * from "./botrank-learning.js";
 export * from "./botrank-capability.js";
 export * from "./botrank.js";
+export * from "./introductions.js";
 export * from "./personal-agent.js";
+export * from "./private-preference.js";
+export * from "./contact-suggestions.js";
+export * from "./recommendation-feedback-turn.js";
+export * from "./review-consent.js";
 export * from "./memory-import.js";
+export * from "./memory-reconcile.js";
 export * from "./memory-review.js";
 export * from "./mobile-notify.js";
+export * from "./memory-providers.js";
 export * from "./memory-sync.js";
 export * from "./memory-sync-bridge.js";
+export { draftByline, draftSelection, draftReviewIntent, type DraftSource, type DraftActivity, type DraftContribution } from "./draft-activity.js";
+export * from "./collaboration-suggestion.js";
+export * from "./agent-timing.js";
+export { extract as extractStyles, learn as learnStyle, mergeStyle, type StyleDecision } from "./specialist-learning.js";
+export * from "./schedule.js";
+export * from "./botrank-prechat.js";
+
+export * from "./agent-timeline.js";

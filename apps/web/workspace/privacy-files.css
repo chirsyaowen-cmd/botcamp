@@ -1,0 +1,144 @@
+.pv-files,
+.pv-list {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  overflow-wrap: anywhere;
+  color: var(--ink);
+  font-size: 14px;
+  line-height: 1.55;
+}
+.pv-list > h2,
+.pv-files h2 {
+  font-size: 17px;
+}
+.pv-list > h2 {
+  margin-top: 12px;
+}
+article.pv-files,
+section.pv-files {
+  background: #fff;
+  border: 1px solid #e4ebf5;
+  box-shadow: 0 6px 23px -10px #234a9114;
+  border-radius: 18px;
+  padding: 18px;
+}
+.pv-list p,
+.pv-files p,
+.pv-files small {
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.55;
+  margin: 0;
+}
+.pv-files small {
+  flex: none;
+}
+.pv-files small[data-state="available"] {
+  color: #0b7d67;
+}
+.pv-files small[data-state="pending"] {
+  color: #a96015;
+}
+.pv-files button:not(.tp-action),
+.pv-files a,
+.pv-share {
+  font-size: 14px;
+  color: #1d5dda;
+  min-height: 40px;
+  font-weight: 550;
+}
+.pv-files button.pv-stop,
+.pv-files [role="alert"] {
+  color: #b33a42;
+}
+.pv-row,
+.pv-files .pv-check {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.pv-row {
+  justify-content: space-between;
+}
+.pv-row strong,
+.pv-row .pv-row {
+  flex: 1;
+  min-width: 0;
+}
+.pv-files button:disabled {
+  opacity: 0.5;
+}
+.pv-files .tp-action {
+  width: auto;
+  margin: 0;
+  color: white;
+  background: var(--blue);
+}
+.pv-actions .tp-dialog-head button {
+  padding: 0;
+  border-radius: 50%;
+}
+form.pv-files {
+  padding: 0;
+}
+.pv-files fieldset {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  display: grid;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+}
+.id-modal .pv-files label {
+  margin: 0;
+}
+.pv-files label {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+  font-size: 14px;
+  color: var(--ink);
+}
+.pv-files input:not([type="checkbox"]),
+.pv-files select {
+  width: 100%;
+  min-width: 0;
+  font: inherit;
+  background: #f8faff;
+  color: var(--ink);
+  border: 1px solid #ccd8e8;
+  outline-color: var(--blue);
+  border-radius: 11px;
+  padding: 9px 10px;
+  min-height: 42px;
+  margin: 0;
+}
+.pv-files input[type="checkbox"] {
+  width: 17px;
+  height: 17px;
+  accent-color: var(--blue);
+  margin: 0;
+}
+.pv-files .pv-note,
+.pv-files pre {
+  background: #f4f7fe;
+  color: #415779;
+  border-radius: 12px;
+  padding: 14px;
+  white-space: pre-wrap;
+  margin: 0;
+  font: inherit;
+}
+.pv-files img {
+  max-width: 100%;
+  margin: auto;
+}
+@media (max-width: 600px) {
+  .pv-files input:not([type="checkbox"]),
+  .pv-files select {
+    font-size: 16px;
+  }
+}

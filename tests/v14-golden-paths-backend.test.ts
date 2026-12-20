@@ -564,7 +564,7 @@ describe("TASK-V14-BACKEND: First-Edition Three Golden Paths (P0 + P1 + P2)", ()
     );
   });
 
-  it("4) P1 Delta 3.2: Shared Bot group two-tier rule (group_draft_owner_approve): colleague drafts & revises (v1 -> v2), non-owner approve returns 403 OWNER_APPROVAL_REQUIRED, owner approve on v2 succeeds", async () => {
+  it("4) P1 Delta 3.2: Shared Bot group two-tier rule (group_draft_owner_approve): colleague revises an existing shared draft (v1 -> v2), non-owner approve returns 403 OWNER_APPROVAL_REQUIRED, owner approve on v2 succeeds", async () => {
     const gateway = new BotCampApiGateway({ platformDbPath: ":memory:" });
     activeGateways.push(gateway);
 
@@ -589,7 +589,7 @@ describe("TASK-V14-BACKEND: First-Edition Three Golden Paths (P0 + P1 + P2)", ()
     const groupId = (createGroupRes.body as { thread: { thread_id: string } })
       .thread.thread_id;
 
-    // 4A. Colleague Bob drafts v1 via `/task`
+    // 4A. A new /task cannot borrow another member’s assistant.
     const draftMsgRes = await gateway.dispatch({
       method: "POST",
       path: `/v1/platform/im/threads/${groupId}/messages`,
@@ -601,6 +601,16 @@ describe("TASK-V14-BACKEND: First-Edition Three Golden Paths (P0 + P1 + P2)", ()
     expect(draftMsgRes.status).toBe(201);
     await gateway.botOrchestrator.waitForIdle();
 
+    expect(gateway.platformStore.listWorkspaceTasks({threadId: groupId})).toHaveLength(0);
+    // Existing shared drafts still require their original owner's approval.
+    const draft = gateway.platformStore.createWorkspaceTask({
+      threadId: groupId, title: "对外发布公告", goal: "起草公告", requestedByActorId: "act_bob",
+      assignedBotActorId: sharedBot.actor_id, status: "running",
+    });
+    gateway.platformStore.completeWorkspaceTaskDelivery({
+      taskId: draft.task_id, summary: "公告初稿",
+      artifacts: [{filename: "draft.md", language: "markdown", content: "明确核心结论", summary: "公告初稿"}],
+    });
     const listTasksV1 = await gateway.dispatch({
       method: "GET",
       path: `/v1/platform/workspace/tasks?thread_id=${encodeURIComponent(groupId)}`,

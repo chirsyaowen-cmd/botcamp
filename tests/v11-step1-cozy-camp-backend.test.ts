@@ -682,10 +682,11 @@ describe("BotCamp v1.1 Step C1 (TASK-V11-STEP1): Cozy Camp Village Villager Engi
 
     // 3c. Sending `/draft` moves bot to `easel_deck` (and cloud delivery spawns 🎁 +15 harvest);
     //     sending an attachment moves bot to `oak_library`
+    const suqingHeaders = { "x-actor-handle": "suqing" };
     const draftThreadRes = await gateway.dispatch({
       method: "POST",
       path: "/v1/platform/im/threads",
-      headers: aliceHeaders,
+      headers: suqingHeaders,
       body: {
         thread_kind: "direct",
         target_handle: "suqing_desk",
@@ -699,7 +700,7 @@ describe("BotCamp v1.1 Step C1 (TASK-V11-STEP1): Cozy Camp Village Villager Engi
     const draftMsgRes = await gateway.dispatch({
       method: "POST",
       path: `/v1/platform/im/threads/${suqingThreadId}/messages`,
-      headers: aliceHeaders,
+      headers: suqingHeaders,
       body: {
         body: "/draft 帮我起草一篇春季婚礼纪实跟拍的温暖宣传文案",
       },
@@ -711,7 +712,7 @@ describe("BotCamp v1.1 Step C1 (TASK-V11-STEP1): Cozy Camp Village Villager Engi
       await gateway.dispatch({
         method: "GET",
         path: "/v1/platform/camp/overview",
-        headers: aliceHeaders,
+        headers: suqingHeaders,
       })
     ).body as CampOverviewView;
     const bunnyAfterDraft = overviewAfterDraft.villagers.find(
@@ -724,7 +725,7 @@ describe("BotCamp v1.1 Step C1 (TASK-V11-STEP1): Cozy Camp Village Villager Engi
     const uploadRes = await gateway.dispatch({
       method: "POST",
       path: "/v1/platform/uploads",
-      headers: aliceHeaders,
+      headers: suqingHeaders,
       body: {
         thread_id: suqingThreadId,
         filename: "wedding-schedule.txt",
@@ -742,7 +743,7 @@ describe("BotCamp v1.1 Step C1 (TASK-V11-STEP1): Cozy Camp Village Villager Engi
     const attachMsgRes = await gateway.dispatch({
       method: "POST",
       path: `/v1/platform/im/threads/${suqingThreadId}/messages`,
-      headers: aliceHeaders,
+      headers: suqingHeaders,
       body: {
         body: "帮我看一下这份婚礼时间表附件",
         attachments: [{ upload_id: uploadId, kind: "file" }],
@@ -755,7 +756,7 @@ describe("BotCamp v1.1 Step C1 (TASK-V11-STEP1): Cozy Camp Village Villager Engi
       await gateway.dispatch({
         method: "GET",
         path: "/v1/platform/camp/overview",
-        headers: aliceHeaders,
+        headers: suqingHeaders,
       })
     ).body as CampOverviewView;
     const bunnyAfterAttach = overviewAfterAttach.villagers.find(

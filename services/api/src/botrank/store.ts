@@ -27,6 +27,24 @@ export function atomic<T>(db:DatabaseSync,work:()=>T):T {
     throw e;
   }
 }
+// IM allocates rooms before either participant can be a member. Run only
+// synchronous, server-selected writes for a checked match, never caller SQL.
+// Restore the requesting scope on success and via the savepoint on failure.
+export function matchedImWrite<T extends string|undefined>(db:DatabaseSync,participants:readonly string[],write:()=>T,scope="members"):T {
+  if(!db.isTransaction)denied();
+  if(!isPostgres(db))return write();
+  const context=pgNative(db,`SELECT current_setting('botcamp.mode',true) AS mode,
+    current_setting('botcamp.actor',true) AS actor,current_setting('botcamp.scope',true) AS scope`).rows[0];
+  if(context?.mode==="backend")return write();
+  if(context?.mode!=="request" || context.scope!==scope || !participants.includes(String(context.actor)))denied();
+  return atomic(db,()=>{
+    pgNative(db,"SET LOCAL botcamp.mode='backend'");
+    const result=write();
+    pgNative(db,"SET LOCAL botcamp.mode='request'");
+    return result;
+  });
+}
+
 export function digest(...keys:string[]) {
   return createHash("sha256").update(JSON.stringify(keys)).digest("base64url");
 }
@@ -59,12 +77,12 @@ export function blocked(db:DatabaseSync,a:string,b:string,scope:string) {
   if(table(db,"bc_actor_blocks") && db.prepare(`SELECT 1 FROM bc_actor_blocks WHERE
     (blocker_actor_id=? AND blocked_actor_id=?) OR (blocker_actor_id=? AND blocked_actor_id=?)`).get(a,b,b,a)) return true;
   return table(db,"v55_discovery_feedback") && !!db.prepare(`SELECT 1 FROM v55_discovery_feedback
-    WHERE until_ms>? AND (reason='block' OR (circle_id=? AND reason IN ('busy','direction'))) AND
+    WHERE until_ms>? AND (reason='block' OR (circle_id=? AND reason='busy')) AND
     ((owner=? AND peer=?) OR (owner=? AND peer=?))`).get(Date.now(),scope.startsWith("circle:")?scope.slice(7):"",a,b,b,a);
 }
 export interface IntentRow {
   id:string;owner:string;scope:string;version:number;status:string;expires:number;structured:string;
-  alias:string;summary:string;disclosed:string;capability:string;previous:string;form:string;
+  alias:string;summary:string;disclosed:string;capability:string;previous:string;form:string;fingerprint:string;
 }
 export const decode=(row:IntentRow)=>JSON.parse(row.structured) as BotRankIntent;
 export const capabilityOf=(row:IntentRow)=>row.capability?JSON.parse(row.capability) as CapabilityProfile:undefined;
@@ -102,10 +120,28 @@ export function migrate(db:DatabaseSync) {
       expires INTEGER NOT NULL,structured TEXT NOT NULL,alias TEXT NOT NULL DEFAULT '',summary TEXT NOT NULL DEFAULT '',
       disclosed TEXT NOT NULL DEFAULT '[]',capability TEXT NOT NULL DEFAULT '',previous TEXT NOT NULL DEFAULT '',
       form TEXT NOT NULL DEFAULT '{}',fingerprint TEXT NOT NULL DEFAULT '',created INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS br_searches(
+      intent TEXT PRIMARY KEY REFERENCES br_intents(id) ON DELETE CASCADE,
+      revision INTEGER NOT NULL DEFAULT 1, long_term INTEGER NOT NULL DEFAULT 0,
+      deadline INTEGER NOT NULL, grant_until INTEGER NOT NULL, last_decision INTEGER NOT NULL,
+      keep_deadline INTEGER NOT NULL DEFAULT 0, end_reason TEXT NOT NULL DEFAULT '',
+      selected_match TEXT NOT NULL DEFAULT '', closed_count INTEGER NOT NULL DEFAULT 0,
+      versioned INTEGER NOT NULL DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS br_search_restarts(
+      owner TEXT NOT NULL, request_id TEXT NOT NULL, original TEXT NOT NULL REFERENCES br_intents(id) ON DELETE CASCADE,
+      draft TEXT NOT NULL UNIQUE, PRIMARY KEY(owner,request_id));
+    CREATE INDEX IF NOT EXISTS br_restart_origin ON br_search_restarts(original);
     CREATE TABLE IF NOT EXISTS br_personal(
       id TEXT PRIMARY KEY,owner TEXT NOT NULL REFERENCES platform_actors(actor_id) ON DELETE CASCADE,
       version INTEGER NOT NULL,updated INTEGER NOT NULL,expires INTEGER NOT NULL,
       entry_json TEXT NOT NULL, fingerprint TEXT NOT NULL,UNIQUE(owner,fingerprint));
+    CREATE TABLE IF NOT EXISTS br_privacy(
+      intent TEXT PRIMARY KEY REFERENCES br_intents(id) ON DELETE CASCADE,
+      chat INTEGER NOT NULL CHECK(chat IN (0,1)),auto_group INTEGER NOT NULL CHECK(auto_group IN (0,1)),
+      project TEXT NOT NULL,ceiling TEXT NOT NULL,notes TEXT NOT NULL,revision INTEGER NOT NULL DEFAULT 1);
+    CREATE TABLE IF NOT EXISTS br_preference_receipts(
+      owner TEXT NOT NULL REFERENCES platform_actors(actor_id) ON DELETE CASCADE,
+      request_id TEXT NOT NULL,memory TEXT NOT NULL,version INTEGER NOT NULL,created INTEGER NOT NULL,PRIMARY KEY(owner,request_id));
     CREATE INDEX IF NOT EXISTS br_personal_owner ON br_personal(owner,expires);
     CREATE INDEX IF NOT EXISTS br_personal_scope ON br_personal(
       owner,(COALESCE(json_extract(entry_json,'$.circleId'),'')),updated DESC,id,version);
@@ -157,16 +193,28 @@ export function migrate(db:DatabaseSync) {
     INSERT OR IGNORE INTO br_versions(name,version) VALUES ('core',1);
   `));
 }
-function stopUnsigned(db:DatabaseSync,id:string) {
+export function stopUnsigned(db:DatabaseSync,id:string) {
   if(!table(db,"botrank_negotiations"))return;
   const rows=db.prepare("SELECT id FROM br_matches WHERE (a=? OR b=?) AND negotiation IS NOT NULL").all(id,id);
   if(!rows.length)return;
   const talks=new BotRankNegotiations(db);
   for(const m of rows)talks.stopPending(String(m.id));
 }
+// Personal-memory and credential revocations also withdraw bound listings.
+// Invalidate conversations in the same transaction on every withdrawal path.
+const withdrawalHandlers = new WeakMap<DatabaseSync, (intentId: string) => void>();
+export function onWithdrawal(db: DatabaseSync, handler: (intentId: string) => void) {
+  withdrawalHandlers.set(db, handler);
+}
 export function withdraw(db:DatabaseSync,index:BotRankIndex,row:IntentRow) {
+  // Unconfirmed copies remain subject to withdrawal of their source.
+  db.prepare(`DELETE FROM br_intents WHERE status='draft' AND fingerprint='' AND id IN
+    (SELECT draft FROM br_search_restarts WHERE original=?)`).run(row.id);
   stopUnsigned(db,row.id);
+  if (row.scope === "members") withdrawalHandlers.get(db)?.(row.id);
   index.remove("rank:"+row.scope,row.id);
+  db.prepare(`UPDATE br_privacy SET revision=revision+1,chat=0,auto_group=0,
+    project='',ceiling='',notes='' WHERE intent=?`).run(row.id);
   db.prepare(`UPDATE br_intents SET status='withdrawn', structured='{}',capability='',form='{}',disclosed='[]',
     summary='',alias='',fingerprint='' WHERE id=?`).run(row.id);
 }

@@ -781,6 +781,7 @@ async function main(): Promise<void> {
 
   const handleControlDirective = async (
     directive: RunnerControlDirective,
+    reprobeId?: string,
   ): Promise<void> => {
     if (shuttingDown) {
       return;
@@ -807,6 +808,7 @@ async function main(): Promise<void> {
       return;
     }
     if (directive === "reprobe") {
+      let succeeded = false;
       try {
         const deepProbe = await probeLocalRuntimes("account", {
           forceShellRefresh: true,
@@ -814,21 +816,26 @@ async function main(): Promise<void> {
         if (!shuttingDown) {
           latestProbeEnv = deepProbe.probeEnv;
           botJobWorkerRef?.updateExecutionEnv(deepProbe.probeEnv);
+          // Account-depth results supersede successful logins remembered by
+          // the lightweight probe, including a logout on this machine.
+          confirmedReadyConnectors.clear();
           latestInspections = mergeRuntimeInspectionsWithConfirmedAuth(
             deepProbe.inspections,
             confirmedReadyConnectors,
           );
+          succeeded = true;
         }
       } catch {
         // Keep last inspections on transient probe error
       }
-      await sendHeartbeatOnce(false, false);
+      await sendHeartbeatOnce(false, false, reprobeId ? {reprobe_id: reprobeId, reprobe_ok: succeeded} : undefined);
     }
   };
 
   const sendHeartbeatOnce = async (
     reprobe: boolean,
     processDirectives = true,
+    receipt?: {reprobe_id: string; reprobe_ok: boolean},
   ): Promise<boolean> => {
     if (shuttingDown) {
       return false;
@@ -885,6 +892,7 @@ async function main(): Promise<void> {
           v55_text_only: true,
           active_workspace_roots: activeWorkspaceRoots,
           runtime_inspections: latestInspections,
+          ...receipt,
           ...(activeJobs !== undefined ? { active_jobs: activeJobs } : {}),
         }),
         signal: AbortSignal.timeout(DEFAULT_HEARTBEAT_TIMEOUT_MS),
@@ -895,12 +903,13 @@ async function main(): Promise<void> {
           try {
             const data = (await response.json()) as {
               readonly control_directives?: readonly RunnerControlDirective[];
+              readonly reprobe_id?: string;
               readonly job_available?: boolean;
               readonly paused?: boolean;
             };
             if (Array.isArray(data.control_directives)) {
               for (const directive of data.control_directives) {
-                await handleControlDirective(directive);
+                await handleControlDirective(directive, data.reprobe_id);
               }
             }
             if (data.job_available === true && data.paused !== true) {

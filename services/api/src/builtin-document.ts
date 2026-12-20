@@ -1,3 +1,5 @@
+import { comparison, comparisonFile, editVoiceover, scriptFile, voiceover } from "./builtin-copy.js";
+import { writingRules } from "./writing-rules.js";
 // Exact, bounded offline operations. A rejected input must never fall through
 // to the generic draft template and be recorded as an attachment analysis.
 interface DocumentResult {
@@ -97,18 +99,53 @@ function invitation(goal: string): Outcome {
   return cappedInvitation(goal,content);
 }
 
-export function builtinDocument(goal: string, inputs: readonly Buffer[]): Outcome | null {
-  if (inputs.length) return salesTotal(goal, inputs);
+function article(text:string,previous?:string): Outcome {
+  try {
+    const content=writingRules({text,previous,description:"",methods:[],references:[],general:[]});
+    if (!content) return unsupported;
+    return {content,filename:"article.md",language:"markdown",summary:"文章草稿 · 内置规则"};
+  } catch { return unsupported; }
+}
+
+const narration = /口播|宣传片.{0,12}(?:介绍|文案|旁白)|介绍.{0,12}宣传片/u;
+const question = /怎么|如何|为什么|什么是|不要写|不用写|先别写|[？?]$/u;
+
+export function builtinDocument(goal: string, inputs: readonly Buffer[], privateText = false): Outcome | null {
+  if (inputs.length) {
+    if (privateText && narration.test(goal) && !question.test(goal) && /写|起草|生成|撰写|整理/u.test(goal) &&
+        !/销量|计算|求和|统计|汇总|竞品|面试|不要引用|不用附件/u.test(goal)) {
+      const content = voiceover(goal, inputs);
+      return content ? {filename:scriptFile, content, language:"markdown",
+        summary:"口播初稿已摘取每份资料的首行，每份最多 120 字。请核对原文。"} : unsupported;
+    }
+    return salesTotal(goal, inputs);
+  }
   if (/(?:根据|读取|分析|处理|汇总|统计).{0,12}(?:附件|上传的文件)/u.test(goal)) return unsupported;
+  if (/公众号|小红书/u.test(goal) && /写|起草|创作/u.test(goal)) return article(goal);
   if (/面试邀请|邀请.{1,48}参加.{1,48}面试/u.test(goal)) return invitation(goal);
+  if (question.test(goal)) return null;
+  if (/竞品.{0,8}(?:分析|比较|对比|调研)|分析.{0,16}竞品/u.test(goal)) {
+    return {filename:comparisonFile, content:comparison(goal), language:"markdown", summary:"竞品分析 · 内置规则"};
+  }
+  if (narration.test(goal)) {
+    const content = voiceover(goal);
+    return content ? {filename:scriptFile, content, language:"markdown", summary:"宣传片口播 · 内置规则"} : unsupported;
+  }
   return null;
 }
 
 export function reviseBuiltinDocument(
   goal: string, previous: {filename: string; content: string} | undefined, feedback: string,
 ): Outcome | null {
+  if (previous?.filename==="article.md" && /公众号|小红书/u.test(goal)) return article(feedback,previous.content);
   if (previous?.filename === salesName) {
-    return {error: "请新建任务并附上更新后的完整销量表，或连接其他助手进行修改。"};
+    return {error: "请在私聊中附上更新后的完整销量表重新计算，或连接其他助手进行修改。"};
+  }
+  if (previous && (previous.filename === scriptFile || (/口播/u.test(goal) &&
+      /\.(?:txt|md|markdown)$/iu.test(previous.filename) && /结尾|最后一句|最后一段|收尾/u.test(feedback)))) {
+    const content = editVoiceover(previous.content, feedback);
+    if (!content || content === previous.content) return {error:"未能改写这版口播，请说明替换的原文和新内容。"};
+    return {filename:previous.filename, content, language:"markdown", summary:"口播修订 · 内置规则"};
   }
   if (previous?.filename !== invitationName) return null;
   const clauses = feedback.split(/[，,。；;！!\n]+/u).map(s => s.trim()).filter(Boolean);

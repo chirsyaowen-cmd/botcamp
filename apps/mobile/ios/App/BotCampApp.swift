@@ -39,7 +39,7 @@ private struct ReviewView: View {
                         reminders.showPrompt = true
                     } label: {
                         HStack {
-                            Label("从豆包或 ChatGPT 整理记忆", systemImage: "clock.arrow.circlepath")
+                            Label("从助手对话整理记忆", systemImage: "clock.arrow.circlepath")
                             Spacer()
                             Image(systemName: "chevron.right").foregroundColor(.secondary)
                         }
@@ -63,7 +63,7 @@ private struct ReviewView: View {
                 }
                 if OnDeviceSummary.available && !text.contains("botcamp.sync") {
                     Section("使用本机模型") {
-                        if busy { ProgressView("正在本机整理") }
+                        if busy { ProgressView("正在处理") }
                         if let summary {
                             Text(verbatim: summary)
                             Button("采用这段摘要") { text = summary }
@@ -102,9 +102,10 @@ private struct ReviewView: View {
             .sheet(isPresented: $changeSite) { siteEditor }
             .alert("打开 \(origin ?? "") ？", isPresented: $approveLink) {
                 Button("返回修改", role: .cancel) {}
-                Button("打开草稿") { proceed() }
+                Button("打开并在本机保留草稿") { proceed(keepDraft: true) }
+                Button("打开后移除本机草稿") { proceed(keepDraft: false) }
             } message: {
-                Text("浏览器将接收这段文字，请在网页中再次核对账号、资料与分享范围。")
+                Text("请在网页中再次核对账号、资料与分享范围。浏览器打开不代表提交成功。网络不稳时可暂留草稿，退出应用后无法恢复。")
             }
             .confirmationDialog("将删除本机草稿和所有待取文字", isPresented: $confirmClear,
                                 titleVisibility: .visible) {
@@ -164,12 +165,16 @@ private struct ReviewView: View {
         }
     }
 
-    private func proceed() {
-        guard let url = SharePayload.link(site: site, text: text) else { return }
+    private func proceed(keepDraft: Bool) {
+        guard !busy, let url = SharePayload.link(site: site, text: text) else { return }
+        busy = true
         let original = text
         openURL(url) { accepted in
-            if accepted && text == original { text = "" }
+            busy = false
+            guard text.utf8.elementsEqual(original.utf8) else { return }
             if !accepted { message = "打开失败，请检查浏览器设置。" }
+            else if keepDraft { message = "已保留本机草稿。请先确认网页是否收到，完成后请丢弃本机草稿。" }
+            else { text = "" }
         }
     }
 }

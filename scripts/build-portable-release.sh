@@ -12,8 +12,21 @@ if [[ "$OUT_DIR" != /* || "$OUT_DIR" == "/" ]]; then
   echo "BOTCAMP_PORTABLE_OUT_DIR must be an absolute build directory." >&2
   exit 1
 fi
-BUNDLE_BASENAME="BotCamp-${VERSION}-portable"
-STAGE_ROOT="$OUT_DIR/portable-staging"
+PROFILE=core
+if [[ "$#" == 2 && "$1" == "--profile" ]]; then
+  PROFILE="$2"
+elif [[ "$#" != 0 ]]; then
+  echo "Usage: $0 [--profile core|runner|full]" >&2
+  exit 2
+fi
+case "$PROFILE" in
+  core) suffix=portable ;;
+  runner|full) suffix="$PROFILE" ;;
+  *) echo "Unknown runtime profile: $PROFILE" >&2; exit 2 ;;
+esac
+BUNDLE_BASENAME="BotCamp-${VERSION}-$suffix"
+mkdir -p "$OUT_DIR"
+STAGE_ROOT="$(mktemp -d "$OUT_DIR/.stage-$PROFILE.XXXXXXXX")"
 BUNDLE_DIR="$STAGE_ROOT/$BUNDLE_BASENAME"
 TARBALL_FILENAME="${BUNDLE_BASENAME}.tar.gz"
 TARBALL_PATH="$OUT_DIR/$TARBALL_FILENAME"
@@ -26,23 +39,26 @@ cleanup_portable_staging() {
 trap cleanup_portable_staging EXIT
 
 if [[ "${BOTCAMP_SKIP_BUILD:-0}" != "1" ]]; then
-  echo "==> [1/4] Building all BotCamp workspaces..."
-  pnpm build
+  echo "==> [1/4] Building BotCamp ($PROFILE)..."
+  case "$PROFILE" in
+    core) pnpm --filter @botcamp/api... --filter @botcamp/worker... --filter @botcamp/web... build ;;
+    runner) pnpm --filter @botcamp/runner... build ;;
+    full) pnpm build ;;
+  esac
 else
   echo "==> [1/4] Reusing existing workspace build outputs..."
 fi
 
-if ! grep -Fq "\"botcamp-app-shell-v$VERSION\"" apps/web/dist/client/sw.js; then
+if [[ "$PROFILE" != runner ]] && ! grep -Fq "\"botcamp-app-shell-v$VERSION\"" apps/web/dist/client/sw.js; then
   echo "Rebuild the web client with BOTCAMP_RELEASE_VERSION=$VERSION before packaging." >&2
   exit 1
 fi
 
 echo "==> [2/4] Staging cross-platform portable bundle ($BUNDLE_BASENAME)..."
-rm -rf "$STAGE_ROOT"
 mkdir -p "$BUNDLE_DIR/bin" "$OUT_DIR"
 
 export BOTCAMP_SOURCE_COMMIT="${BOTCAMP_SOURCE_COMMIT:-$(git rev-parse HEAD)}"
-REPO_ROOT_ENV="$REPO_ROOT" BUNDLE_DIR_ENV="$BUNDLE_DIR" VERSION_ENV="$VERSION" node --input-type=module - <<'NODE_STAGE'
+PROFILE_ENV="$PROFILE" REPO_ROOT_ENV="$REPO_ROOT" BUNDLE_DIR_ENV="$BUNDLE_DIR" VERSION_ENV="$VERSION" node --input-type=module - <<'NODE_STAGE'
 import fs from "node:fs";
 import { stageRuntimeApplication } from "./scripts/stage-desktop-runtime.ts";
 import { portableDocumentation } from "./scripts/release-policy.ts";
@@ -52,7 +68,17 @@ const repoRoot = fs.realpathSync(path.resolve(process.env.REPO_ROOT_ENV));
 const bundleDir = fs.realpathSync(path.resolve(process.env.BUNDLE_DIR_ENV));
 const version = process.env.VERSION_ENV;
 
-const production = stageRuntimeApplication(repoRoot, bundleDir, "portable");
+const profile = process.env.PROFILE_ENV;
+const production = stageRuntimeApplication(repoRoot, bundleDir, profile === "core" ? "portable" : profile);
+const revision = process.env.BOTCAMP_SOURCE_COMMIT;
+if (!/^[a-f0-9]{40}$/.test(revision)) throw new Error("Missing source revision");
+for (const [file, value] of Object.entries({ VERSION: version, RUNTIME_PROFILE: profile, SOURCE_COMMIT: revision })) {
+  fs.writeFileSync(path.join(bundleDir, file), value + "\n");
+}
+if (profile === "runner") {
+  console.log(JSON.stringify({event: "runner_staged", version, ...production}));
+  process.exit(0);
+}
 
 // Reference documentation and deployment files.
 const metadata = [
@@ -87,7 +113,6 @@ fs.chmodSync(path.join(bundleDir, "deploy", "postgres", "init-app.sh"), 0o755);
 fs.copyFileSync(path.join(repoRoot, "deploy", "Dockerfile.portable"), path.join(bundleDir, "Dockerfile"));
 fs.writeFileSync(path.join(bundleDir, ".dockerignore"),
   "*\n!package.json\n!apps/\n!services/\n!packages/\n!node_modules/\n");
-fs.writeFileSync(path.join(bundleDir, "VERSION"), `${version}\n`, "utf8");
 
 // Internal builds need immutable documentation URLs even before any tag exists.
 for (const file of metadata.filter(name => name.endsWith(".md"))) {
@@ -136,6 +161,17 @@ if [[ -f "$BOTCAMP_HOME/VERSION" ]]; then
   VERSION="$(tr -d '[:space:]' < "$BOTCAMP_HOME/VERSION")"
 fi
 
+RUNNER_HOME=""
+if [[ -f "$BOTCAMP_HOME/apps/runner/dist/cli.js" ]]; then
+  RUNNER_HOME="$BOTCAMP_HOME"
+elif [[ -f "$BOTCAMP_HOME/extensions/runner/apps/runner/dist/cli.js" ]]; then
+  RUNNER_HOME="$BOTCAMP_HOME/extensions/runner"
+fi
+HAS_CORE=false
+HAS_RUNNER=false
+if [[ -f "$BOTCAMP_HOME/services/api/dist/cli.js" ]]; then HAS_CORE=true; fi
+if [[ -n "$RUNNER_HOME" ]]; then HAS_RUNNER=true; fi
+
 require_node24() {
   if ! command -v node >/dev/null 2>&1; then
     echo "Error: Node.js >= 24 is required to run BotCamp portable CLI." >&2
@@ -160,12 +196,17 @@ prefer_existing_database() {
 }
 
 print_usage() {
+  # A standalone launcher also provides help before its application is installed.
+  if [[ "$HAS_CORE" == false && "$HAS_RUNNER" == true ]]; then
+    echo "Usage: botcamp runner [pair <code|uri> [--once]] | profile | version"
+    return
+  fi
   cat <<EOF
 BotCamp Portable CLI v${VERSION} (Linux / macOS / Windows WSL)
 
 Usage:
   botcamp start  [--host 127.0.0.1] [--port 4020] [--data-dir ~/.botcamp-data]
-                 Start full local workstation stack (API + Web UI + Worker + Runner)
+                 Start API, Web UI, Worker and the optional local Runner
   botcamp server [--host 0.0.0.0] [--port 4020] [--data-dir ~/.botcamp-data]
                  Start BotCamp Cloud / API Server (headless server mode)
   botcamp collab <action> [--api-url URL | --db-path FILE] [--json JSON]
@@ -174,6 +215,8 @@ Usage:
                  Start local Runner daemon or pair against a remote Cloud Server
   botcamp worker [--help]
                  Start background lifecycle GC worker
+  botcamp profile
+                 Show installed components (JSON)
   botcamp version
                  Show BotCamp version
   botcamp help
@@ -190,6 +233,17 @@ CMD="${1:-help}"
 if [[ $# -gt 0 ]]; then
   shift
 fi
+
+case "$CMD" in
+  profile)
+    printf '{"core":%s,"runner":%s}\n' "$HAS_CORE" "$HAS_RUNNER"
+    exit 0 ;;
+  start|server|collab|worker)
+    if [[ "$HAS_CORE" != true ]]; then
+      echo "This package only runs botcamp runner. Install the core portable package for server commands." >&2
+      exit 2
+    fi ;;
+esac
 
 case "$CMD" in
   -h|--help|help)
@@ -244,8 +298,12 @@ case "$CMD" in
     ;;
   runner)
     require_node24
-    cd "$BOTCAMP_HOME"
-    exec node "$BOTCAMP_HOME/apps/runner/dist/cli.js" "$@"
+    if [[ -z "$RUNNER_HOME" ]]; then
+      echo "Local Runner is optional. Use install-cloud-or-cli.sh --runner-tarball with the matching core archive and --checksums, or use the full package." >&2
+      exit 2
+    fi
+    cd "$RUNNER_HOME"
+    exec node "$RUNNER_HOME/apps/runner/dist/cli.js" "$@"
     ;;
   start)
     require_node24
@@ -269,19 +327,23 @@ case "$CMD" in
     export BOTCAMP_API_URL="${BOTCAMP_API_URL:-http://${HOST_VAL}:${PORT_VAL}}"
     export BOTCAMP_RUNNER_STATE_DIR="${BOTCAMP_RUNNER_STATE_DIR:-$DATA_DIR}"
     export BOTCAMP_LOCAL_WORKSTATION="${BOTCAMP_LOCAL_WORKSTATION:-1}"
-    if [[ -z "${BOTCAMP_DEVICE_CREDENTIAL:-}" ]]; then
-      WS_SECRET_FILE="$DATA_DIR/workstation-runner.secret"
-      if [[ -f "$WS_SECRET_FILE" ]]; then
-        BOTCAMP_DEVICE_CREDENTIAL="$(tr -d '[:space:]' < "$WS_SECRET_FILE")"
+    if [[ -n "$RUNNER_HOME" && "${BOTCAMP_DISABLE_RUNNER:-0}" != 1 ]]; then
+      if [[ -z "${BOTCAMP_DEVICE_CREDENTIAL:-}" ]]; then
+        WS_SECRET_FILE="$DATA_DIR/workstation-runner.secret"
+        if [[ -f "$WS_SECRET_FILE" ]]; then
+          BOTCAMP_DEVICE_CREDENTIAL="$(tr -d '[:space:]' < "$WS_SECRET_FILE")"
+        fi
+        if [[ -z "${BOTCAMP_DEVICE_CREDENTIAL:-}" || "${#BOTCAMP_DEVICE_CREDENTIAL}" -lt 24 ]]; then
+          BOTCAMP_DEVICE_CREDENTIAL="bcc_ws_$(node -e 'process.stdout.write(require("node:crypto").randomBytes(24).toString("hex"))')"
+          umask 077
+          printf '%s\n' "$BOTCAMP_DEVICE_CREDENTIAL" > "$WS_SECRET_FILE"
+        fi
+        export BOTCAMP_DEVICE_CREDENTIAL
       fi
-      if [[ -z "${BOTCAMP_DEVICE_CREDENTIAL:-}" || "${#BOTCAMP_DEVICE_CREDENTIAL}" -lt 24 ]]; then
-        BOTCAMP_DEVICE_CREDENTIAL="bcc_ws_$(node -e 'process.stdout.write(require("node:crypto").randomBytes(24).toString("hex"))')"
-        umask 077
-        printf '%s\n' "$BOTCAMP_DEVICE_CREDENTIAL" > "$WS_SECRET_FILE"
-      fi
-      export BOTCAMP_DEVICE_CREDENTIAL
+      export BOTCAMP_DEVICE_ID="${BOTCAMP_DEVICE_ID:-portable_workstation_runner}"
+    else
+      export BOTCAMP_DISABLE_RUNNER=1
     fi
-    export BOTCAMP_DEVICE_ID="${BOTCAMP_DEVICE_ID:-portable_workstation_runner}"
 
     PIDS=()
     cleanup_stack() {
@@ -300,7 +362,7 @@ case "$CMD" in
     node "$BOTCAMP_HOME/services/worker/dist/cli.js" &
     PIDS+=($!)
     if [[ "${BOTCAMP_DISABLE_RUNNER:-0}" != "1" ]]; then
-      node "$BOTCAMP_HOME/apps/runner/dist/cli.js" &
+      node "$RUNNER_HOME/apps/runner/dist/cli.js" &
       PIDS+=($!)
     fi
 
@@ -320,6 +382,10 @@ chmod 755 "$BUNDLE_DIR/bin/botcamp"
 echo "==> [3/4] Running standalone portable bundle smoke test..."
 "$BUNDLE_DIR/bin/botcamp" version
 "$BUNDLE_DIR/bin/botcamp" --help >/dev/null
+if [[ "$PROFILE" != core ]]; then
+  "$BUNDLE_DIR/bin/botcamp" runner --help >/dev/null
+fi
+if [[ "$PROFILE" != runner ]]; then
 node --input-type=module - "$BUNDLE_DIR/bin/botcamp" <<'NODE_SERVER_SMOKE'
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
@@ -540,6 +606,8 @@ const { pathToFileURL } = require("node:url");
   process.exit(1);
 });
 '
+
+fi
 
 echo "==> [4/4] Archiving $TARBALL_FILENAME and updating SHA256SUMS.txt..."
 TAR_METADATA_ARGS=()

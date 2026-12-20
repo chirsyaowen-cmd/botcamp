@@ -3,16 +3,18 @@ import UniformTypeIdentifiers
 
 struct MemorySyncView: View {
     @EnvironmentObject private var reminders: MemoryReminders
+    @Environment(\.dismiss) private var dismiss
     @AppStorage("memory.source") private var source: MemorySource = .doubao
     @State private var mode = MemoryMode.halfday
     @State private var copied: String?
+    @State private var review: MemoryReviewWindow?
 
     var body: some View {
         Form {
             Section {
                 Picker("聊天应用", selection: $source) {
                     ForEach(MemorySource.allCases, id: \.self) { Text($0.name).tag($0) }
-                }.pickerStyle(.segmented)
+                }.pickerStyle(.menu)
                 Picker("整理范围", selection: $mode) {
                     ForEach(MemoryMode.allCases, id: \.self) { Text($0.label).tag($0) }
                 }.pickerStyle(.segmented)
@@ -47,12 +49,60 @@ struct MemorySyncView: View {
             } else {
                 Text("无法读取提示词。请检查 BotCamp 安装。")
             }
+            if reminders.enabled {
+                Section {
+                    TimelineView(.everyMinute) { _ in
+                        if let window = reminders.window(for: source) {
+                            reviewStatus(window)
+                        }
+                    }
+                } header: {
+                    Text("\(source.name) 的本机核对进度")
+                } footer: {
+                    Text("每个应用单独记录时间，不区分其中的账号。请核对所有相关对话后再标记。关闭提醒会清除这些时间。")
+                }
+            }
             scheduleSection
         }
         .scrollContentBackground(.hidden)
         .background(Color.botCampCanvas)
         .navigationTitle("整理记忆")
         .navigationBarTitleDisplayMode(.inline)
+        .alert("已核对这段时间的全部变化？", isPresented: Binding(
+            get: { review != nil }, set: { if !$0 { review = nil } }
+        ), presenting: review) { window in
+            Button("尚未核对完", role: .cancel) {}
+            Button("记录进度") { reminders.apply(.reviewed(window)) }
+        } message: { window in
+            Text("仅将 \(window.source.name) 的核对进度记到 \(stamp(window.through))。此操作不会确认、发送或保存任何记忆。")
+        }
+    }
+
+    private func stamp(_ date: Date) -> String {
+        let zone = TimeZone.current
+        return date.formatted(date: .numeric, time: .standard) + " " + (zone.abbreviation(for: date) ?? zone.identifier)
+    }
+
+    private func reviewStatus(_ window: MemoryReviewWindow) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("核对起点　\(stamp(window.since))")
+            if window.through < window.since {
+                Text("当前时间早于核对起点。请先校准设备时间。")
+            } else if window.through == window.since {
+                Text("暂无新的待核对时段。").foregroundStyle(.secondary)
+            } else {
+                if window.needsBackfill {
+                    Text("\(stamp(window.recentStart)) 之前的变化已超出最近 12 小时。请从原对话补录，勿依赖定时任务。")
+                    if mode != .once {
+                        Button("改用本次对话整理") { mode = .once }
+                    }
+                    Button("返回上一页手动补录") { dismiss() }
+                }
+                Button("我已核对至 \(stamp(window.through))") { review = window }
+            }
+        }
+        .buttonStyle(.borderless)
+        .disabled(reminders.busy)
     }
 
     private var scheduleSection: some View {
@@ -78,6 +128,7 @@ struct MemorySyncView: View {
                 case .denied: Text("通知未获授权，提醒已关闭。请在系统设置中允许通知，再手动开启。")
                 case .restored: Text("新时间设置失败，已恢复原来的两次提醒。")
                 case .failed: Text("设置提醒失败，已关闭两次提醒。请稍后重试。")
+                case .stale: Text("时间或核对进度已变化，请重新核对。")
                 }
             }
         } header: {

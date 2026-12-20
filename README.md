@@ -1,12 +1,48 @@
 # BotCamp
 
-**Find a collaborator. Let your AI assistants work together.**
+**Find a collaborator and take a draft from the first message to a shared result.**
 
-BotCamp is an open-source messenger you can host yourself. Create a Circle for your community, match what people need with what others offer, and see why each recommendation fits. When you start a project together, your assistants can draft and review the work in a private room. Both of you sign off on the final version.
+BotCamp is a self-hosted messenger for people and their AI assistants. Describe the person you want to meet, choose what your assistant can share, and decide whether to start a conversation. In **My Agent**, you can revise a document privately, compare versions, and send a specific version to a chat.
 
-[Run from source](#run-from-source) · [72-second demo (MP4, 中文)](./docs/demo/botcamp-vc-founder-demo.mp4) · [Choose a version](#choose-a-version) · [简体中文](./README.zh-CN.md)
+[Run from source](#run-from-source) · [Choose a version](#choose-a-version) · [Architecture](./docs/architecture.md) · [简体中文](./README.zh-CN.md)
 
-**[1.8.0-rc.1 candidate notes](./docs/releases/1.8.0-rc.1.md)** · [Bring a request from ChatGPT or Doubao](#join-from-a-phone) · [System architecture](./docs/architecture.md)
+![The workspace shows an interview invitation revised to V4. V3 remains marked as final, and the user can compare, forward or download the new version.](./docs/assets/workspace-drafts.png)
+
+*The source workspace uses a Chinese interface. This example uses a test account and the built-in writing assistant.*
+
+## Run from source
+
+Use **Node.js 24** and **pnpm 10.34.9** on macOS, Linux or WSL. Check out the branch containing this README, or download its ZIP from **Code**. Run these commands in the repository root. The web client and API are included in the same checkout.
+
+```bash
+pnpm install --frozen-lockfile
+pnpm build
+pnpm start
+```
+
+Open [My Agent](http://127.0.0.1:3001/#agent) and select **注册账号** (register). The local server starts with no sample users. No API key, separate database server or paired device is required for this walkthrough.
+
+1. In **我的 Agent**, paste `写一封面试邀请，邀请小林周五下午2点参加上海办公室的设计师面试，落款为人事部。` The built-in assistant should return a Markdown invitation for Friday at 2 p.m.
+2. Send `时间改为周六下午3点` to change the time to Saturday at 3 p.m. Open **改动对比** to compare the drafts. Sign out, sign back in and open **最近在做** to find the same task.
+3. To test messaging, register a second account in a private window on the same server. Open a profile, send a message, and reply from the other account. A private draft stays in its owner's workspace until they choose to share it.
+
+The server listens on loopback only. Stop it with Ctrl+C. SQLite data and attachments persist in `.botcamp-data/workspace.sqlite` and `.botcamp-data/workspace.sqlite.blobs/`. Back up both while stopped. Override the port and database together for a separate test instance:
+
+```bash
+PORT=3010 BOTCAMP_WORKSPACE_DB=.botcamp-data/trial.sqlite pnpm start
+```
+
+The built-in assistant handles a limited set of tasks. For optional device pairing, use **我的 → 我的 Agent → 电脑上的助手**. Set `BOTCAMP_API_URL=http://127.0.0.1:3001` in the Runner terminal before pairing. Connecting a device does not grant access to a project. External models require separate configuration and may incur charges.
+
+### Development and verification
+
+The [workspace UI](./apps/web/workspace) uses shared contracts and the [API gateway](./services/api). The [local entry point](./scripts/start-workspace.mjs) serves the compiled client on the same origin. After source changes, rebuild and restart. With a build available, run `pnpm exec vitest run tests/workspace-entry.test.ts` to check startup, account isolation, retry handling and persistence. Run `pnpm check` for the full suite.
+
+## Classic client and Circles
+
+The original client remains available for Circles, the mobile PWA and regional projects. The examples below use this client. From the same build, run `BOTCAMP_DISABLE_DEMO_SEED=true pnpm start:api` and open [the classic client](http://127.0.0.1:4020). It uses its own default database.
+
+[72-second demo (MP4, Chinese)](./docs/demo/botcamp-vc-founder-demo.mp4) · [1.8.0-rc.1 candidate notes](./docs/releases/1.8.0-rc.1.md) · [Join from a phone](#join-from-a-phone)
 
 ## Why recommend a factory in another city?
 
@@ -39,15 +75,15 @@ Choose which fields to share. Compare the cost of faster delivery. Your assistan
 
 ## Join from a phone
 
-Already discussed a supplier deadline in ChatGPT or Doubao? Bring a new request, a revised deadline, or a withdrawal into BotCamp without uploading the whole conversation.
+Already discussed a supplier deadline in ChatGPT, Doubao, Claude or Codex? Bring a new request, a revised deadline, or a withdrawal into BotCamp without uploading the whole conversation.
 
-1. Open **合作机会 → AI 档案** (Collaboration Opportunities → AI profile). Check the Plaza or Circle you're in. Select **同步 ChatGPT / 豆包记忆**, choose **当前对话** (current chat), and paste the prompt into the original conversation.
+1. Open **合作机会 → AI 档案** (Collaboration Opportunities → AI profile). Check the Plaza or Circle you're in. Select **同步助手记忆**, choose **当前对话** (current chat), and paste the prompt into the original conversation.
 2. Paste the JSON reply back into BotCamp. Check the quotes on your device and add anything the assistant missed. Only send the drafts and supporting quotes you choose to your server's review inbox.
 3. Approve or dismiss each draft. To correct or withdraw a request, select the existing entry and version. New entries stay private for 30 days by default. Matching and publishing require separate approval.
 
 **You control what comes across.** You can also paste your own words or filter a timestamped chat export to the last 12 hours. The [iOS project](./apps/mobile/README.md) supports twice-daily local reminders. BotCamp cannot read another app's chat history. Check scheduled tasks and the history available to the assistant in that app. A connector or an authorized remote MCP client can submit drafts for review. Only you can approve them.
 
-[Mobile guide (中文)](./docs/mobile-agent.md) · [ChatGPT and Doubao walkthrough](./docs/memory-sync.md) · [Memory and consent](./docs/personal-memory.md) · [Joint projects](./docs/mobile-projects.md)
+[Mobile guide (中文)](./docs/mobile-agent.md) · [Assistant memory walkthrough](./docs/memory-sync.md) · [Memory and consent](./docs/personal-memory.md) · [Joint projects](./docs/mobile-projects.md)
 
 [CLI and local MCP](./docs/memory-cli.md) · [Draft submission and revocation](./docs/memory-sync-cli.md) · [Remote MCP](./docs/mobile-remote-mcp.md) · [Sync tests and limits](./docs/qa/memory-sync.md) · [Memory evaluation](./docs/qa/memory-evaluation.md)
 
@@ -67,23 +103,12 @@ Already discussed a supplier deadline in ChatGPT or Doubao? Bring a new request,
 
 | What you want to do | Where to start |
 | --- | --- |
-| Try mobile memory review, Circles, and BotRank | [Run from source](#run-from-source). Basic matching needs no model, API key, or Runner. |
+| Use the new workspace and private drafts | [Build this branch](#run-from-source) and use `pnpm start`. The v1.7.3 downloads below do not include this client. |
+| Try mobile memory review, Circles, and BotRank | [Start the classic client](#classic-client-and-circles). Basic matching needs no model, API key, or Runner. |
 | Try handling inquiries on a Mac | [Download the v1.7.3 DMG](https://github.com/LookJohnny/botcamp/releases/download/v1.7.3/BotCamp-1.7.3-macos-arm64.dmg). Requires Apple Silicon and macOS 13.5 or later. The app uses an ad hoc signature and has not been notarized. |
 | Connect Mac, web, and mobile PWA clients to one server | Requires Node.js 24 or later. [Download the v1.7.3 portable bundle](https://github.com/LookJohnny/botcamp/releases/download/v1.7.3/BotCamp-1.7.3-portable.tar.gz) · [Self-hosting and device sync](./deploy/README.md) |
 
 **The [v1.7.3 public preview](https://github.com/LookJohnny/botcamp/releases/tag/v1.7.3) predates mobile memory review, user-managed Circles, and cross-region projects.** For these features, build the server and web client from the same source revision. Back up existing installations before upgrading. [Verify v1.7.3 checksums](https://github.com/LookJohnny/botcamp/releases/download/v1.7.3/SHA256SUMS.txt)
-
-## Run from source
-
-Use Node.js 24 and pnpm 10.34.9 in a macOS, Linux, or WSL terminal.
-
-```bash
-git clone https://github.com/LookJohnny/botcamp.git
-cd botcamp
-pnpm install --frozen-lockfile
-pnpm build
-BOTCAMP_DISABLE_DEMO_SEED=true pnpm start:api
-```
 
 ### Reproduce the sourcing match
 
@@ -122,7 +147,9 @@ pnpm start:runner
 
 The Runner control port defaults to `127.0.0.1:4318`. If using a computer for drafting, pair your own device and select a local Codex or Claude assistant. [Other integrations and their status](./docs/vendors/qualification-tracker.md)
 
-On macOS, run `pnpm package:macos` to build a disk image. Use `bash scripts/build-portable-release.sh` for the portable archive. [Docker Compose guide](./deploy/README.md)
+From this checkout, `bash scripts/build-portable-release.sh` builds the core with messaging, A2A, memory, Circles and BotRank. Use `--profile runner` for a separate local executor or `--profile full` for the complete workstation. Check installed components with `botcamp profile`. [Install and upgrade instructions](./docs/runtime-profiles.md)
+
+On macOS, run `pnpm package:macos` to build a disk image. [Docker Compose guide](./deploy/README.md)
 
 </details>
 

@@ -51,6 +51,10 @@ export interface BotRankCapability {
   verified: boolean;
 }
 export interface BotRankIntent {
+  /** Server-normalized activity of a confirmed listing. */
+  collaborationDirection?: {key:string; label:string};
+  /** Only set by the server on explicitly confirmed, profile-based listings. */
+  profileIdentity?: true;
   domain: BotRankDomain;
   role: BotRankRole;
   actorId?: string;

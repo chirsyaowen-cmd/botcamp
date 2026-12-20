@@ -26,14 +26,16 @@ export interface IntentOptions {
   offsetMinutes?: number;
 }
 
+export const editingSkill=/剪辑师|视频剪辑|短片剪辑|剪辑视频|剪辑短片|承接剪辑|提供剪辑|剪辑经验|剪(?:辑)?(?:一条|一部|个)?宣传片/u;
 const domains: Array<[BotRankDomain,RegExp]> = [
   ["investment",/融资|可投|投资人|天使轮|创业团队|种子轮|fundrais|investment|investor|angel round|seed round|series [a-h]/i],
-  ["talent",/招聘|招募|猎头|求职|应聘|工程师|到岗|入职|月薪|年薪|求职意向|岗位|hiring|recruit|salary|job seeker|engineer|candidate|kv[ _-]?cache/i],
+  ["talent",/招聘|招募|猎头|求职|应聘|工程师|设计师|摄影师|摄像师|承接拍摄|提供拍摄|技术合伙人|到岗|入职|月薪|年薪|求职意向|岗位|hiring|recruit|salary|job seeker|engineer|candidate|kv[ _-]?cache/i],
+  ["talent",editingSkill],
   ["sport",/羽毛球|乒乓球|网球|台球|篮球|足球|单打|双打|球友|tennis|badminton|billiards|singles|doubles/i],
   ["agent",/agent|按次|智能体|调用|延迟|翻译|代码审查|视频生成|数据分析|latency|per call|translation|code review|video generation|data analysis/i],
   ["trade",/供应|采购|起订|报价|交货|保温杯|定制包装|交期|供货|求购|\b(?:buy|order|supplier|supply|source|purchase|moq|packaging|delivery|flasks?|tumblers?|units?|pcs)\b/i],
 ];
-const supplier= /job seeker|applicant|I (?:optimized|worked|led)|供货|供应|工厂|起订|求职|应聘|候选人|我负责|可提供|提供|承接|接单|单笔可投|投资人|投资方|可投|寻找项目|我会|我能|可做|支持定制|supplier|selling|offer(?:ing)?|provide|for sale|looking for (?:a )?(?:job|work|projects?)|investor|\bmoq\b/i;
+const supplier= /job seeker|applicant|I (?:optimized|worked|led)|供货|供应|工厂|起订|求职|应聘|我是.{0,8}(?:设计师|剪辑师|摄影师|摄像师|技术合伙人)|(?:愿意|可)(?:担任|做)技术合伙人|候选人|我负责|可提供|提供|承接|接单|单笔可投|投资人|投资方|可投|寻找项目|我会|我能|可做|支持定制|supplier|selling|offer(?:ing)?|provide|for sale|looking for (?:a )?(?:job|work|projects?)|investor|\bmoq\b/i;
 const buyer= /求购|采购|招聘|猎头|寻找投资|找投资人|融资|买方|委托|需要|求助|要求|想找|购买|寻找|需求|求供应|想买|要买|打算买|计划买|hiring|recruit|buyer|purchase|looking (?:to buy|for)|\b(?:buy|need|seek|order|seeking|want)\b/i;
 
 export function inferDomain(text:string):BotRankDomain {
@@ -42,14 +44,24 @@ export function inferDomain(text:string):BotRankDomain {
 export function inferRole(text:string,domain:BotRankDomain):BotRankRole|undefined {
   if (domain==="sport") return "buddy";
   if (/而是|instead/i.test(text)) text=text.split(/而是|instead/i).at(-1) ?? text;
+  if (domain==="custom" && /^\s*我是(?:一名|一位|视频|短视频)?剪辑师(?:[，,。\s]|$)/u.test(text)
+      && !buyer.test(text)) return "supply";
   if (domain==="investment" && /找投资人|寻[找求]投资|寻求融资/.test(text)) return "demand";
   if (domain==="investment" && /投资人|投资方|可投|investor/i.test(text)) return "supply";
+  if (domain==="talent" && editingSkill.test(text)) {
+    if (/(?:^|[,，。；;！!\n])\s*(?:我)?(?:想|要|打算)?找人|(?:希望|要求)(?:对方|候选人)/u.test(text)) return "demand";
+    // Check refusals before the generic supplier keyword “接单”.
+    if (/(?:不(?:再|想|愿|能|打算)?|拒绝|暂停)接(?:活|单)/u.test(text)) return;
+    // A first-person claim leaves acceptance of this specific job unknown.
+    if (!buyer.test(text) &&
+        /(?:^|[,，。；;！!\n])\s*(?:我|本人)(?:有|具备|拥有)(?:(?:[1-9]\d?|[一二两三四五六七八九十]{1,3}|多)年(?:以上|多)?的?)?(?:视频|短片)?剪辑经验(?=$|[,，。；;！!\s])/u.test(text)) return "supply";
+  }
   const demand=buyer.exec(text), supply=supplier.exec(text);
   if (demand && (!supply || demand.index<=supply.index)) return "demand";
   if (supply) return "supply";
   if (domain==="trade" && /\d\s*(?:元|usd|cny)/i.test(text)) return "supply";
   if (domain==="agent" && /负载|当前并发|单次成本|current load/i.test(text)) return "supply";
-  if (domain==="talent" && /负责|工作经验|入职|到岗|I (?:led|worked)/i.test(text)) return "supply";
+  if (domain==="talent" && /负责|工作经验|入职|到岗|^(?:摄影师|摄像师|技术合伙人|剪辑师).{0,20}(?:空闲|有空|接活|报价)|I (?:led|worked)/i.test(text)) return "supply";
   return;
 }
 

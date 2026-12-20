@@ -17,6 +17,7 @@
     "test:postgres": "bash scripts/test-postgres-local.sh",
     "verify:clean-room": "node scripts/verify-clean-room.ts",
     "generate:manifest": "node scripts/generate-dependency-manifest.ts",
+    "start": "node scripts/start-workspace.mjs",
     "start:api": "node services/api/dist/cli.js",
     "start:runner": "node apps/runner/dist/cli.js",
     "start:worker": "node services/worker/dist/cli.js",

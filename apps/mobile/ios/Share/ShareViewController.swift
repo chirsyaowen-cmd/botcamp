@@ -43,15 +43,19 @@ private struct CaptureView: View {
     let done: () -> Void
     let cancel: () -> Void
     var received: String?
-    @State private var saved = false
+    @State private var receipt: Inbox.Receipt?
     @State private var failed = false
 
     var body: some View {
         NavigationStack {
             VStack(alignment: .leading, spacing: 16) {
-                if saved {
+                if let receipt {
                     Label("已保存在本机", systemImage: "checkmark.circle.fill").font(.headline)
-                    Text("请在 15 分钟内打开 BotCamp，选择可信站点继续整理。")
+                    if receipt == .alreadyWaiting {
+                        Text("相同的草稿已在待核对区，仍按首次暂存时间保留 15 分钟。请尽快打开 BotCamp。")
+                    } else {
+                        Text("请在 15 分钟内打开 BotCamp，选择可信站点继续整理。")
+                    }
                     Button("完成", action: done).buttonStyle(.borderedProminent).tint(Color.botCampPrimary)
                 } else if let received {
                     if received.isEmpty {
@@ -67,8 +71,7 @@ private struct CaptureView: View {
                         }
                         Button("存到本机，稍后打开 BotCamp") {
                             do {
-                                try Inbox.save(received)
-                                saved = true
+                                receipt = try Inbox.save(received)
                             } catch { failed = true }
                         }.buttonStyle(.borderedProminent).tint(Color.botCampPrimary)
                     }
@@ -80,7 +83,7 @@ private struct CaptureView: View {
             .navigationTitle("分享给 BotCamp")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                if !saved {
+                if receipt == nil {
                     ToolbarItem(placement: .cancellationAction) { Button("取消", action: cancel) }
                 }
             }

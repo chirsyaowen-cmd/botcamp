@@ -4,6 +4,51 @@
 
 以用户把「周六找网球搭子」改成「改约周日」为例，系统要分别回答三个问题。谁说过这句话？本人打算更新哪条档案？哪些人有权看到新需求？这三个决定分别发生在本机核对、档案修改和意图发布时。
 
+## 一个服务和四个业务模块
+
+核心包运行 API、Web 和后台任务，每个站点使用一个主库。安装时可选择 [独立 Runner、完整工作站或轻量核心](runtime-profiles.md)。普通消息不需要执行器或模型。会话和圈子有各自的授权范围，不会因为收到消息就自动写入私人记忆或开启匹配。
+
+| 路径 | 职责和边界 |
+|---|---|
+| [消息提交后投递](../services/api/src/thread-transport.ts) | 存储层在事务内处理会话成员、拉黑、引用和幂等。提交成功后，普通消息、任务、询盘和 Agent 回答共用投递逻辑。仅适用的人类输入触发编排，避免机器人反复唤醒 |
+| [跨节点事件](../services/api/src/platform-events.ts) | 带私人引用的消息按接收人重新读取。跨进程不复制发送者看到的引用正文，无法核实权限时不投递。丢失实时通知时，从持久消息记录重新同步 |
+| [A2A 主机](../services/api/src/a2a/platform-host.ts) | 按当次调用读取授权和执行能力，委托、报价和最终确认仍沿用各自领域规则 |
+| [记忆来源](../packages/contracts/src/memory-providers.ts)与[商业笔记](../services/api/src/platform/commercial-memory.ts) | 四种助手共用结构化来源和时间校验。商业规则只更新托管段落，原笔记其余内容保留 |
+| [圈子服务](../services/api/src/platform/circles.ts) | 组合准入、分发、圈规和双边配对，共用原有事务与存储 |
+| [BotRank 信息流](../services/api/src/botrank/feed.ts) | 集中可见性查询、选择和翻页逻辑。硬条件与成员权限先于排序 |
+
+Web、CLI 和 MCP 的写入仍经同一套业务授权。核心包保留远程 MCP 和直接协商。需要在用户电脑上执行模型任务时，再配对运行在本机或另一台设备上的 Runner。移除执行器不会改写数据库结构。
+
+[PlatformStore](../services/api/src/platform-store.ts) 保持原调用接口和事务边界。[表结构和升级](../services/api/src/platform/schema.ts)、[搜索索引](../services/api/src/platform/search-index.ts)与[定时任务](../services/api/src/platform/schedules.ts)分别管理各自的读写。内置执行和外部 Runner 共用[计划时间计算](../services/api/src/platform/schedule-time.ts)、试跑权限与到期领取检查。这些模块随原网关运行，不需要额外服务。
+
+## 主 Agent 和项目读取
+
+本人可在「主 Agent 设置」中操作，也可以用 [CLI](../services/api/src/cli.ts) 访问同一服务。将当前站点地址设为 `BOTCAMP_URL`，在受信环境中设置本人的 `BOTCAMP_SESSION_TOKEN`。工作区和经典版默认使用不同的数据库。
+
+```bash
+node services/api/dist/cli.js collab draft-agent --api-url "$BOTCAMP_URL"
+node services/api/dist/cli.js collab project-reviews --api-url "$BOTCAMP_URL"
+node services/api/dist/cli.js collab assistant-requests --api-url "$BOTCAMP_URL"
+```
+
+以上命令只查询当前状态。用对应子命令的 `--help` 查看变更所需字段。切换主 Agent 会撤销之前的项目范围并停止未完成的助手读取。切回原助手时，需重新授权。保存项目范围后，本人仍需通过界面或 `collab review-consent` 确认具体任务。一次性助手请求通过 `collab assistant-requests` 确认或撤销。
+
+[MCP](../apps/runner/src/a2a-mcp-bridge.ts) 的 `personal.assistant_status` 只返回本人选定请求的状态和标识。Agent 需等待本人授权。对比稿件时，`personal.compare_drafts`、`collab compare-drafts` 和工作区按同一任务及两个稿件标识核对返回版本。失去权限后应停止展示正文，重新请求访问。
+
+升级后，之前用普通云端助手生成简报的定时计划需要本人重新确认。更换云端账号或更新服务配置后也要重新确认。部署多个网关时请检查[本地助手路由](postgres/README.md#多网关下的本地助手)。
+
+### 读取主 Agent 时间线
+
+工作区先显示最近 8 个任务，按需展开。本人可通过同一接口在无界面环境中读取。将下例的 `main_id` 换成已选主 Agent 的标识。
+
+```bash
+echo '{"action":"read","main_id":"act_bot_doc_writer","limit":8,"compact":true,"if_version":""}' | node services/api/dist/cli.js collab timeline --api-url "$BOTCAMP_URL" --json -
+```
+
+`limit` 可取 1 到 100。当 `has_more` 为真时，增大上限可扩展当前列表，省略上限会读取全部任务。`compact` 模式下，按同一房间的 `task_cards` 解析任务、稿件和消息中的任务标识。后续请求带上次返回的 `version` 作为 `if_version`，只有收到同一版本的 `unchanged: true` 才复用页面。访问失败、切换账号或主 Agent 后应丢弃旧内容。单任务委托仍需指定 `thread_id`，MCP 不提供全账户历史。
+
+SQLite 在可核对写入状态时短暂保留版本号。PostgreSQL 每次重新核对授权范围内的页面。构建后运行 [时间线基准](qa/agent-timeline.mjs)（`node docs/qa/agent-timeline.mjs`）可以比较完整列表、单任务、首屏和无变化刷新的读取及 JSON 序列化开销。
+
 ## 从手机到可见机会
 
 ```mermaid
@@ -43,6 +88,10 @@ flowchart TD
 - 更正或撤回要核对新旧原话。旧原话已过期、新消息仍在窗口内时，解析器排除该变更并标记 `partial`。缺失项可在[本机预览](../apps/web/src/client/components/MemorySyncImport.tsx)中补录。空回复不会删除档案。助手如果遗漏了拒存指令，仅靠回包无法还原完整语境。
 - 手动预览时另贴的比对原话留在本机。提交所选条目时，正文、引文及适用的旧原话会上传到当前网关。每包上限 8 条、4,000 个 UTF-16 代码单元。详见[手机操作指南](memory-sync.md)。
 
+iOS 按助手来源记录本人上次确认核对的时间。同一助手的不同账号共用这一进度。超过 12 小时的缺口需要另选原话补录，改时后回读提醒。断网时可在手机保留待处理内容。提醒、本人核对、网关持久化分别记录。
+
+在 Web、本地 CLI 或本地 MCP 同时提供原话和摘要时，[联合核对](../packages/contracts/src/memory-reconcile.ts) 只用相似度找对照位置。可选内容取自本人提供的原话。缺项与冲突都保留待核对，助手不能直接保存。已确认的同一条私有资料在同一账号和圈子内可关联多个助手来源，保持原授权、有效期及置信度。只有摘要时无法检测助手没提到的全部信息。见[测量口径](qa/memory-reconciliation.md)。
+
 ### 从核对箱到档案
 
 [同步服务](../services/api/src/botrank/memory-sync.ts)在事务内复查权限。账号和范围确定后，`br_sync_sources` 保存来源状态、密钥摘要和有效期，`br_sync_inbox` 按账号、范围、来源和内容指纹去重。同一变更经不同渠道重投只保留一份。每个范围最多 60 条待审稿，保留 7 天。决定或清空后移除正文，指纹保留至原到期时间。
@@ -80,6 +129,10 @@ sequenceDiagram
 [跨区中继](../services/api/src/a2a/region-relay.ts)默认随双站功能关闭。启用并行投递且对端声明支持批量后，同一通道可合并最多 8 条相邻聊天消息。PostgreSQL 对同项目、同收发双方的全新消息执行[批量写入](../services/api/src/a2a/region.ts)。回执落库失败时整批回滚。重放或需要不同决定的消息按逐条逻辑处理。丢失网络确认后允许重投，对端根据既有回执去重。
 
 「已投递」只表示对方站点已接收。跨区项目的助手授权、稿件分享和成果签收各有独立决定。撤销授权无法收回对方已收到的内容。该通道不复制私人核对箱，也不合并两地账号。详见[双人项目与披露范围](V56-REGIONS.md)。
+
+## 容量与恢复
+
+普通 HTTP 由[请求预算](../services/api/src/http-admission.ts)限制并发与合计请求体。SSE 连接独立限额。定向事件按接收人索引派发，慢连接重新可写时复查可见性。共享 Redis 丢失通知后，客户端通过自己的授权重新拉取。跨站队列只延迟拥塞的项目通道，重试时间与回执持久化。具体参数、压力模型和上线前应单独验证的条件见[容量验证](qa/network-endurance.md)和[中继恢复](qa/region-backpressure.md)。
 
 ## 验证入口
 

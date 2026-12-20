@@ -528,6 +528,7 @@ export interface ConsumePublicDistributionResult {
 }
 
 export interface GovernanceAndSharingHostCallbacks {
+  readonly onBlock?: (owner: string, peer: string) => void;
   readonly isAgentOnline?: ((actorId: string) => boolean) | undefined;
   readonly isSpaceMember?: ((spaceId: string, actorId: string) => boolean) | undefined;
   readonly isAdminOrModerator?: ((actorId: string) => boolean) | undefined;
@@ -3807,22 +3808,25 @@ export class GovernanceAndSharingService {
         "不能屏蔽自己。",
       );
     }
-    const nowIso = this.nowIso();
-    this.db
-      .prepare(
-        `INSERT INTO bc_actor_blocks (blocker_actor_id, blocked_actor_id, reason, created_at)
-         VALUES (?, ?, ?, ?)
-         ON CONFLICT(blocker_actor_id, blocked_actor_id)
-         DO UPDATE SET reason = excluded.reason`,
-      )
-      .run(blockerId, blockedId, (params.reason ?? "").trim(), nowIso);
+    return this.runInTransaction(() => {
+      const nowIso = this.nowIso();
+      this.db
+        .prepare(
+          `INSERT INTO bc_actor_blocks (blocker_actor_id, blocked_actor_id, reason, created_at)
+           VALUES (?, ?, ?, ?)
+           ON CONFLICT(blocker_actor_id, blocked_actor_id)
+           DO UPDATE SET reason = excluded.reason`,
+        )
+        .run(blockerId, blockedId, (params.reason ?? "").trim(), nowIso);
 
-    const row = this.db
-      .prepare(
-        "SELECT * FROM bc_actor_blocks WHERE blocker_actor_id = ? AND blocked_actor_id = ?",
-      )
-      .get(blockerId, blockedId) as unknown as ActorBlockRow;
-    return Object.freeze({ ...row });
+      this.host.onBlock?.(blockerId, blockedId);
+      const row = this.db
+        .prepare(
+          "SELECT * FROM bc_actor_blocks WHERE blocker_actor_id = ? AND blocked_actor_id = ?",
+        )
+        .get(blockerId, blockedId) as unknown as ActorBlockRow;
+      return Object.freeze({ ...row });
+    });
   }
 
   unblockActor(params: {
@@ -3875,10 +3879,12 @@ export class GovernanceAndSharingService {
     );
     const reason = assertNonEmptyString(params.reason, "reason");
 
-    const roleAllowed =
-      params.moderator_role === "admin" ||
-      params.moderator_role === "moderator" ||
-      this.host.isAdminOrModerator?.(moderatorId) === true;
+    if (params.action !== "admin_remove" && params.action !== "restore") {
+      throw new BcGovernanceError(BC_GOVERNANCE_ERROR_CODES.VALIDATION_FAILED, 400, "未知的审核操作。");
+    }
+    const roleAllowed = this.host.isAdminOrModerator
+      ? this.host.isAdminOrModerator(moderatorId)
+      : params.moderator_role === "admin" || params.moderator_role === "moderator";
 
     if (!roleAllowed) {
       throw new BcGovernanceError(

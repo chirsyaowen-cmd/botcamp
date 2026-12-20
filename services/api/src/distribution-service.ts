@@ -1146,6 +1146,7 @@ export class DistributionService {
     readonly body: string;
     readonly tags: readonly string[];
     readonly explicitCircleIdOrSlug?: string | null;
+    readonly squareOnly?: boolean;
     readonly hasMediaOrArtifact: boolean;
     readonly nowMs?: number;
   }): PreparedPostEnrichment {
@@ -1157,7 +1158,7 @@ export class DistributionService {
       explicitCircle = this.requireCircleRow(params.explicitCircleIdOrSlug);
     }
 
-    const knownCircles = this.getKnownCircleSignatures();
+    const knownCircles = params.squareOnly ? [] : this.getKnownCircleSignatures();
     const nowMs = params.nowMs ?? Date.now();
     const fastResult = fastEnrichPost({
       post_id: params.postId,

@@ -148,7 +148,33 @@ export type ArtifactAnchorKind =
   | "table_cells"
   | "dom_element";
 
+/** Half-open UTF-16 offsets in the stored artifact, never in a rendered preview. */
+export interface ArtifactTextSelection {
+  readonly artifact_id: string;
+  readonly source_revision: number;
+  readonly expected_revision: number;
+  readonly start: number;
+  readonly end: number;
+  readonly request_id: string;
+  readonly ask?: boolean;
+}
+
+function parseSelection(raw: unknown): ArtifactTextSelection {
+  const s = raw as Partial<ArtifactTextSelection> | null;
+  if (!s || typeof s.artifact_id !== "string" || !s.artifact_id.trim() ||
+      typeof s.request_id !== "string" || !s.request_id.trim() || s.request_id.length > 200 ||
+      ![s.source_revision, s.expected_revision, s.start, s.end].every(Number.isSafeInteger) ||
+      (s.ask !== undefined && typeof s.ask !== "boolean")) {
+    throw new BcGoldenPathsError("ANNOTATION_TARGET_NOT_FOUND", 400, "选区信息不完整，请重新选中文字。");
+  }
+  return Object.freeze({
+    artifact_id: s.artifact_id, source_revision: Number(s.source_revision), expected_revision: Number(s.expected_revision),
+    start: Number(s.start), end: Number(s.end), request_id: s.request_id, ask: s.ask === true,
+  });
+}
+
 export interface ArtifactAnnotationItem {
+  readonly selection?: ArtifactTextSelection;
   readonly annotation_id?: string;
   readonly artifact_filename: string;
   readonly anchor_kind: ArtifactAnchorKind;
@@ -179,6 +205,7 @@ export function parseArtifactAnnotations(
       continue;
     }
     const obj = entry as Record<string, unknown>;
+    const selection = "selection" in obj ? parseSelection(obj["selection"]) : undefined;
     const filename =
       typeof obj["artifact_filename"] === "string"
         ? obj["artifact_filename"].trim()
@@ -189,10 +216,14 @@ export function parseArtifactAnnotations(
       VALID_ANCHOR_KINDS.has(rawKind as ArtifactAnchorKind)
         ? (rawKind as ArtifactAnchorKind)
         : "text_quote";
-    const excerpt =
-      typeof obj["excerpt"] === "string" ? obj["excerpt"].trim() : "";
+    const excerpt = typeof obj["excerpt"] === "string"
+      ? selection ? obj["excerpt"] : obj["excerpt"].trim() : "";
     const instruction =
       typeof obj["instruction"] === "string" ? obj["instruction"].trim() : "";
+    if (selection && (raw.length !== 1 || rawKind !== "text_quote" || !filename || !instruction || !excerpt.trim() ||
+        obj["line_start"] !== undefined || obj["line_end"] !== undefined || obj["selector"] !== undefined)) {
+      throw new BcGoldenPathsError("ANNOTATION_TARGET_NOT_FOUND", 400, "请只引用同一份稿件中的一处原文。");
+    }
     if (filename.length === 0 || instruction.length === 0) {
       continue;
     }
@@ -221,6 +252,7 @@ export function parseArtifactAnnotations(
     items.push(
       Object.freeze({
         annotation_id: annotationId,
+        ...(selection ? {selection} : {}),
         artifact_filename: filename,
         anchor_kind: anchorKind,
         excerpt: excerpt.length > 0 ? excerpt : filename,

@@ -1,5 +1,5 @@
-import type { MemorySyncAction, MemorySyncView } from "@botcamp/contracts";
-import { collaborationEndpoint, type CircleHubAction, type CircleHubView, type RankAction, type RankView, type PersonalAction, type PersonalView, type MobileNotifyAction, type MobileNotifyView } from "@botcamp/contracts";
+import type { AssistantRequestStatus, ConfirmedPostInput, MemorySyncAction, MemorySyncView } from "@botcamp/contracts";
+import { assistantRequestStatus, collaborationEndpoint, type CircleHubAction, type CircleHubView, type RankAction, type RankView, type PersonalAction, type PersonalView, type MobileNotifyAction, type MobileNotifyView } from "@botcamp/contracts";
 import { IM_PAGE_SIZE, type MessageRange } from "./im-message-window.js";
 import type { RegistrationMode, RegionAction, RegionHome, RegionMessagePage, RegionSyncResult, V55Action, V55Home, V55RoomLink } from "@botcamp/contracts";
 import type {
@@ -429,7 +429,58 @@ export const v55Api = {
   },
 };
 
+export interface DraftSource {
+  readonly source_thread_id: string;
+  readonly source_updated_at: string;
+  readonly bot_actor_id: string;
+}
+
+// Private replies have no IM message. Keep the result out of the thread cache.
+export type PrivateTurnReceipt = {
+  readonly message?: never;
+  readonly status: "final" | "awaiting_approval";
+  readonly body: string | null;
+  readonly assistant_request?: AssistantRequestStatus;
+};
+
+export function privateTurnNotice(receipt: PrivateTurnReceipt): string {
+  const request = receipt.assistant_request;
+  if (request) {
+    const name = request.family === "codex" ? "Codex" : "Claude Code";
+    if (request.state === "pending") return `${name} 请求已登记。请在同一服务上用 collab assistant-requests 核对并授权。`;
+    if (request.state === "completed") return `${name} 请求已完成。`;
+    return `请在同一服务上用 collab assistant-requests 查看这次 ${name} 请求的进度。`;
+  }
+  return receipt.body?.trim() || "未收到回复正文。";
+}
+
 export const platformApi = {
+  projectReviews(body?: {action: "grant"; main_id: string; bot_id: string; device_id: string;
+    directory: string; expires_at: string} | {action: "revoke"; grant_id: string}): Promise<{
+    main: ActorView | null;
+    bots: {actor_id: string; display_name: string; oar_runtime_family: string}[];
+    devices: {device_id: string; device_label: string; online: boolean}[];
+    scopes: {grant_id: string; task_id: string | null; bot_id: string; device_id: string; directory: string; expires_at: string}[];
+  }> {
+    return apiRequest("/v1/platform/im/project-reviews", body ? {method: "POST", body} : undefined);
+  },
+
+  openMainAgent(): Promise<{ thread: ThreadSummary }> {
+    return apiRequest("/v1/platform/im/main-agent", { method: "POST", body: {} });
+  },
+
+  draftAgents(): Promise<{ agents: ActorView[]; selected: string | null }> {
+    return apiRequest("/v1/platform/im/draft-agent");
+  },
+
+  openDraftAgent(bot_actor_id: string): Promise<{ thread: ThreadSummary }> {
+    return apiRequest("/v1/platform/im/draft-agent", { method: "POST", body: { bot_actor_id } });
+  },
+
+  draftBody(threadId: string, body: DraftSource & { forwarded_message_id: string; reply_id: string; version?: number }): Promise<{ body: string }> {
+    return apiRequest(`/v1/platform/im/threads/${encodeURIComponent(threadId)}/draft-body`, { method: "POST", body });
+  },
+
   personalAgent(action: PersonalAction): Promise<PersonalView> {
     return apiRequest("/v1/platform/personal-agent", { method: "POST", body: action });
   },
@@ -781,20 +832,35 @@ export const platformApi = {
     );
   },
 
-  sendMessage(
+  async sendMessage(
     threadId: string,
     params: {
       readonly body: string;
+      readonly forwarded_message_id?: string;
+      readonly private_draft?: DraftSource;
+      readonly main_agent?: boolean;
+      readonly reviewed_group_draft?: boolean;
       readonly reply_to_message_id?: string;
       readonly attachments?: readonly MessageAttachment[];
       readonly client_message_id?: string;
       readonly collab_execution_mode?: CollabExecutionMode;
     },
-  ): Promise<{ readonly message: MessageView; readonly deduplicated: boolean }> {
-    return apiRequest(
+  ): Promise<{ readonly message: MessageView; readonly deduplicated: boolean } | PrivateTurnReceipt> {
+    const receipt = await apiRequest<{ readonly message: MessageView; readonly deduplicated: boolean } | PrivateTurnReceipt>(
       `/v1/platform/im/threads/${encodeURIComponent(threadId)}/messages`,
       { method: "POST", body: params },
     );
+    if (typeof receipt?.message?.message_id === "string" && receipt.message.message_id) return receipt;
+    if (params.main_agent && receipt && !receipt.message) {
+      const request = assistantRequestStatus(receipt.assistant_request);
+      if (request && request.thread_id === threadId &&
+          (receipt.status === "final" || receipt.status === "awaiting_approval")) {
+        return { status: receipt.status, body: null, assistant_request: request };
+      }
+      if (receipt.status === "final" && typeof receipt.body === "string" && receipt.body.trim()) return receipt;
+    }
+    // A lost acknowledgement must keep the original client_message_id retryable.
+    throw new ApiConnectionError(new TypeError("Invalid message receipt"));
   },
 
   reactMessage(
@@ -865,12 +931,14 @@ export const platformApi = {
   searchPlatform(params: {
     readonly q: string;
     readonly scope?: PlatformSearchScope;
+    readonly recent_artifacts?: boolean;
     readonly thread_id?: string;
     readonly limit?: number;
   }): Promise<PlatformGlobalSearchResult> {
     const query = new URLSearchParams();
     query.set("q", params.q);
     if (params.scope) query.set("scope", params.scope);
+    if (params.recent_artifacts) query.set("recent_artifacts", "1");
     if (params.thread_id) query.set("thread_id", params.thread_id);
     if (params.limit !== undefined) query.set("limit", String(params.limit));
     return apiRequest(`/v1/platform/search?${query.toString()}`);
@@ -965,7 +1033,7 @@ export const platformApi = {
     return apiRequest(`/v1/platform/social/posts/${encodeURIComponent(postId)}`);
   },
 
-  createPost(params: {
+  createPost(params: ConfirmedPostInput | {
     readonly title?: string;
     readonly body: string;
     readonly post_category?: SocialPostCategory;

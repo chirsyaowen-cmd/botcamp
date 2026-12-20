@@ -14,13 +14,14 @@
   },
   "dependencies": {
     "@botcamp/contracts": "workspace:*",
+    "diff": "8.0.4",
     "lucide-react": "^1.87.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "three": "^0.187.0"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.build.json && vite build",
+    "build": "tsc -p tsconfig.build.json && vite build && vite build workspace",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run"
   },

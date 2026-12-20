@@ -1,16 +1,15 @@
 import { useEffect, useRef, useState } from "react";
 import { Copy, FileUp, LockKeyhole } from "lucide-react";
 import {
-  inspectMemorySync, memorySyncItemLimit, memorySyncPacketLimit, memorySyncPrompt, parseMemorySync, personalKinds,
-  reviewSyncItem, supplementMemorySync, type PersonalKind, type SyncClock, type SyncItem, type SyncPacket, type SyncSource,
+  inspectMemorySync, memoryProviderNames, memorySyncItemLimit, memorySyncPacketLimit, memorySyncPrompt, parseMemorySync, personalKinds,
+  reviewSyncItem, supplementMemorySync, type PersonalKind, type SyncMode, type SyncClock, type SyncItem, type SyncPacket, type SyncSource,
 } from "@botcamp/contracts";
 import { basis, kinds, readPersonalFile } from "./PersonalMemoryImport.js";
 
-export const assistants = { chatgpt: "ChatGPT", doubao: "豆包" };
+export const assistants = memoryProviderNames;
 export const operations = { add: "新增", update: "修改", retire: "撤回" };
 export const coverages = { current: "当前对话", partial: "部分内容", none: "没有可用依据" };
 const localTime = new Intl.DateTimeFormat("zh-CN", { dateStyle: "short", timeStyle: "short" }).format;
-type Mode = "once" | "halfday" | "scheduled";
 type Input = { text: string; error: string; packet?: SyncPacket; clock?: SyncClock };
 const empty: Input = { text: "", error: "" };
 
@@ -143,7 +142,7 @@ export default function MemorySyncImport({ initialText, busy, setDirty, submit, 
 }) {
   const [input, setInput] = useState<Input>(() => initialText ? inspect(initialText) : empty);
   const [source, setSource] = useState<SyncSource>("chatgpt");
-  const [mode, setMode] = useState<Mode>("halfday");
+  const [mode, setMode] = useState<SyncMode>("halfday");
   const [reading, setReading] = useState(false);
   const [notice, setNotice] = useState("");
   const details = useRef<HTMLDetailsElement>(null);
@@ -173,7 +172,7 @@ export default function MemorySyncImport({ initialText, busy, setDirty, submit, 
     edit={packet => { setInput({ text: JSON.stringify(packet), error: "" }); setSource(packet.source); top(); }}
     submit={async packet => { if (await submit(packet)) { setInput(empty); setSource(packet.source); } }} />;
   return <article className="v55-panel v55-hero v55-form">
-    <h2>从手机助手整理变化</h2>
+    <h2>从助手对话整理变化</h2>
     <p>把提示词发到对应对话，再将回复分享到 BotCamp 或粘贴到下方。本站不能读取手机里的历史聊天。</p>
     <div className="pa-modes">
       <label>来源助手<select data-testid="sync-source" value={source}
@@ -181,7 +180,7 @@ export default function MemorySyncImport({ initialText, busy, setDirty, submit, 
         {Object.entries(assistants).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
       </select></label>
       <label>整理方式<select data-testid="sync-mode" value={mode}
-        onChange={e => { setMode(e.target.value as Mode); setNotice(""); }}>
+        onChange={e => { setMode(e.target.value as SyncMode); setNotice(""); }}>
         <option value="once">当前对话</option>
         <option value="halfday">最近 12 小时</option>
         <option value="scheduled">每天早晚定时</option>

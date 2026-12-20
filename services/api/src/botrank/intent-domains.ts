@@ -1,7 +1,11 @@
-import { booleanValue, currency, durationDays, inequality, type IntentReader, magnitude, parseWindows } from "./intent-language.js";
+import { booleanValue, currency, durationDays, editingSkill, inequality, type IntentReader, magnitude, parseWindows } from "./intent-language.js";
 import { priceMatches } from "./intent-trade.js";
 
 const skills: Array<[string,RegExp]>=[
+  ["摄影",/摄影师|摄像师|承接拍摄|提供拍摄/u],
+  ["技术合伙人",/技术合伙人/u],
+  ["视频剪辑",editingSkill],
+  ["设计",/设计师|产品设计|界面设计|交互设计/u],
   ["KV Cache",/kv[\s_-]?cache|键值缓存/i],["数据库性能",/数据库(?:优化|性能)|database (?:performance|optimization)/i],
   ["分布式训练",/分布式训练|distributed training/i],["故障处理",/线上故障|incident response/i],
   ["AI Agent",/AI Agent|智能体开发/i],["项目交付",/客户交付|project delivery/i],
@@ -149,7 +153,7 @@ export function parseTalent(r:IntentReader) {
     r.eq("willing",true);
     return;
   }
-  const unwilling=/(?:不再|不想|不考虑|不会|暂停|无意|不愿|不打算|不接受|拒绝)(?:应聘|求职|换工作|找工作|入职|跳槽|工作|新机会)|not (?:open|looking)|unavailable/i.test(r.text);
+  const unwilling=/不是(?:摄影师|摄像师|技术合伙人)|不(?:再|想|愿|能|会)?(?:担任技术合伙人|接拍|拍摄|摄影|接活)|(?:不再|不想|不考虑|不会|暂停|无意|不愿|不打算|不接受|拒绝)(?:应聘|求职|换工作|找工作|入职|跳槽|工作|新机会)|not (?:open|looking)|unavailable/i.test(r.text);
   if(unwilling || /求职|简历|应聘|找工作|愿意|可接受|考虑换工作|入职|到岗|open to|applying|available|interested/i.test(r.text)) r.put("willing",!unwilling,r.text);
   flags(r,["willing"]);
   const denial=/(?:从未|未曾|没(?:有)?|并未|不)(?:独立|亲自|直接|实际)?(?:负责|做过|参与|优化|接触|做|承担|主导)|没有.{0,16}经验|never (?:worked|owned|optimized|led|responsible)|no experience|not responsible/i.test(r.text);

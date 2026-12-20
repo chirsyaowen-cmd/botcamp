@@ -150,6 +150,8 @@ export interface SyncTaskVariantCandidateItem {
 }
 
 export interface SyncTaskRevisionSnapshot {
+  readonly source_revision?: number;
+  readonly byline?: string;
   readonly revision: number;
   readonly summary: string;
   readonly artifacts: readonly SyncTaskArtifactItem[];

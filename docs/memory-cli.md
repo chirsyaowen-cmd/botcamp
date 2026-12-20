@@ -13,6 +13,7 @@ node services/api/dist/cli.js collab personal import 豆包 < selected.txt
 node services/api/dist/cli.js collab personal import ChatGPT < conversations.json
 node services/api/dist/cli.js collab personal parse 豆包 < summary.txt
 node services/api/dist/cli.js collab personal review < comparison.json
+node services/api/dist/cli.js collab personal reconcile < pair.json
 ```
 
 - `import` 接受原话、标明角色的对话、支持的聊天 JSON，或从 BotCamp 选出的可迁移副本。压缩包请先在本机解压。每次最多 8 MiB，预览前 300 条。无角色标记的纯文本按本人提供的片段处理，混合对话请保留说话人标签。检查 `data.items`、`skipped`、`redactions`、`truncated` 和 `warnings`。自动遮盖有遗漏风险，请逐条确认。
@@ -27,6 +28,22 @@ node services/api/dist/cli.js collab personal review < comparison.json
 ```
 
 检查 `data.review.status`。本例地点发生变化，结果为 `blocked`，需纠正后再核对。缺少对照原文时，`check` 和 `no_source` 提醒本人确认。`ready` 仅表示本地规则未发现疑点。请一并查看 `issues[].question` 和 `evidence`，尤其留意否定、金额、条件依赖和任务归属。摘要和原话分别限 800 和 8,000 个 UTF-16 码元，输入 JSON 最多 64 KiB。置信度描述核对依据，无法作为事实证明或授权。
+
+## 多段原话核对与增量预览
+
+将本人选中的文本或对话 JSON 字符串放入 `text`，将助手摘要放入 `summary`。下例可以保存为 `pair.json`。后一个需求在摘要中缺失，系统将补入本机预览并等待本人选择。
+
+```json
+{
+  "source": "豆包",
+  "text": "杭州周六上午想找网球搭子，只打单打。\n\n我需要一位产品摄影师。",
+  "summary": "杭州周六上午想找网球搭子，只打单打。"
+}
+```
+
+`source`、`recent` 和 `known` 为可选字段。设 `recent` 为 true 只处理最近 12 小时有时间的对话。可用 `known` 传入最多 300 条同一范围内已核对的文字，先处理撤回与补充，再略过相同内容。CLI 不会主动读取档案。摘要可留空，最长 40,000 字符。原文限 8 MiB，整份 JSON 限 16 MiB。
+
+结果的 `checks` 与本人原话候选 `items` 顺序一致。`exact` 表示文字一致，`changed` 表示内容不同，`missing` 表示未找到明确对应摘要。配对成功时 `summaryIndex` 从 0 开始。`unlinked` 为未配对的摘要数。`unchanged` 为按已知内容略过的条数。结果不会自动保存、撤回、更新或授权匹配。已入档的旧要求仍需本人单独撤回或替换。
 
 ## 本人确认并分范围保存
 
@@ -88,7 +105,7 @@ node services/api/dist/cli.js collab personal import < selected-memory.json
 | --- | --- |
 | `personal.prompt` | 可选 `source`，取得摘要模板 |
 | `personal.parse` | 助手摘要 `text` 及可选 `source` |
-| `personal.import` | 用户提供的片段 `text` 及可选 `source`，文件请在 CLI 处理。桥接请求整体限 512 KiB |
+| `personal.import` | 本人提供的片段 `text` 及可选 `source`、`recent`、`summary`、`known`。摘要核对使用同一契约，文件请在 CLI 处理。桥接请求整体限 512 KiB |
 | `personal.review` | `draft` 和可选 `original` |
 
 助手应在 `result.structuredContent` 中读取候选或核对结果。遇到 `pending_owner_review` 必须停下并请本人核实。工具不能访问档案、导出、保存、采纳、授权或发布。待办数需另授 `pendingCount`。这些本机工具不扩大远程 MCP 的授权。

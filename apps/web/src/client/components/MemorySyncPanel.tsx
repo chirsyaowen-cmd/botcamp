@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ArrowLeft, RefreshCw } from "lucide-react";
 import {
-  memorySyncStatementLimit, reviewMemory, type MemorySyncAction, type MemorySyncView,
+  memorySyncStatementLimit, memoryTextKey, reviewMemory, type MemorySyncAction, type MemorySyncView,
   type PersonalMemory, type PersonalRef, type SyncDraft, type SyncSource,
 } from "@botcamp/contracts";
 import { ApiHttpError, platformApi, resolveApiUrl } from "../api.js";
@@ -22,6 +22,8 @@ function Draft({ draft, archive, busy, send, error }: {
   const [deleting, setDeleting] = useState(false);
   // Never bind a still-selected id to a newer version on background refresh.
   const target = ref && archive.find(row => row.id === ref.id && row.version === ref.version);
+  const key=memoryTextKey(item.op==="add"?text:item.previous??"");
+  const same=archive.filter(row=>memoryTextKey(row.text)===key);
   const retire = item.op === "retire";
   const review = reviewMemory(item.quote, text.trim());
   const enabled = !busy && !!text.trim() && text.trim().length <= memorySyncStatementLimit &&
@@ -38,6 +40,8 @@ function Draft({ draft, archive, busy, send, error }: {
     <small>{date(draft.receivedAt)} 收到，{date(draft.expiresAt)} 过期</small>
     <div className="v55-soft v55-pre">草稿引文 · {item.quote}</div>
     {item.previous && <small className="v55-pre">草稿中的旧内容 · {item.previous}</small>}
+    {!!same.length && <small>相同原话已在档案中 · {same.map(r=>r.source).join("、")}。
+      {item.op==="add"?"可忽略重复草稿。":"请核对来源和版本后自行选择。"}</small>}
     {retire ? <p className="v55-pre">撤回说明 · {item.text}</p> : <label>准备存入私有档案的内容
       <textarea rows={3} data-testid="sync-text" value={text} autoComplete="off" spellCheck={false}
         disabled={busy} onChange={e => setText(e.target.value)} />
@@ -49,9 +53,10 @@ function Draft({ draft, archive, busy, send, error }: {
           setRef(row && { id: row.id, version: row.version });
         }}>
         <option value="">{archive.length ? "请选择当前版本" : "没有可选的档案"}</option>
-        {archive.map(row => <option key={row.id} value={row.id}>{kinds[row.kind]} · {row.text}</option>)}
+        {archive.map(row => <option key={row.id} value={row.id}>{kinds[row.kind]} · {row.source} · {row.text}</option>)}
       </select></label>
       {target && <p className="v55-soft v55-pre">已选档案 · {target.text}</p>}
+      {target && item.previous && !same.includes(target) && <p className="v55-alert">所选档案与草稿中的旧内容不同，请再次核对。</p>}
       {ref && !target && <p className="v55-alert">原档案已更改，请重新选择。</p>}
       {target?.scope === "matching" && <small>此操作会停止相关匹配，已签约的履约记录保留。</small>}
     </>}

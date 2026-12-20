@@ -186,3 +186,19 @@ it("serves conditional reads without sending private text and never reuses anoth
   expect(notice).toContain("新增 1 条");
   expect(await a.request({kind:"list"})).toEqual(snapshot);
 });
+
+it("keeps a long search independent of a second search whose underlying source expires",async()=>{
+  const {a}=await scenario();
+  const first=required((await a.request(approved)).items[0]);
+  const draft=await a.rank({kind:"preview",text:note,personalRef:{id:first.id,version:first.version}});
+  const bound=await a.rank({...publish(draft.draftId),longTerm:true});
+  expect(bound.intents[0]).toMatchObject({expiresAt:first.expiresAt,personalBound:true,longTerm:true});
+  const second=await a.rank({kind:"preview",text:"杭州长期找技术合伙人"});
+  const active=await a.rank({...publish(second.draftId),summary:"杭州长期找技术合伙人",longTerm:true,disclosed:[]});
+  vi.spyOn(Date,"now").mockReturnValue(first.expiresAt+1);
+  const view=await a.rank({kind:"searchHistory"});
+  expect(view.ended).toEqual([]);
+  expect(view.intents.map(i=>i.intentId)).toEqual([active.intentId]);
+  expect(JSON.stringify(view)).not.toContain("网球");
+  await expect(a.rank({kind:"search",op:"restart",intentId:bound.intentId,revision:2,requestId:"retry"})).rejects.toThrow();
+});

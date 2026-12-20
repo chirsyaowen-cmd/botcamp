@@ -6,13 +6,28 @@ For AWS, see the [two-site plan](./aws/README.md). The existing single-writer de
 
 On each Runner, `BOTCAMP_RUNNER_JOB_POLL_MS` starts at 800 ms and `BOTCAMP_RUNNER_JOB_POLL_MAX_MS` defaults to 10,000 ms. Idle and failed claims back off with jitter. Set both values equal for fixed polling. A device-scoped hint on the existing heartbeat can wake an idle Runner early. Claim authorization is still required. With these defaults an idle Runner may wait up to 10 seconds between retries, plus network and server time.
 
-Run the commands from the repository root or a **freshly extracted 1.7.3 portable archive**. Choose the Node.js [portable server](#portable) for a standalone process, or select a Docker Compose stack below. All three use SQLite WAL and a separate attachment directory.
+Run the commands from the repository root or a freshly extracted server archive. Choose the Node.js [portable server](#portable) for a standalone process, or select a Docker Compose stack below. All three use SQLite WAL and a separate attachment directory.
 
 - **[`docker-compose.cloud.yml`](./docker-compose.cloud.yml)** + **[`Caddyfile`](./Caddyfile)** — **1-Command Public Cloud Server** (`api` + `worker` + `caddy` automatic HTTPS with unbuffered SSE `flush_interval -1` and persistent SQLite WAL storage).
 - **[`docker-compose.saas.yml`](./docker-compose.saas.yml)** — Direct SaaS API & Web UI deployment (`api` + `worker` on port `4020` backed by durable SQLite WAL storage, ready to sit behind an existing ALB / Nginx / Cloudflare Tunnel).
 - **[`docker-compose.private.yml`](./docker-compose.private.yml)** — Air-gapped private deployment on an isolated Docker `internal: true` bridge network (`botcamp_airgapped`) with external SaaS sync disabled and no published host ports.
 
-Each stack builds from the root [Dockerfile](../Dockerfile). The source checkout compiles the workspace. The portable archive ships a runtime Dockerfile that uses the bundled JavaScript and dependencies. Always build from a clean directory without personal data. Images run as the non-root `node` user. Keep the shared volume across updates.
+Each stack builds from the root [Dockerfile](../Dockerfile). Always build from a clean directory without personal data. Images run as the non-root `node` user. Keep the shared volume across updates.
+
+### Choosing a server image
+
+The source checkout defaults to **core** for standalone Docker and all Compose stacks. A single image serves the API and Web UI and also supports the existing worker command. It includes messaging, A2A coordination, memory, circles, BotRank and the SQLite and PostgreSQL storage paths. The build uses the same production dependencies as the portable core and skips the local execution host and its model SDKs. Paired Runner devices can connect from their own machines.
+
+Build one of these images from the **source checkout** with Docker BuildKit.
+
+```bash
+docker build -t botcamp:core .
+docker build --target full -t botcamp:full .
+```
+
+Both images start the API by default. The full image also includes `apps/runner/dist/cli.js` for operators who need to launch the execution host themselves. Reuse your current data volume and configuration when switching images. Stop all writers first and verify a backup before upgrading. The image choice does not migrate storage.
+
+The Dockerfile inside an extracted server archive uses the precompiled files in that archive. Choose a core or full archive before building. A Runner-only archive belongs on the agent's machine.
 
 ## Prerequisites
 
@@ -67,7 +82,7 @@ bin/botcamp --version
 bin/botcamp server --host 127.0.0.1 --port 4020 --data-dir "$HOME/.botcamp-data"
 ```
 
-Open `http://127.0.0.1:4020`. Stop the server with Ctrl+C before running `bin/botcamp start` on the same port. The latter starts a workstation, including its Worker and local Runner.
+Open `http://127.0.0.1:4020`. Stop the server with Ctrl+C before running `bin/botcamp start` on the same port. The latter starts a workstation with its Worker and starts a local Runner when installed and enabled.
 
 For an installed `botcamp` command, keep the archive and its matching `SHA256SUMS.txt` together. Run the **1.7.3 installer** from a separate fresh extraction. Update the two paths below to match your downloads.
 
@@ -81,7 +96,7 @@ bash scripts/install-cloud-or-cli.sh --mode cli \
 
 Keep the database and notes outside the installation for new deployments. Starting with the 1.7.2 installer, a verified in-place copy of an internal SQLite database records its former path so an external note file still works with the same account. Use the installed `botcamp collab shelf` entry and the same stable database path. Reading notes does not rewrite them. An unrelated database copy does not inherit the previous path. If an earlier reinstall already broke the association, retain the original database and shelf backups together. The new installer cannot reconstruct unknown older paths.
 
-**Building from source only** requires a checkout, Node.js 24 and pnpm 10.34.9. After `pnpm install --frozen-lockfile`, run `bash scripts/build-portable-release.sh` to create the archive in `out/release/`.
+**Building from source** requires a checkout, Node.js 24 and pnpm 10.34.9. After `pnpm install --frozen-lockfile`, run `bash scripts/build-portable-release.sh` for the portable core in `out/release/`. Add `--profile full` for a combined workstation or `--profile runner` for a standalone Runner. Use `bin/botcamp profile` in a new archive to check the available components. Historical 1.7.3 archives still bundle the Runner.
 
 ### 3. Direct Port-4020 SaaS Mode (Behind Existing Ingress / Reverse Proxy)
 
@@ -197,7 +212,7 @@ The table includes application settings. Compose only forwards variables declare
 
 ## Pairing a Local Runner
 
-From the extracted archive, set `PAIR_CODE` to the short code from the Web UI. The Runner daemon runs on a user workstation (not exposed publicly), connects outbound to your Cloud or local API gateway, and exposes a loopback-only control plane on `127.0.0.1:4318`.
+On the user workstation, use a Runner-only archive, a full workstation or a core installation with its matching Runner extension. Set `PAIR_CODE` to the short code from the Web UI. The Runner daemon connects outbound to your Cloud or local API gateway and exposes a loopback-only control plane on `127.0.0.1:4318`.
 
 ```bash
 # Pair once using a short code or offer URI generated in the Web UI (saves ~/.botcamp/runner-pairing.json)

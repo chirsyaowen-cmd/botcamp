@@ -15,6 +15,23 @@ export default tseslint.config(
   eslint.configs.recommended,
   ...tseslint.configs.strict,
   {
+    files: ["apps/web/workspace/**/*.{js,jsx}"],
+    languageOptions: {
+      parserOptions: { ecmaFeatures: { jsx: true } },
+      globals: Object.fromEntries([
+        "AbortController", "AbortSignal", "Blob", "CSS", "CustomEvent", "Event", "FileReader",
+        "FormData", "Highlight", "Image", "ResizeObserver", "TextDecoderStream", "TextEncoder",
+        "URL", "URLSearchParams", "addEventListener", "atob", "clearInterval", "clearTimeout",
+        "confirm", "crypto", "document", "fetch", "history", "innerHeight", "innerWidth",
+        "location", "matchMedia", "navigator", "removeEventListener", "requestAnimationFrame",
+        "sessionStorage", "setInterval", "setTimeout", "window",
+      ].map(name => [name, "readonly"])),
+    },
+    rules: {
+      "@typescript-eslint/no-unused-vars": ["error", {argsIgnorePattern: "^_", ignoreRestSiblings: true}],
+    },
+  },
+  {
     files: ["**/*.{ts,tsx}"],
     rules: {
       "@typescript-eslint/consistent-type-imports": [
@@ -28,7 +45,7 @@ export default tseslint.config(
     },
   },
   {
-    files: ["apps/web/**/*.{ts,tsx}"],
+    files: ["apps/web/**/*.{ts,tsx,js,jsx}"],
     rules: {
       "no-restricted-imports": [
         "error",

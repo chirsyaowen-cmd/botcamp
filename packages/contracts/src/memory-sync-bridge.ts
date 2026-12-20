@@ -1,10 +1,10 @@
+import { isSyncMode, isSyncSource, syncModes, syncSources } from "./memory-providers.js";
 import { inspectMemorySync, memorySyncPrompt, reviewSyncItem, supplementMemorySync } from "./memory-sync.js";
 
 /** Shared by the CLI and the trusted local bridge. No archive or network access. */
 export function syncTemplate(source: unknown, mode: unknown = "once") {
-  if ((source !== "chatgpt" && source !== "doubao") ||
-      (mode !== "once" && mode !== "halfday" && mode !== "scheduled")) {
-    throw Error("Choose chatgpt or doubao and optionally once, halfday or scheduled.");
+  if (!isSyncSource(source) || !isSyncMode(mode)) {
+    throw Error(`Choose a source (${syncSources.join(", ")}) and optional mode (${syncModes.join(", ")}).`);
   }
   return {prompt: memorySyncPrompt(source, mode)};
 }

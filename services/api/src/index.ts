@@ -1,10 +1,14 @@
+import { HttpAdmission, type HttpCapacity } from "./http-admission.js";
+import { projectThreadMessage } from "./thread-transport.js";
 import { assertRegionLock, relayConfigFromEnv, type RelayConfig } from "./a2a/region-relay.js";
 import { RegionService } from "./a2a/region.js";
 import { collaborationFor, closeCollaboration } from "./a2a/v55-projects.js";
 import { handleMobileRemote, isMobileRemoteForm } from "./mobile-remote.js";
 import { tickMobileNotifications, stopMobileNotifications } from "./mobile-notify.js";
 import {PostgresTasks} from "./storage/pg-async.js";
+import {sweepPrechats} from "./botrank/prechat.js";
 import {botRankFor} from "./botrank/service.js";
+import {table} from "./botrank/store.js";
 import {sweepMemorySync} from "./botrank/memory-sync.js";
 import {isPostgres} from "./storage/postgres.js";
 import {postgresSize} from "./storage/pg-runtime.js";
@@ -59,78 +63,51 @@ import { TaskCoreEngine } from "@botcamp/task-core";
 import { A2A_OPENAPI_PATH } from "./a2a/a2a-wire-cards.js";
 import {
   BotOrchestrator,
-  type BotOrchestratorOptions,
   type LiveRunnerStatusSnapshot,
 } from "./bot-orchestrator.js";
 import {
-  BOTCAMP_MEMORY_FILENAME,
-  BOTCAMP_MEMORY_INDEX_END,
-  BOTCAMP_MEMORY_INDEX_START,
-  CLI_MEMORY_CALLBACK_THREAD_TITLE,
   CliMemoryService,
-  ensureCliMemoryTables,
-  parseBotcampMemoryMarkdown,
-  serializeBotcampMemoryMarkdown,
-  type CliConnectedRuntimeBotView,
-  type CliDiscoveredIntent,
-  type CliIntentKind,
-  type CliIntentPriority,
-  type CliIntentRecommendedCadence,
-  type CliIntentStatus,
-  type CliMemoryActivePulseStatus,
-  type CliMemoryBatchScheduleResult,
-  type CliMemoryBootstrapResult,
-  type CliMemoryCadenceKind,
-  type CliMemoryIntentScheduleResult,
-  type CliMemoryOverviewResponse,
   MEMORY_PULSE_SAVE_FAILED,
-  type CliMemoryPulseEnqueueResult,
-  type CliMemoryPulseJobPayload,
-  type CliMemoryPulseMode,
-  type CliMemoryPulseReceipt,
-  type CliMemoryPulseScheduleView,
-  type CliMemoryServiceLiveRunnerStatus,
-  type CliMemoryServiceOptions,
 } from "./cli-memory-service.js";
 import {
-  CloudLlmAbortedError,
   CloudLlmDriver,
-  CloudLlmStreamError,
-  CloudLlmStreamTruncatedError,
-  type CloudLlmChatMessage,
-  type CloudLlmDriverOptions,
-  type CloudLlmStreamRequest,
-  type CloudLlmStreamResult,
 } from "./cloud-llm-driver.js";
 import {
-  InMemorySharedEventBus,
   PlatformEventHub,
-  SseSubscriberLimitError,
-  formatSseFrame,
-  type ActiveTyperView,
   type ExternalEventBusAdapter,
-  type ExternalEventEnvelope,
-  type PlatformEventHubOptions,
-  type PlatformEventType,
-  type PlatformRealtimeEvent,
 } from "./platform-events.js";
 import {
-  SESSION_COOKIE_NAME,
-  buildClearSessionCookieHeader,
-  buildSessionCookieHeader,
   extractSessionCookieToken,
   handlePlatformRoute,
   handlePlatformSseHttpRequest,
   isCookieAuthAllowedForRequest,
-  resolvePlatformActor,
-  type BotSelfTestResult,
-  type CloudProviderTestResult,
   type PlatformRouteContext,
   type PlatformRunnerControlResult,
   type PlatformRunnerStatusView,
   type RunnerControlDirective,
 } from "./platform-routes.js";
 import {
+  BcLedgerError,
+  RUNNER_OFFLINE_HEARTBEAT_STALE_MS,
+  BcBillingSandboxError,
+  BotCampCapabilityError,
+  BcGovernanceError,
+  TelemetryPrivacyViolationError,
+  TelemetryValidationError,
+  CampActivityTracker,
+  PlatformStore,
+  computeRunnerJobCompleteReceiptSha256,
+  inferLanguageFromFilename,
+  isPlatformTaskScopedGrantToken,
+  type PlatformMessageView,
+  type PlatformStoreOptions,
+  type WorkspaceArtifactChangeKind,
+  type WorkspaceArtifactInput,
+  type WorkspaceTaskView,
+  BcGoldenPathsError,
+} from "./platform-store.js";
+
+export {
   CloudSyncService,
   assertSafeSyncUpstreamUrl,
   BC_LEDGER_ERROR_CODES,
@@ -463,221 +440,48 @@ import {
   type TemplateInstantiateResultView,
   type TemplatePreviewResponseView,
 } from "./platform-store.js";
-
 export {
-  CloudSyncService,
-  assertSafeSyncUpstreamUrl,
   SESSION_COOKIE_NAME,
   buildClearSessionCookieHeader,
   buildSessionCookieHeader,
   extractSessionCookieToken,
   isCookieAuthAllowedForRequest,
-  BC_LEDGER_ERROR_CODES,
-  BC_LEDGER_TASK_STATE_LABELS,
-  BOT_MEMORY_RULE_META,
-  BcLedgerError,
-  BcTaskLedger,
-  DEFAULT_ATTEMPT_LEASE_TTL_MS,
-  DEFAULT_IDEMPOTENCY_RETENTION_HOURS,
-  RUNNER_OFFLINE_HEARTBEAT_STALE_MS,
-  buildCostDisclosureText,
-  canonicalizeLedgerJson,
-  computeArtifactContentSha256,
-  computeIntentFingerprint,
-  computeTargetScopeHash,
-  isValidBillingMode,
-  isValidLedgerTaskState,
-  isValidResourceDomain,
-  type BcApprovalActionKind,
-  type BcApprovalBindingView,
-  type BcApprovalStatus,
-  type BcArtifactFileEntry,
-  type BcArtifactVersionView,
-  type BcBillingAccountMemberView,
-  type BcBillingAccountStatus,
-  type BcBillingAccountView,
-  type BcBillingMemberRole,
-  type BcBillingMode,
-  type BcCostDisclosureView,
-  type BcDomainAccessGrantView,
-  type BcDomainGrantResourceKind,
-  type BcDomainGrantScope,
-  type BcIdempotentResult,
-  type BcLedgerErrorCode,
-  type BcLedgerErrorEnvelope,
-  type BcLedgerPermissionProfile,
-  type BcLedgerTaskState,
-  type BcLedgerTaskView,
-  type BcReconcileAction,
-  type BcResourceDomain,
-  type BcRunnerConnectivity,
-  type BcTaskAttemptView,
-  type BcUsageLedgerRecordView,
-  type BcVendorCostVisibility,
-  BC_BILLING_ERROR_CODES,
-  BcBillingSandboxError,
-  BillingAndEntitlementsSandbox,
-  buildMandatoryFourScenarioContributionModels,
-  computeBillableTeamSeats,
-  computePeriodContribution,
-  evaluatePilotScaleUpGate,
-  type BcActionAllowanceResult,
-  type BcBillingErrorCode,
-  type BcBillingErrorEnvelope,
-  type BcDeploymentMode,
-  type BcEntitlementsConfig,
-  type BcPlanEntitlementConfig,
-  type BcPlanId,
-  type BcPlatformContributionReport,
-  type BcSandboxInvoiceView,
-  type BcSandboxSubscriptionView,
-  type BcSandboxWebhookInput,
-  type BcWebhookProcessResult,
-  BC_CAPABILITY_KEYS,
-  BC_CAPABILITY_STATUSES,
-  BotCampCapabilityError,
-  ConnectorCapabilityRegistry,
-  DEFAULT_CONNECTOR_CAPABILITY_REGISTRY,
-  TRUTHFUL_CONNECTION_BADGES,
-  assertConnectorActionAllowed,
-  mapOarProbeToConnectionState,
-  resolveTruthfulConnectionState,
-  type BotCampCapabilityErrorEnvelope,
-  type CapabilityMatrixSnapshot,
-  type ConnectorActionCheckResult,
-  type ConnectorCapabilityEntry,
-  type ConnectorGuardAction,
-  type TruthfulConnectionBadge,
-  type TruthfulConnectionState,
-  BC_GOVERNANCE_ERROR_CODES,
-  BcGovernanceError,
-  GovernanceAndSharingService,
-  SHARE_REVOCATION_HONESTY_NOTICE,
-  type ActorBlockView,
-  type BcGovernanceErrorCode,
-  type BcGovernanceErrorEnvelope,
-  type ContentReportReasonCategory,
-  type ContentReportView,
-  type ControlledHandoffView,
-  type ControlledShareScope,
-  type ControlledShareView,
-  type GovernanceActorKind,
-  type HandoffArtifactVersionView,
-  type HandoffBudgetCap,
-  type HandoffPermissionProfile,
-  type HandoffTriggerSource,
-  type ModerationActionKind,
-  type ModerationActionView,
-  type ModerationTargetKind,
-  type ModeratorRole,
-  type ResolvedControlledShareView,
-  type SanitizedTemplateView,
-  type ShareResourceKind,
-  BotCampTelemetryLedger,
-  TelemetryService,
-  TELEMETRY_EVENT_NAMES,
-  TELEMETRY_ENVIRONMENTS,
-  TelemetryPrivacyViolationError,
-  TelemetryValidationError,
-  assertPrivacySafeTelemetryPayload,
-  pseudonymizeSubjectId,
-  type CoreMetricsQuery,
-  type CoreMetricsReport,
-  type EventIntegrityOptions,
-  type EventIntegrityReport,
-  type RecordTelemetryEventInput,
-  type RecordTelemetryEventResult,
-  type RecordUsageTelemetryEventInput,
-  type RecordUsageTelemetryEventResult,
-  type StoredTelemetryEvent,
-  type TelemetryActorKind,
-  type TelemetryEnvironment,
-  type TelemetryEventName,
-  type TelemetryOutcome,
-  type TelemetrySource,
-  type TelemetrySpaceDomain,
-  BOT_SCENARIO_TEMPLATES,
-  BUILTIN_VILLAGER_PRESETS,
-  BotCampPlatformStore,
+  resolvePlatformActor,
+  type BotSelfTestResult,
+  type CloudProviderTestResult,
+  type PlatformRouteContext,
+  type PlatformRunnerControlResult,
+  type PlatformRunnerStatusView,
+  type RunnerControlDirective,
+} from "./platform-routes.js";
+export {
   BotOrchestrator,
-  CAMP_VILLAGER_CUSTOMIZATION_CATALOG,
-  CAMP_ZONES,
-  CAMP_ZONE_LABELS,
-  CampActivityTracker,
+  type BotOrchestratorOptions,
+  type LiveRunnerStatusSnapshot,
+} from "./bot-orchestrator.js";
+export {
   CloudLlmAbortedError,
   CloudLlmDriver,
   CloudLlmStreamError,
   CloudLlmStreamTruncatedError,
-  DEFAULT_PLATFORM_TASK_GRANT_TTL_MS,
-  InMemorySharedEventBus,
-  PLATFORM_TASK_GRANT_TOKEN_PREFIX,
-  PlatformEventHub,
-  PlatformStore,
-  SCREENING_STATUS_LABELS,
-  VALID_SOCIAL_POST_CATEGORIES,
-  assertSafeProviderBaseUrl,
-  buildAmbientShowcaseActivityForBot,
-  buildBotCardAttachment,
-  buildCozyIdleActivity,
-  buildGuideBotCreatedReply,
-  buildGuideDemoMessages,
-  buildGuideGeneralHelpReply,
-  buildGuideWelcomeMessage,
-  computeBotMastery,
-  computeCampProsperity,
-  computeRunnerJobCompleteReceiptSha256,
-  defaultActivityKindForZone,
-  defaultZoneForActivityKind,
-  evaluateScreeningHeuristically,
-  extractArtifactBlocks,
-  extractHashtags,
-  extractMentions,
-  extractSlashCommands,
-  findMatchingFaqAnswers,
-  formatBotMemoriesPromptBlock,
-  formatSseFrame,
-  SseSubscriberLimitError,
-  generateVillagerSpecFromPrompt,
-  getBotScenarioTemplateById,
-  inferCampWorkForMessage,
-  inferLanguageFromFilename,
-  inferPreferredWorkZoneForBot,
-  isPlatformTaskScopedGrantToken,
-  isValidBotMemoryRuleKind,
-  isValidCampZone,
-  maskApiKey,
-  mergeVillagerSpecPatch,
-  normalizeAndValidateSourceProjectDir,
-  normalizeHandle,
-  parseNaturalLanguageBotRequest,
-  parseReviewVerdictAndSummary,
-  parseScreeningEvalOutput,
-  parseStoredVillagerSpec,
-  resolveDefaultVillagerForBot,
-  resolvePlatformActor,
-  sanitizeUploadFilename,
-  stripScreeningEvalForDisplay,
-  synthesizePlainLanguageBotProfile,
-  type ActiveTyperView,
-  type ActorGatekeeperPatchInput,
-  type ActorGatekeeperView,
-  type ActorKind,
-  type AuthSessionResult,
-  type BotEngineKind,
-  type BotMasteryView,
-  type BotMemoryRuleKind,
-  type BotMemoryRuleKindMeta,
-  type BotMemoryRuleView,
-  type BotOrchestratorOptions,
-  type BotPlaybookRuleCreateResult,
-  type BotPlaybookView,
-  type BotRuntimeStatusView,
-  type BotScenarioTemplateId,
-  type BotScenarioTemplateView,
-  type BotSelfTestResult,
   type CloudLlmChatMessage,
   type CloudLlmDriverOptions,
-  type CloudLlmProtocol,
+  type CloudLlmStreamRequest,
+  type CloudLlmStreamResult,
+} from "./cloud-llm-driver.js";
+export {
+  InMemorySharedEventBus,
+  PlatformEventHub,
+  formatSseFrame,
+  SseSubscriberLimitError,
+  type ActiveTyperView,
+  type ExternalEventBusAdapter,
+  type ExternalEventEnvelope,
+  type PlatformEventHubOptions,
+  type PlatformEventType,
+  type PlatformRealtimeEvent,
+} from "./platform-events.js";
+export {
   BOTCAMP_MEMORY_FILENAME,
   BOTCAMP_MEMORY_INDEX_END,
   BOTCAMP_MEMORY_INDEX_START,
@@ -705,158 +509,7 @@ export {
   type CliMemoryPulseScheduleView,
   type CliMemoryServiceLiveRunnerStatus,
   type CliMemoryServiceOptions,
-  type CloudLlmProviderSecretRecord,
-  type CloudLlmProviderView,
-  type CloudLlmStreamRequest,
-  type CloudLlmStreamResult,
-  type CloudProviderTestResult,
-  type ExternalEventBusAdapter,
-  type ExternalEventEnvelope,
-  type LiveRunnerStatusSnapshot,
-  type OarRuntimeFamily,
-  type OnboardingActionKind,
-  type OnboardingStateView,
-  type OnlineState,
-  type ParsedConversationalBotIntent,
-  type ParsedScreeningEval,
-  type ParsedSlashCommand,
-  type PatchManifestEntry,
-  type PlatformBackupManifest,
-  type PlatformBackupVerificationResult,
-  type PlatformChannelBadge,
-  type PlatformBlockedActorView,
-  type PlatformCommentParentPreview,
-  type PlatformEventHubOptions,
-  type PlatformEventType,
-  type PlatformForwardedMessagePreview,
-  type PlatformForwardedPostPreview,
-  type PlatformGlobalSearchResult,
-  type PlatformLastMessagePreview,
-  type PlatformMessageAttachment,
-  type PlatformMessageKind,
-  type PlatformMessageView,
-  type PlatformPermissionProfile,
-  type PlatformPostArtifact,
-  type PlatformReactionSummary,
-  type PlatformRealtimeEvent,
-  type PlatformReplyPreview,
-  type PlatformRouteContext,
-  type PlatformRunnerControlResult,
-  type PlatformRunnerStatusView,
-  type PlatformSearchActorHit,
-  type PlatformSearchArtifactHit,
-  type PlatformSearchMessageHit,
-  type PlatformSearchPostHit,
-  type PlatformSearchScope,
-  type PlatformSocialCommentView,
-  type PlatformSocialPostView,
-  type PlatformStorageBackendMetadata,
-  type PlatformStoreOptions,
-  type PlatformStreamingState,
-  type PlatformTaskScopedGrantView,
-  type PlatformThreadBotMode,
-  type PlatformThreadCollabMode,
-  type PlatformThreadKind,
-  type PlatformThreadMemberRole,
-  type PlatformThreadMemberView,
-  type PlatformThreadSummary,
-  type PlatformUploadRawRecord,
-  type PlatformUploadView,
-  type ProfileListItemView,
-  type PublicActorView,
-  type RunnerBotJobKind,
-  type RunnerBotJobStatus,
-  type RunnerBotJobView,
-  type RunnerControlDirective,
-  type RunnerInputFileEntry,
-  type RunnerInputFileManifestEntry,
-  type ScreeningEvalStatus,
-  type ScreeningSessionCountsView,
-  type ScreeningSessionStatus,
-  type ScreeningSessionView,
-  type ScreeningSourceKind,
-  type SlashCommandSpec,
-  type SocialFeedTab,
-  type SocialPostCategory,
-  type SocialPostScreeningInput,
-  type SocialPostScreeningView,
-  type SocialProfileDetailView,
-  type SwitchableAccountView,
-  type CampActivityKind,
-  type CampAmbientBanterContext,
-  type CampColorPresetEntry,
-  type CampEscalationResolveResult,
-  type CampEscalationStatus,
-  type CampEscalationView,
-  type CampFeaturedHostView,
-  type CampHarvestKind,
-  type CampHarvestView,
-  type CampMorningBriefingClaimResult,
-  type CampMorningBriefingStatsView,
-  type CampMorningBriefingView,
-  type CampOverviewView,
-  type CampPartCatalogEntry,
-  type CampProsperityView,
-  type CampSpeciesCatalogEntry,
-  type CampVillagerCustomizationCatalog,
-  type CampVillagerOverviewItem,
-  type CampVisitCompanionBotView,
-  type CampVisitGreetMode,
-  type CampVisitGreetResult,
-  type CampVisitOverviewView,
-  type CampVisitProsperityView,
-  type CampVisitReceptionBotView,
-  type CampVisitorFunnelItem,
-  type CampVisitorFunnelStatus,
-  type CampZoneId,
-  type CampZoneMeta,
-  type MatchedFaqAnswer,
-  type ScreeningMemoryRuleInput,
-  type ScreeningMemoryRuleKind,
-  type VillagerAvatarSpec,
-  type VillagerHat,
-  type VillagerLiveActivityView,
-  type VillagerOutfit,
-  type VillagerProp,
-  type VillagerSpecies,
-  type WorkspaceApplyStatus,
-  type WorkspaceArtifactChangeKind,
-  type WorkspaceArtifactInput,
-  type WorkspaceArtifactView,
-  type WorkspaceTaskLogEntry,
-  type WorkspaceTaskReviewStatus,
-  type WorkspaceTaskReviewTrigger,
-  type WorkspaceTaskReviewVerdict,
-  type WorkspaceTaskReviewView,
-  type WorkspaceTaskStatus,
-  type WorkspaceTaskRevisionSnapshot,
-  type WorkspaceTaskView,
-  type CollabExecutionMode,
-  type DeliverableVariantCandidate,
-  BC_GOLDEN_PATHS_ERROR_CODES,
-  BcGoldenPathsError,
-  TEMPLATE_PRIVACY_GUARANTEE_ZH,
-  type ArtifactAnchorKind,
-  type ArtifactAnnotationItem,
-  type BotScheduleCadenceKind,
-  type BotSchedulePrecheckMode,
-  type BotScheduleRunOutcome,
-  type BotScheduleRunView,
-  type BotScheduleStatus,
-  type BotScheduleTestRunResultView,
-  type BotScheduleView,
-  type PublicReusableTemplateSummary,
-  type ReusableTemplateSlotSpec,
-  type RunnerPairExchangeResultView,
-  type RunnerPairIntentCreatedView,
-  type RunnerPairIntentStatus,
-  type RunnerPairIntentStatusView,
-  type SharedBotPolicyKind,
-  type TaskToBotPromoteMode,
-  type TaskToBotPromoteResultView,
-  type TemplateInstantiateResultView,
-  type TemplatePreviewResponseView,
-};
+} from "./cli-memory-service.js";
 
 export const API_SERVICE = definePackageBoundary({
   name: "@botcamp/api",
@@ -1089,6 +742,7 @@ export interface ApiGatewayRequest {
 }
 
 export interface BotCampApiGatewayOptions {
+  readonly httpCapacity?: HttpCapacity;
   readonly regionConfig?: RelayConfig;
   readonly deploymentMode?: "saas" | "private";
   readonly policy?: PolicyEngine;
@@ -1196,6 +850,7 @@ export interface InteractiveTaskCardRecord {
 
 export interface RunnerHeartbeatSnapshot {
   readonly device_id: string;
+  readonly last_inspection_at?: string;
   readonly owner_principal_id: string;
   readonly paused_locally: boolean;
   readonly active_workspace_roots: readonly string[];
@@ -1877,6 +1532,7 @@ function sanitizeConnectionInspections(
  * Supports both SaaS and air-gapped Private deployment modes from the identical codebase (G0-08, AT-15).
  */
 export class BotCampApiGateway {
+  private readonly admission: HttpAdmission;
   readonly deploymentMode: "saas" | "private";
   readonly policy: PolicyEngine;
   readonly searchEngine: TwoStageSearchEngine;
@@ -1962,6 +1618,7 @@ export class BotCampApiGateway {
   private nextAgentSerial = 1;
 
   constructor(options?: BotCampApiGatewayOptions) {
+    this.admission = new HttpAdmission(options?.httpCapacity);
     this.deploymentMode = options?.deploymentMode ?? "saas";
     const regionConfig = options?.regionConfig ?? relayConfigFromEnv();
     if (regionConfig && options?.platformStore &&
@@ -2070,12 +1727,55 @@ export class BotCampApiGateway {
         })
       : undefined;
     this.platformEvents.configureAccessChecks({
+      canReplayMessage: (room, viewer, event) => {
+        const data = event.payload as {
+          message?: { message_id?: string; updated_at?: string };
+          message_id?: string;
+          update_kind?: string;
+          pinned_message?: { message_id: string; body_preview: string };
+        } | null;
+        if (data?.pinned_message) {
+          const pin = this.platformStore.getThreadSummaryForActor(room, viewer).pinned_message;
+          if (pin?.message_id !== data.pinned_message.message_id || pin.body_preview !== data.pinned_message.body_preview) return false;
+        }
+        const id = data?.message?.message_id ?? data?.message_id;
+        if (!id || data?.update_kind === "retracted" || data?.update_kind === "message_retracted") return true;
+        const current = this.platformStore.getDatabaseHandle().prepare(
+          "SELECT updated_at FROM im_messages WHERE message_id=? AND thread_id=? AND retracted_at IS NULL",
+        ).get(id, room);
+        return !!current && (!data?.message?.updated_at || data.message.updated_at === current.updated_at);
+      },
+      canReadPost: (id,viewer) => this.platformStore.getSocialPostById(id,viewer)!==null,
+      quietGroupMessage: (room, viewer, sender, event, blocked) => {
+        const data = event.payload as {reason?:string; message?:{message_id?:string}; update_kind?:string};
+        const id = data?.message?.message_id;
+        if (!blocked) {
+          // Replay after an unblock must preserve the original quiet delivery.
+          if (!id || !this.platformStore.getDatabaseHandle().prepare(
+            "SELECT 1 FROM im_group_quiet WHERE message=? AND viewer=?",
+          ).get(id, viewer)) return undefined;
+        }
+        // Rehydrate for this reader, including on replay and cross-node delivery.
+        // Never forward the sender's snapshot of private links or grants.
+        if ((blocked && !this.platformStore.isGroupHistory(room, sender)) ||
+            !this.platformStore.canActorAccessThreadForSse(room, viewer)) return null;
+        if (event.type==="im.thread.updated" && ["new_message","message_edited","message_retracted"].includes(data.reason??"")) {
+          return {thread_id:room,reason:data.reason,silent:true};
+        }
+        if (event.type!=="im.message.created" && event.type!=="im.message.updated") return null;
+        if (!id) return null;
+        const message=this.platformStore.getMessageByIdForViewer(id,viewer,true);
+        if (!message || message.thread_id!==room || message.sender.actor_id!==sender) return null;
+        return {thread_id:room,message_id:id,message,update_kind:data.update_kind,silent:true};
+      },
+      projectThreadMessage: (threadId, messageId, viewerActorId) =>
+        projectThreadMessage(this.platformStore, threadId, messageId, viewerActorId),
       isBlockedBetween: (actorA, actorB) =>
         this.platformStore.isBlockedEitherDirection(actorA, actorB),
       resolveActorIdByHandle: (handle) =>
         this.platformStore.resolveActorByHandle(handle)?.actor_id ?? null,
-      canAccessThread: (threadId, actorId) =>
-        this.platformStore.canActorAccessThreadForSse(threadId, actorId),
+      canAccessThread: (threadId, actorId, allowPublic) =>
+        this.platformStore.canActorAccessThreadForSse(threadId, actorId, allowPublic),
     });
     this.cloudLlmDriver =
       options?.cloudLlmDriver ??
@@ -2084,6 +1784,18 @@ export class BotCampApiGateway {
           ? { fetchImpl: options.cloudLlmFetch }
           : {}),
       });
+    this.platformStore.managedSchedules.driver = this.cloudLlmDriver;
+    this.platformStore.assistantConnections.inspect = (owner, device) => {
+      const hb = this.runnerHeartbeatsByDevice.get(device);
+      if (!hb || this.resolveOwnerKey(hb.owner_principal_id) !== owner) {
+        return {online: false, paused: false, inspections: []};
+      }
+      const paused = hb.paused_locally || this.isSharedWorkstationDesiredPaused(owner);
+      // A control-only poll can report a pause, but cannot renew an old probe.
+      const recent = Date.now() - Date.parse(hb.last_inspection_at ?? "") <= RUNNER_HEARTBEAT_FRESH_MS;
+      const online = (paused || recent) && this.getRunnerDeviceHeartbeatStatus(device, owner).runnerOnline;
+      return {online, paused, inspections: hb.runtime_inspections};
+    };
     this.cliMemoryService = new CliMemoryService({
       store: this.platformStore,
       events: this.platformEvents,
@@ -2101,8 +1813,14 @@ export class BotCampApiGateway {
       cloudLlmDriver: this.cloudLlmDriver,
       campActivityTracker: this.campActivityTracker,
       cliMemoryService: this.cliMemoryService,
-      getLiveRunnerStatus: (ownerActorId?: string) =>
-        this.getLiveRunnerStatusSnapshot(ownerActorId),
+      getLiveRunnerStatus: (ownerActorId, deviceId) => {
+        if (!deviceId) return this.getLiveRunnerStatusSnapshot(ownerActorId);
+        const snapshot = this.platformStore.assistantConnections.inspect(ownerActorId ?? "", deviceId);
+        return {
+          runnerOnline: snapshot.online && !snapshot.paused,
+          inspections: snapshot.inspections, activeWorkspaceRoots: [],
+        };
+      },
       ...(options?.defaultSourceProjectDir !== undefined
         ? { defaultSourceProjectDir: options.defaultSourceProjectDir }
         : {}),
@@ -2332,6 +2050,7 @@ export class BotCampApiGateway {
       deviceId: trimmed,
       reason,
     });
+    this.platformStore.assistantConnections.unpaired(trimmed);
     this.publishReconciledRunnerJobs(
       storeRes.reconciled_jobs,
       "verification_required",
@@ -2605,6 +2324,7 @@ export class BotCampApiGateway {
     readonly pruned_static_assets: number;
   } {
     const expiredJobs = this.platformStore.sweepExpiredRunnerJobLeases(nowMs);
+    this.botOrchestrator.reconcileReviews();
     if (expiredJobs.length > 0) {
       this.publishReconciledRunnerJobs(expiredJobs, "verification_required");
     }
@@ -2617,6 +2337,16 @@ export class BotCampApiGateway {
     collaborationFor(this.platformStore).advanceDue();
     tickMobileNotifications(this.platformStore);
     sweepMemorySync(this.platformStore.getDatabaseHandle(),nowMs);
+    // Upgrade existing SQLite conversations before reading their grant deadlines.
+    if (table(this.platformStore.getDatabaseHandle(), "br_intents")) botRankFor(this.platformStore);
+    // The host enables its inbox immediately after constructing the gateway.
+    // Resolve the selected main agent only after that synchronous setup. A
+    // lone, unselected runner would otherwise invalidate the built-in grant.
+    void Promise.resolve().then(()=>{
+      if (!this.gatewayClosed) return sweepPrechats(this.platformStore,nowMs,this.cloudLlmDriver);
+    }).catch(()=>{
+      if (!this.gatewayClosed) process.emitWarning("BotRank pending conversation sweep failed");
+    });
 
     return Object.freeze({
       expired_runner_jobs: expiredJobs.length,
@@ -2630,10 +2360,48 @@ export class BotCampApiGateway {
   }
 
   async tickDueBotSchedules(nowMs?: number): Promise<number> {
-    const run=()=>this.botOrchestrator.runDueSchedulesWithMemoryPulses(nowMs);
-    const res = this.postgresTasks ? await this.postgresTasks.coordinate("schedules",run) : await run();
-    if(!res)return 0;
-    return res.scheduleRuns.length + res.memoryPulsesEnqueued;
+    const run = async () => {
+      const legacy = await this.botOrchestrator.runDueSchedulesWithMemoryPulses(nowMs);
+      const failures: unknown[] = [];
+      const now = nowMs ?? Date.now();
+      try {
+        if (table(this.platformStore.getDatabaseHandle(), "br_intents")) {
+          botRankFor(this.platformStore).sweep(now);
+        }
+      } catch (error) { failures.push(error); }
+      // Deliver due reminders before waiting for a model or a paired device.
+      const notices = this.deliverDueNotices(now, failures);
+      if (this.platformStore.inbox.enabled) {
+        try { botRankFor(this.platformStore).introductions.tick(now); }
+        catch (error) { failures.push(error); }
+      }
+      const managed = await this.platformStore.managedSchedules.tick(now);
+      if (failures.length) throw new AggregateError(failures, "Private delivery failed");
+      return legacy.scheduleRuns.length + legacy.memoryPulsesEnqueued + notices + managed;
+    };
+    return this.postgresTasks ? (await this.postgresTasks.coordinate("schedules", run)) ?? 0 : run();
+  }
+
+  private deliverDueNotices(nowMs: number, failures: unknown[]): number {
+    let count = 0;
+    for(const owner of this.platformStore.notices.owners()){
+      let ids:string[];
+      try { ids=this.platformStore.deliverPrivateNotices(owner,nowMs); }
+      catch(error){ failures.push(error); continue; }
+      count+=ids.length;
+      for(const id of ids){
+        const message=this.platformStore.getMessageById(id);
+        if(!message)continue;
+        const threadId=message.thread_id;
+        this.platformEvents.publish({type:"im.message.created",actorHandle:message.sender.handle,
+          senderActorId:message.sender.actor_id,threadId,targetActorIds:[owner],
+          payload:{thread_id:threadId,message},transformForSubscriber:viewer=>{
+            const current=viewer===owner && this.platformStore.getMessageByIdForViewer(id,viewer);
+            return current?{thread_id:threadId,message:current}:null;
+          }});
+      }
+    }
+    return count;
   }
 
   close(): void {
@@ -3001,6 +2769,7 @@ export class BotCampApiGateway {
 
   private controlPlatformRunner(params: {
     readonly action: RunnerControlDirective;
+    readonly deviceId?: string;
     readonly reason?: string;
     readonly actorHandle: string;
     readonly actorId: string;
@@ -3099,9 +2868,10 @@ export class BotCampApiGateway {
     }
 
     // action === "reprobe"
-    const currentStatus = this.getPlatformRunnerStatus(ownerKey);
-    const queued = currentStatus.runner_online;
-    if (queued) {
+    const queued = params.deviceId
+      ? this.platformStore.assistantConnections.reprobe(ownerKey, params.deviceId)
+      : this.getPlatformRunnerStatus(ownerKey).runner_online;
+    if (queued && !params.deviceId) {
       this.enqueueRunnerControlDirective(ownerKey, "reprobe");
       if (usesSharedWorkstationRunner) {
         this.enqueueRunnerControlDirective(
@@ -3194,6 +2964,7 @@ export class BotCampApiGateway {
           inspections: snap.inspections,
         };
       },
+      revokeOwnedDevice: id=>this.revokeRunnerDevice(id),
       getRunnerStatus: (ownerActorId?: string) =>
         this.getPlatformRunnerStatus(ownerActorId),
       getRunnerDeviceHeartbeatStatus: (
@@ -3272,8 +3043,8 @@ export class BotCampApiGateway {
     return this.blobBytesCache?.bytes ?? 0;
   }
 
-  private renderPrometheusMetrics(): string {
-    const lines: string[] = [];
+  private renderPrometheusMetrics(schemaBytes?:number): string {
+    const lines = this.admission.metrics();
 
     lines.push(
       "# HELP botcamp_http_requests_total Total HTTP requests handled by BotCamp API grouped by method, route_group, and status_class.",
@@ -3344,7 +3115,14 @@ export class BotCampApiGateway {
     let walBytes = 0;
     const handle=this.platformStore.getDatabaseHandle();
     if (isPostgres(handle)) {
-      lines.push("# TYPE botcamp_postgres_schema_bytes gauge",`botcamp_postgres_schema_bytes ${postgresSize(handle)}`);
+      lines.push("# TYPE botcamp_postgres_schema_bytes gauge",`botcamp_postgres_schema_bytes ${schemaBytes??postgresSize(handle)}`);
+      const tasks=this.postgresTasks?.stats();
+      if(tasks)lines.push(
+        "# TYPE botcamp_postgres_task_connections gauge",`botcamp_postgres_task_connections ${tasks.connections}`,
+        "# TYPE botcamp_postgres_task_queue gauge",`botcamp_postgres_task_queue ${tasks.queued}`,
+        "# TYPE botcamp_postgres_task_rejected_total counter",`botcamp_postgres_task_rejected_total ${tasks.rejected}`,
+        "# TYPE botcamp_postgres_metrics_fallback_total counter",`botcamp_postgres_metrics_fallback_total ${tasks.fallback}`,
+      );
     } else if (this.platformStore.dbPath !== ":memory:") {
       try {
         if (fs.existsSync(this.platformStore.dbPath)) {
@@ -4308,7 +4086,7 @@ export class BotCampApiGateway {
           headers: Object.freeze({
             "cache-control": "no-store",
           }),
-          body: this.renderPrometheusMetrics(),
+          body: this.renderPrometheusMetrics(await this.postgresTasks?.schemaBytes()),
         };
       }
 
@@ -4641,6 +4419,7 @@ export class BotCampApiGateway {
 
         const snapshot: RunnerHeartbeatSnapshot = Object.freeze({
           device_id: claims.device_id,
+          last_inspection_at: nowIso,
           owner_principal_id: claims.owner_principal_id,
           paused_locally: pausedLocally,
           active_workspace_roots: activeWorkspaceRoots,
@@ -4649,6 +4428,10 @@ export class BotCampApiGateway {
         });
         const ownerKey = this.resolveOwnerKey(claims.owner_principal_id);
         this.recordRunnerHeartbeatSnapshot(snapshot, ownerKey);
+        const reprobeId = this.platformStore.assistantConnections.heartbeat(
+          claims.device_id, payload["reprobe_id"], payload["reprobe_ok"] === true && runtimeInspections.length > 0,
+        );
+        this.botOrchestrator.reconcileReviews({owner:ownerKey, device:claims.device_id});
         if (!pausedLocally && runtimeInspections.length > 0) {
           try {
             this.cliMemoryService.onRunnerHeartbeat({
@@ -4726,7 +4509,9 @@ export class BotCampApiGateway {
             paused: effectivePaused,
             job_available: jobAvailable,
             renewed_job_leases: renewedLeaseCount,
-            control_directives: controlDirectives,
+            control_directives: reprobeId && !controlDirectives.includes("reprobe")
+              ? [...controlDirectives, "reprobe"] : controlDirectives,
+            ...(reprobeId ? {reprobe_id: reprobeId} : {}),
             stop_requested_job_ids: this.platformStore.listStopRequestedJobIds(
               claims.device_id,
             ),
@@ -4769,6 +4554,7 @@ export class BotCampApiGateway {
 
         const refreshed: RunnerHeartbeatSnapshot = Object.freeze({
           device_id: claims.device_id,
+          ...(existingHb?.last_inspection_at ? {last_inspection_at: existingHb.last_inspection_at} : {}),
           owner_principal_id: claims.owner_principal_id,
           paused_locally: pausedLocally,
           active_workspace_roots: activeWorkspaceRoots,
@@ -4879,20 +4665,37 @@ export class BotCampApiGateway {
             }),
           };
         }
+        const capabilities = req.body && typeof req.body === "object"
+          ? req.body as Record<string, unknown> : {};
         const claimed = this.platformStore.claimNextRunnerBotJob(
           claims.device_id,
           claims.owner_principal_id,
           isClaimBootstrapDevice,
-          !!req.body && typeof req.body === "object" &&
-            (req.body as Record<string, unknown>)["v55_text_only"] === true,
+          capabilities["v55_text_only"] === true,
           (expired) => this.publishReconciledRunnerJobs(expired, "verification_required"),
+          capabilities["scoped_review"] === true,
+          capabilities["assistant_request"] === true,
         );
+        if (!claimed.job && !isClaimBootstrapDevice && ownerKey === claims.owner_principal_id &&
+            capabilities["v55_text_only"] === true && isPostgres(this.platformStore.getDatabaseHandle())) {
+          const job = await this.platformStore.v55Execution.claimRemote(ownerKey,claims.device_id);
+          return {status:200,body:{job,paused:false,control_directives:controlDirectives}};
+        }
         if (claimed.job?.job_kind === "memory_pulse") {
           try {
             this.cliMemoryService.handleMemoryPulseJobClaimed(claimed.job);
           } catch {
             // Isolate CLI memory state tracking from job claim response
           }
+        }
+        if (claimed.job?.main_draft && claimed.job.bot_message_id) {
+          const message = this.platformStore.getMessageById(claimed.job.bot_message_id);
+          if (message?.draft_activity) this.platformEvents.publish({
+            type: "im.message.updated", actorHandle: claimed.job.bot_handle,
+            targetActorIds: [claims.owner_principal_id],
+            payload: {thread_id: message.thread_id, message_id: message.message_id,
+              update_kind: "stream_delta", message, streaming_state: message.streaming_state},
+          });
         }
         if (claimed.task) {
           if (claimed.job?.review_id) {
@@ -5010,8 +4813,16 @@ export class BotCampApiGateway {
           taskGrantHeader,
         );
         const jobId = safeDecodeUriSegment(runnerJobStatusMatch[1]);
-        const job = this.platformStore.getRunnerBotJob(jobId);
-        if (job.claimed_by_device_id !== claims.device_id) {
+        const job = this.platformStore.getRunnerBotJob(jobId, claims);
+        if (job.job_kind === "v55_text") {
+          const status = await this.platformStore.v55Execution.privateControl({
+            jobId,action:"status",owner:claims.owner_principal_id,deviceId:claims.device_id,epoch:job.lease_epoch,
+          });
+          if (status) return {status:200,body:{...status,
+            control_directives:this.drainRunnerControlDirectives(this.resolveOwnerKey(claims.owner_principal_id))}};
+        }
+        if (job.claimed_by_device_id !== claims.device_id ||
+            (this.platformStore.isAssistantRequestJob(job) && job.owner_actor_id !== claims.owner_principal_id)) {
           throw new BotCampApiError(
             API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
             403,
@@ -5025,6 +4836,7 @@ export class BotCampApiGateway {
           body: Object.freeze({
             job_id: job.job_id,
             status: job.status,
+            lease_epoch: job.lease_epoch,
             stop_requested:
               job.status === "stop_requested" || job.status === "stopped",
             control_directives: controlDirectives,
@@ -5043,8 +4855,10 @@ export class BotCampApiGateway {
           "report_runner_status",
         );
         const jobId = safeDecodeUriSegment(runnerJobActionMatch[1]);
-        const existingJob = this.platformStore.getRunnerBotJob(jobId);
-        if (existingJob.claimed_by_device_id !== claims.device_id) {
+        const existingJob = this.platformStore.getRunnerBotJob(jobId, claims);
+        const assistantRequest = this.platformStore.isAssistantRequestJob(existingJob);
+        if (existingJob.claimed_by_device_id !== claims.device_id ||
+            (assistantRequest && existingJob.owner_actor_id !== claims.owner_principal_id)) {
           throw new BotCampApiError(
             API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,
             403,
@@ -5073,6 +4887,12 @@ export class BotCampApiGateway {
               ? Number.parseInt(headerLeaseEpochRaw, 10)
               : undefined;
 
+        if (existingJob.job_kind === "v55_text") {
+          const response = await this.platformStore.v55Execution.privateControl({
+            jobId,action,owner:claims.owner_principal_id,deviceId:claims.device_id,epoch:parsedLeaseEpoch ?? -1,
+          },payload);
+          if (response) return {status:200,body:response};
+        }
         if (action === "stopped") {
           const partialText =
             typeof payload["partial_text"] === "string"
@@ -5090,6 +4910,7 @@ export class BotCampApiGateway {
               ? { leaseEpoch: parsedLeaseEpoch }
               : {}),
           });
+          if (assistantRequest) return {status: 200, body: {ok: true, replayed: res.replayed}};
           if (!res.replayed) {
             if (res.job.job_kind === "memory_pulse") {
               try {
@@ -5173,6 +4994,9 @@ export class BotCampApiGateway {
               ? { leaseEpoch: parsedLeaseEpoch }
               : {}),
           });
+          if (assistantRequest) return {
+            status: 200, body: {ok: true, accepted: res.accepted, stop_requested: res.stopRequested},
+          };
           if (res.message) {
             this.platformEvents.publish({
               type: "im.message.updated",
@@ -5183,6 +5007,7 @@ export class BotCampApiGateway {
                 message_id: res.message.message_id,
                 update_kind: "stream_delta",
                 body: res.message.body,
+                ...(res.message.draft_activity ? { message: res.message } : {}),
                 streaming_state: "streaming",
               }),
             });
@@ -5325,7 +5150,7 @@ export class BotCampApiGateway {
               ? payload["applied_at"]
               : null;
 
-          if (this.platformStore.hasIssuedGrantForJob(jobId)) {
+          if (assistantRequest || this.platformStore.hasIssuedGrantForJob(jobId)) {
             const effectiveGrantToken = taskGrantHeader ?? "";
             if (effectiveGrantToken.length === 0) {
               throw new BotCampApiError(
@@ -5410,6 +5235,9 @@ export class BotCampApiGateway {
           const { res, memoryPulseOutcome } = existingJob.job_kind === "memory_pulse"
             ? commitMemoryPulse()
             : { res: complete(), memoryPulseOutcome: null };
+          // The private reply has already been saved in the receipt transaction.
+          // Do not publish it to the shared activity feed or echo task history.
+          if (assistantRequest) return {status: 200, body: {ok: true, replayed: res.replayed}};
           memoryPulseOutcome?.publish();
 
           if (!res.replayed) {
@@ -5421,9 +5249,9 @@ export class BotCampApiGateway {
                 payload: Object.freeze({
                   thread_id: res.message.thread_id,
                   message_id: res.message.message_id,
-                  update_kind: "stream_final",
+                  update_kind: res.message.streaming_state === "error" ? "stream_error" : "stream_final",
                   message: res.message,
-                  streaming_state: "final",
+                  streaming_state: res.message.streaming_state,
                 }),
               });
               this.platformEvents.publish({
@@ -5587,6 +5415,9 @@ export class BotCampApiGateway {
                 });
               }
 
+              if (res.job.review_id && res.job.owner_actor_id) {
+                this.botOrchestrator.reconcileReviews({owner:res.job.owner_actor_id, device:claims.device_id});
+              }
               // Single-hop depth=1 handoff hook (`TASK-V09-STEP2`):
               // Triggered ONLY for depth=0 primary `execute` jobs (NEVER for review jobs or depth >= 1!)
               if (
@@ -5644,6 +5475,7 @@ export class BotCampApiGateway {
             ? { leaseEpoch: parsedLeaseEpoch }
             : {}),
         });
+        if (assistantRequest) return {status: 200, body: {ok: true, replayed: res.replayed}};
         if (!res.replayed) {
           if (res.job.job_kind === "memory_pulse") {
             try {
@@ -7042,96 +6874,51 @@ export class BotCampApiGateway {
         return;
       }
 
-      const syncRequest = parsedUrl.pathname === "/v1/memory-sync/inbox" || parsedUrl.pathname === "/v1/platform/memory-sync";
-      const MAX_HTTP_BODY_BYTES = syncRequest ? 128 * 1024 : 6 * 1024 * 1024;
-      const chunks: Buffer[] = [];
-      let totalBodyBytes = 0;
-      let bodyTooLarge = false;
-
-      req.on("data", (chunk: Buffer) => {
-        if (bodyTooLarge) {
-          return;
-        }
-        totalBodyBytes += chunk.byteLength;
-        if (totalBodyBytes > MAX_HTTP_BODY_BYTES) {
-          bodyTooLarge = true;
-          req.pause();
-          res.statusCode = 413;
-          applySecurityResponseHeaders(res);
-          applyCorsHeadersToServerResponse(res, allowedCorsOrigin, false);
-          res.setHeader("content-type", "application/json; charset=utf-8");
-          res.setHeader("connection", "close");
-          res.end(
-            JSON.stringify(
-              new BotCampApiError(
-                API_ERROR_CODES.VALIDATION_FAILED,
-                413,
-                syncRequest ? "同步摘要超过 128 KiB。" : "Request payload exceeds the 6 MiB HTTP limit.",
-              ).toEnvelope(correlationId),
-            ),
-            () => {
-              req.destroy();
-            },
-          );
-          return;
-        }
-        chunks.push(chunk);
-      });
-      req.on("end", () => {
-        if (bodyTooLarge || res.writableEnded) {
-          return;
-        }
-        void (async () => {
-          const rawBody = Buffer.concat(chunks).toString("utf8");
-          try {
-            const out = await this.handleRawHttpRequest({
-              method: rawMethod,
-              url: req.url ?? "/",
-              headers: normalizedHeaders,
-              rawBody,
-              remoteAddress: req.socket?.remoteAddress ?? null,
-            });
-            res.statusCode = out.status;
-            applySecurityResponseHeaders(res);
-            if (out.headers) {
-              for (const [hk, hv] of Object.entries(out.headers)) {
-                res.setHeader(hk, hv);
-              }
-            }
-            if (out.status === 204 || out.status === 304) {
-              res.end();
-              return;
-            }
-            if (Buffer.isBuffer(out.body) || out.body instanceof Uint8Array) {
-              res.setHeader(
-                "content-type",
-                out.contentType ?? "application/octet-stream",
-              );
-              res.setHeader("content-length", String(out.body.byteLength));
-              res.end(rawMethod === "HEAD" ? undefined : out.body);
-            } else if (out.contentType && typeof out.body === "string") {
-              res.setHeader("content-type", out.contentType);
-              res.end(rawMethod === "HEAD" ? undefined : out.body);
-            } else {
-              res.setHeader("content-type", "application/json; charset=utf-8");
-              res.end(rawMethod === "HEAD" ? undefined : JSON.stringify(out.body));
-            }
-          } catch (err) {
-            res.statusCode = 500;
-            applySecurityResponseHeaders(res);
-            applyCorsHeadersToServerResponse(res, allowedCorsOrigin, false);
-            res.setHeader("content-type", "application/json; charset=utf-8");
-            res.end(
-              JSON.stringify(
-                new BotCampApiError(
-                  API_ERROR_CODES.POLICY_VIOLATION,
-                  500,
-                  err instanceof Error ? err.message : "Internal server error.",
-                ).toEnvelope(correlationId),
-              ),
-            );
+      const started = performance.now();
+      this.admission.consume(req, res, parsedUrl.pathname, async rawBody => {
+        const out = await this.handleRawHttpRequest({
+          method: rawMethod,
+          url: req.url ?? "/",
+          headers: normalizedHeaders,
+          rawBody,
+          remoteAddress: req.socket?.remoteAddress ?? null,
+        });
+        if (res.destroyed) return;
+        res.statusCode = out.status;
+        applySecurityResponseHeaders(res);
+        if (out.headers) {
+          for (const [hk, hv] of Object.entries(out.headers)) {
+            res.setHeader(hk, hv);
           }
-        })();
+        }
+        if (out.status === 204 || out.status === 304) {
+          res.end();
+          return;
+        }
+        if (Buffer.isBuffer(out.body) || out.body instanceof Uint8Array) {
+          res.setHeader(
+            "content-type",
+            out.contentType ?? "application/octet-stream",
+          );
+          res.setHeader("content-length", String(out.body.byteLength));
+          res.end(rawMethod === "HEAD" ? undefined : out.body);
+        } else if (out.contentType && typeof out.body === "string") {
+          res.setHeader("content-type", out.contentType);
+          res.end(rawMethod === "HEAD" ? undefined : out.body);
+        } else {
+          res.setHeader("content-type", "application/json; charset=utf-8");
+          res.end(rawMethod === "HEAD" ? undefined : JSON.stringify(out.body));
+        }
+      }, error => {
+        this.recordHttpMetric(rawMethod, parsedUrl.pathname, error.httpStatus, performance.now() - started);
+        req.pause();
+        res.statusCode = error.httpStatus;
+        applySecurityResponseHeaders(res);
+        applyCorsHeadersToServerResponse(res, allowedCorsOrigin, false);
+        res.setHeader("content-type", "application/json; charset=utf-8");
+        res.setHeader("connection", "close");
+        if (error.retryable) res.setHeader("retry-after", "1");
+        res.end(JSON.stringify(error.toEnvelope(correlationId)), () => req.destroy());
       });
     });
     server.keepAliveTimeout = 65_000;

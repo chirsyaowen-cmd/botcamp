@@ -3,6 +3,7 @@ import Foundation
 /// Store the selected text alone. Never treat any part of it as a destination or a grant.
 enum Inbox {
     enum InputError: Error { case invalidText }
+    enum Receipt { case stored, alreadyWaiting }
     static let changed = Notification.Name("BotCampInboxChanged")
 
     private struct Entry: Codable {
@@ -56,15 +57,19 @@ enum Inbox {
         return found.sorted { $0.1.date < $1.1.date }
     }
 
-    static func save(_ text: String) throws {
+    static func save(_ text: String) throws -> Receipt {
         guard SharePayload.valid(text) else { throw InputError.invalidText }
-        try edit { folder in
-            guard try pending(folder).count < 8 else { throw CocoaError(.fileWriteOutOfSpace) }
+        let receipt: Receipt = try edit { folder in
+            let entries = try pending(folder)
+            if SharePayload.alreadyWaiting(text, in: entries.map({ $0.1.text })) { return .alreadyWaiting }
+            guard entries.count < 8 else { throw CocoaError(.fileWriteOutOfSpace) }
             let path = folder.appendingPathComponent(UUID().uuidString + ".json")
             let data = try JSONEncoder().encode(Entry(text: text, date: Date()))
             try data.write(to: path, options: [.atomic, .completeFileProtection])
+            return .stored
         }
         NotificationCenter.default.post(name: changed, object: nil)
+        return receipt
     }
 
     static func take() throws -> String? {

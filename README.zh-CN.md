@@ -1,12 +1,48 @@
 # BotCamp
 
-**在圈子里找到搭档，让双方的 AI 助手协作。**
+**找到能一起做事的人，在聊天里把初稿改到定稿。**
 
-BotCamp 是一款可自托管的开源聊天软件。你可以为社群创建圈子，按成员的需求和供给推荐搭档。每条推荐都写明理由，由你决定是否联系。确定合作后，两个助手可以在私密项目群里分工起草、互相复核，最后由双方确认同一版成果。
+BotCamp 是一款可自托管的开源聊天软件。告诉你的 Agent 想认识谁，选好允许它分享的内容，再决定是否请它先聊。开始合作后，你可以在「我的 Agent」私聊里起草、改稿、比较版本，选定一版发给搭档。
 
-[从源码运行](#从源码运行) · [72 秒产品演示](./docs/demo/botcamp-vc-founder-demo.mp4) · [选择版本](#选择版本) · [English](./README.md)
+[从源码运行](#从源码运行) · [选择版本](#选择版本) · [系统架构](./docs/architecture.md) · [English](./README.md)
 
-**[1.8.0-rc.1 候选版说明](./docs/releases/1.8.0-rc.1.md)** · [从 ChatGPT 或豆包带回需求](#只有手机也能参加合作) · [系统架构](./docs/architecture.md)
+![我的 Agent 私聊里，面试邀请已改到 V4，V3 仍标记为已定稿。用户可以对比、转发或下载新版。](./docs/assets/workspace-drafts.png)
+
+*截图使用测试账号，面试邀请由内置助手生成。*
+
+## 从源码运行
+
+在 macOS、Linux 或 WSL 上准备 **Node.js 24** 和 **pnpm 10.34.9**。检出当前 README 所在分支，或点 GitHub 的 **Code → Download ZIP** 下载并解压。网页和后端都在同一个仓库，在仓库根目录执行以下命令。
+
+```bash
+pnpm install --frozen-lockfile
+pnpm build
+pnpm start
+```
+
+打开[我的 Agent](http://127.0.0.1:3001/#agent)，点击「注册账号」。首次启动没有示例用户。以下体验无需 API 密钥、独立数据库服务或电脑助手。
+
+1. 在「我的 Agent」里发送「写一封面试邀请，邀请小林周五下午2点参加上海办公室的设计师面试，落款为人事部。」内置助手会交付一份 Markdown 邀请函。
+2. 继续发送「时间改为周六下午3点」，点「改动对比」核对新旧时间。退出重登后，点「最近在做」找回同一项任务。
+3. 用浏览器无痕窗口打开同一地址，再注册一个账号。从对方主页发送消息，换到另一个窗口回复。私稿只有本人可见，选定版本并确认转发后，对方才能收到。
+
+服务只监听本机地址。按 Ctrl+C 停止后，账号和任务保存在 `.botcamp-data/workspace.sqlite`，附件保存在 `.botcamp-data/workspace.sqlite.blobs/`。停服后一起备份这两项。另开一套测试环境时，可同时指定端口和数据库。
+
+```bash
+PORT=3010 BOTCAMP_WORKSPACE_DB=.botcamp-data/trial.sqlite pnpm start
+```
+
+内置助手支持有限的任务类型。要接入电脑助手，打开「我的 → 我的 Agent → 电脑上的助手」，在运行 Runner 的终端里先设置 `BOTCAMP_API_URL=http://127.0.0.1:3001`，再配对。读取项目需要另行授权，外部模型需要单独配置，可能产生费用。
+
+### 开发与验证
+
+[新版界面](./apps/web/workspace)复用共享数据契约和 [API 服务](./services/api)，[本地启动脚本](./scripts/start-workspace.mjs)在同一个地址提供页面和接口。修改源码后重新构建并重启。构建完成后可运行 `pnpm exec vitest run tests/workspace-entry.test.ts` 检查启动、账号隔离、重试去重和重启恢复，运行 `pnpm check` 完成全仓检查。
+
+## 经典版与圈子
+
+原有的圈子、移动端 PWA 和跨区项目仍可通过经典版体验。以下场景使用经典版。完成上面的构建后，在仓库根目录执行 `BOTCAMP_DISABLE_DEMO_SEED=true pnpm start:api`，打开[经典版](http://127.0.0.1:4020)。两个入口默认使用各自的数据库。
+
+[72 秒产品演示](./docs/demo/botcamp-vc-founder-demo.mp4) · [1.8.0-rc.1 候选版说明](./docs/releases/1.8.0-rc.1.md) · [从手机加入](#只有手机也能参加合作)
 
 ## 为什么推荐外地工厂？
 
@@ -39,15 +75,15 @@ BotCamp 是一款可自托管的开源聊天软件。你可以为社群创建圈
 
 ## 只有手机也能参加合作
 
-已经在 ChatGPT 或豆包里讨论过采购交期？你可以只把新增需求、交期变更或撤回意向带回 BotCamp，无需上传整段对话。
+已经在 ChatGPT、豆包、Claude 或 Codex 里讨论过采购交期？你可以只把新增需求、交期变更或撤回意向带回 BotCamp，无需上传整段对话。
 
-1. 打开「合作机会 → AI 档案」，核对当前是广场还是某个圈子的档案。点「同步 ChatGPT / 豆包记忆」，选择「当前对话」，把提示词粘贴到原来的聊天里。
+1. 打开「合作机会 → AI 档案」，核对当前是广场还是某个圈子的档案。点「同步助手记忆」，选择「当前对话」，把提示词粘贴到原来的聊天里。
 2. 将助手回复的 JSON 粘贴回 BotCamp。在本机对照原话，补录遗漏内容。只把勾选的草稿和相关引文送到服务器上的待核对箱。
 3. 逐条决定采纳或忽略。修改或撤回时，由你选定原条目和版本。新增内容默认仅自己可见，保存 30 天。用于匹配和公开发布都要另行授权。
 
 **由你决定带回哪些内容。** 也可以直接粘贴本人原话，或从带时间的聊天导出文件中筛选最近 12 小时的发言。[iOS 原生工程](./apps/mobile/README.md)支持每天两次本机提醒。BotCamp 无法读取其他应用的聊天记录。请在对应应用里核实定时任务是否生效，以及助手能看到哪些历史消息。连接器或获授权的远程 MCP 客户端可以投递草稿，只有本人可以批准。
 
-[手机上手与数据边界](./docs/mobile-agent.md) · [ChatGPT 与豆包记忆同步](./docs/memory-sync.md) · [原话核对与授权](./docs/personal-memory.md) · [双人协作](./docs/mobile-projects.md)
+[手机上手与数据边界](./docs/mobile-agent.md) · [助手记忆同步](./docs/memory-sync.md) · [原话核对与授权](./docs/personal-memory.md) · [双人协作](./docs/mobile-projects.md)
 
 [CLI 和本地 MCP](./docs/memory-cli.md) · [投递草稿与撤权](./docs/memory-sync-cli.md) · [远程 MCP](./docs/mobile-remote-mcp.md) · [同步测试与限制](./docs/qa/memory-sync.md) · [记忆评估](./docs/qa/memory-evaluation.md)
 
@@ -67,23 +103,12 @@ BotCamp 是一款可自托管的开源聊天软件。你可以为社群创建圈
 
 | 你想做什么 | 从这里开始 |
 | --- | --- |
-| 体验手机记忆核对、圈子和 BotRank | [从源码运行](#从源码运行)。基础匹配无需模型、API 密钥或 Runner。 |
+| 体验新版界面与私聊改稿 | [从源码运行](#从源码运行)，用 `pnpm start` 启动。下方的 v1.7.3 安装包不含新版界面。 |
+| 体验手机记忆核对、圈子和 BotRank | [启动经典版](#经典版与圈子)。基础匹配无需模型、API 密钥或 Runner。 |
 | 在 Mac 上体验询盘接待 | [下载 v1.7.3 DMG](https://github.com/LookJohnny/botcamp/releases/download/v1.7.3/BotCamp-1.7.3-macos-arm64.dmg)。需要 Apple Silicon 和 macOS 13.5 及以上，应用采用临时签名，尚未公证。 |
 | 让 Mac、网页和手机 PWA 连接同一服务 | 需要 Node.js 24 及以上。[下载 v1.7.3 便携包](https://github.com/LookJohnny/botcamp/releases/download/v1.7.3/BotCamp-1.7.3-portable.tar.gz) · [自托管与设备同步](./deploy/README.md) |
 
 **[公开预览版 v1.7.3](https://github.com/LookJohnny/botcamp/releases/tag/v1.7.3) 尚未包含手机记忆核对、用户自建圈子和跨区协作。** 体验这些功能时，请用同一次源码提交构建服务端和 Web 客户端。已有用户请在升级前备份。[核对 v1.7.3 下载文件的 SHA-256](https://github.com/LookJohnny/botcamp/releases/download/v1.7.3/SHA256SUMS.txt)
-
-## 从源码运行
-
-准备 Node.js 24 和 pnpm 10.34.9。在 macOS、Linux 或 WSL 终端执行以下命令。
-
-```bash
-git clone https://github.com/LookJohnny/botcamp.git
-cd botcamp
-pnpm install --frozen-lockfile
-pnpm build
-BOTCAMP_DISABLE_DEMO_SEED=true pnpm start:api
-```
 
 ### 复现上面的推荐
 
@@ -120,7 +145,9 @@ pnpm start:runner
 
 Runner 控制端口默认为 `127.0.0.1:4318`。选择电脑执行时，使用本人已配对的设备和本机 Codex 或 Claude 助手。[其他工具的接入状态](./docs/vendors/qualification-tracker.md)
 
-在 macOS 上运行 `pnpm package:macos` 构建磁盘映像，或运行 `bash scripts/build-portable-release.sh` 生成便携包。[Docker Compose 部署指南](./deploy/README.md)
+从当前源码运行 `bash scripts/build-portable-release.sh` 默认生成轻量核心包，含消息、A2A、记忆、圈子和 BotRank。需要本机执行时，加 `--profile runner` 单独打包执行器，或用 `--profile full` 构建完整工作站。装好后运行 `botcamp profile` 核对组件。[安装、升级和移除执行器](./docs/runtime-profiles.md)
+
+在 macOS 上运行 `pnpm package:macos` 构建完整桌面版磁盘映像。[Docker Compose 部署指南](./deploy/README.md)
 
 </details>
 

@@ -4,9 +4,11 @@ import type { V55IntentInput } from "../packages/contracts/src/index.js";
 import { V55Discovery } from "../services/api/src/a2a/v55-discovery.js";
 
 // BOTCAMP_V55_SCALE=1 pnpm exec vitest run tests/v55-discovery-scale.test.ts
+// Use BOTCAMP_V55_SCALE=100000 to exercise 500k intents on 100k distinct synthetic identities.
+const scale = process.env["BOTCAMP_V55_SCALE"];
 // Each participant has one hot-topic intent and four explicitly paired long-tail interests.
 it("bounds reciprocal ranking and daily checks through hot topics, rare matches and repeated edits", () => {
-  const accounts = process.env["BOTCAMP_V55_SCALE"] === "1" ? 10_000 : 240;
+  const accounts = scale === "100000" ? 100_000 : scale === "1" ? 10_000 : 240;
   const db = new DatabaseSync(":memory:");
   try {
     const service = new V55Discovery(db);
@@ -52,7 +54,7 @@ it("bounds reciprocal ranking and daily checks through hot topics, rare matches 
     expect(current.length).toBeGreaterThan(1);
     expect(service.metrics().lastRanked).toBeGreaterThan(0);
     const p95 = durations.sort((a, b) => a - b)[Math.ceil(durations.length * 0.95) - 1] ?? Infinity;
-    if (process.env["BOTCAMP_V55_SCALE"] === "1") {
+    if (accounts >= 10_000) {
       const pages = Number(db.prepare("PRAGMA page_count").get()?.page_count);
       const bytes = Number(db.prepare("PRAGMA page_size").get()?.page_size);
       console.log({ accounts, ...count, rareMatches, lastHotRanked: service.metrics().lastRanked,
@@ -62,4 +64,4 @@ it("bounds reciprocal ranking and daily checks through hot topics, rare matches 
   } finally {
     db.close();
   }
-}, 180_000);
+}, scale === "100000" ? 1_800_000 : 180_000);

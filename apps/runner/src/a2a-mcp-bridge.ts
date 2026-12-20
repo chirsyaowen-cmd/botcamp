@@ -3,9 +3,11 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { redactSensitiveDiagnostics } from "@botcamp/agent-adapter";
 import {
-  importMemory, reviewMemory, personalPrompt, parsePersonalSummary, collaborationEndpoint,
+  introductionCommand, isRecommendationFeedbackTurn, preferencePlan, importMemory, reconcileMemory, syncSources, syncModes, reviewMemory, personalPrompt, parsePersonalSummary, collaborationEndpoint, draftComparisonEndpoint, draftComparisonResult, scheduleRunEndpoint, isForwardArtifact, isConfirmedPost, type ConfirmedPostInput,
   isSyncWriteKey, previewMemorySupplement, previewMemorySync, syncInboxReceipt, syncInboxRequest, syncTemplate,
   personalKinds, memorySyncStatementLimit, memorySyncPacketLimit, memorySyncItemLimit,
+  matchesCollaborationRecord, contactAnswer, type PreferenceResult, isMessageSelection, readSelectedMessage,
+  assistantRequestEndpoint, assistantRequestStatus,
   collaborationMcpStatus, regionProjectStatus, type RegionHome, type RegionAction,
 } from "@botcamp/contracts";
 import type {
@@ -14,6 +16,14 @@ import type {
   CircleHubAction,
   CircleHubView,
   CollaborationMcpScope,
+  DelegatedPrivacyAction,
+  DelegatedCollaborationRecord,
+  DelegatedRecordSelection,
+  ReconnectStatus,
+  ForwardArtifactInput,
+  DelegatedTimelineAction,
+  DelegatedVisitorQuestions,
+  VisitorQuestionPage,
   ReverseMcpToolCallInput,
   ReverseMcpToolCallResult,
   ReverseMcpToolName,
@@ -173,13 +183,13 @@ const collaborationTools: readonly ReverseMcpToolDescriptor[] =
   ]);
 
 const MAX_BRIDGE_BODY_BYTES = 512 * 1024;
-const syncSource = {type:"string", enum:["chatgpt", "doubao"]};
+const syncSource = {type:"string", enum:syncSources};
 const syncPacket = {type:"string", minLength:1, maxLength:memorySyncPacketLimit, description:"botcamp.sync v1 JSON string with selected changes only."};
 const syncStatement = {type:"string", minLength:1, maxLength:memorySyncStatementLimit};
 const personalTools: readonly ReverseMcpToolDescriptor[] = Object.freeze([
-  {name:"personal.sync_prompt", description:"Get a ChatGPT or Doubao memory draft template. Does not schedule a task.",
+  {name:"personal.sync_prompt", description:"Get a memory draft template for the selected assistant. Does not schedule a task.",
     inputSchema:{type:"object",additionalProperties:false,required:["source"],
-      properties:{source:syncSource,mode:{type:"string",enum:["once","halfday","scheduled"]}}}},
+      properties:{source:syncSource,mode:{type:"string",enum:syncModes}}}},
   {name:"personal.sync_preview", description:"Check supplied changes locally. Compare against one independent original per retained change. Does not submit or approve.",
     inputSchema:{type:"object",additionalProperties:false,required:["packet"],
       properties:{packet:syncPacket,originals:{type:"array",maxItems:memorySyncItemLimit,items:{type:"string",maxLength:8000}}}}},
@@ -194,12 +204,49 @@ const personalTools: readonly ReverseMcpToolDescriptor[] = Object.freeze([
   {name:"personal.parse",description:"Locally preview assistant-supplied text for human review. Cannot save, share or publish.",
     inputSchema:{type:"object",additionalProperties:false,required:["text"],
       properties:{text:{type:"string",maxLength:40000},source:{type:"string",maxLength:40}}}},
-  {name:"personal.import",description:"Preview only the supplied chat excerpt locally. Set recent to limit to user messages dated in the last 12 hours. Supply UTF-8 text, never a file path. Does not read, save or disclose profile records.",
+  {name:"personal.import",description:"Preview supplied text locally. Optionally compare a summary to user statements, excluding supplied known statements. Set recent for the last 12 hours. Supply UTF-8 text, never a file path. No archive access.",
     inputSchema:{type:"object",additionalProperties:false,required:["text"],
-      properties:{text:{type:"string",maxLength:MAX_BRIDGE_BODY_BYTES},source:{type:"string",minLength:1,maxLength:40},recent:{type:"boolean"}}}},
+      properties:{text:{type:"string",maxLength:MAX_BRIDGE_BODY_BYTES},source:{type:"string",minLength:1,maxLength:40},recent:{type:"boolean"},
+        summary:{type:"string",maxLength:40000},known:{type:"array",maxItems:300,items:{type:"string",maxLength:800}}}}},
   {name:"personal.review",description:"Compare a draft to an optional supplied excerpt locally. Returns evidence and questions for the owner. Never grants consent.",
     inputSchema:{type:"object",additionalProperties:false,required:["draft"],
       properties:{draft:{type:"string",maxLength:800},original:{type:"string",maxLength:8000}}}},
+  {name:"personal.post_drafts",description:"Check or prepare private drafts from approved work summaries. Returns the pending count only.",
+    inputSchema:{type:"object",additionalProperties:false,properties:{}}},
+  {name:"personal.forward_receipt",description:"Check the receipt of one owner-sent delivery. Cannot send, confirm or read the artifact.",
+    inputSchema:{type:"object",additionalProperties:false,properties:{}}},
+  {name:"personal.publish_confirmed",description:"Submit the single square post already approved by the owner. Cannot select or change content.",
+    inputSchema:{type:"object",additionalProperties:false,properties:{}}},
+  {name:"personal.compare_drafts",description:"Read and compare only the two draft versions selected by the owner.",
+    inputSchema:{type:"object",additionalProperties:false,properties:{}}},
+  {name:"personal.specialist_turn",description:"Submit the exact writing request authorized by the owner. Returns only a receipt.",
+    inputSchema:{type:"object",additionalProperties:false,properties:{}}},
+  {name:"personal.read_message",description:"Read one owner-selected group text or private opportunity notice at its current permissions. No sending or history listing.",
+    inputSchema:{type:"object",additionalProperties:false,properties:{}}},
+  {name:"personal.assistant_status",description:"Check the status of one owner-selected assistant request. Cannot connect an assistant, approve access, or read the question or result.",
+    inputSchema:{type:"object",additionalProperties:false,properties:{}}},
+  {name:"personal.schedule_run",description:"Read the one scheduled result selected by the owner. Cannot schedule or send anything.",
+    inputSchema:{type:"object",additionalProperties:false,properties:{}}},
+  {name:"personal.recommendation_feedback",description:"Read the owner's recommendation rules or apply one exact change delegated by the owner. A change returns only its own receipt.",
+    inputSchema:{type:"object",additionalProperties:false,properties:{}}},
+  {name:"personal.prechat",description:"Read the shared conversation for the selected match without private guidance or approval requests.",
+    inputSchema:{type:"object",additionalProperties:false,properties:{}}},
+  {name:"personal.file_preview",description:"Preview the selected share with the current recipient's permission. Cannot download or approve access.",
+    inputSchema:{type:"object",additionalProperties:false,properties:{}}},
+  {name:"personal.share_public_work",description:"Send the selected public portfolio revision to one prechat participant. Never shares private files.",
+    inputSchema:{type:"object",additionalProperties:false,properties:{}}},
+  {name:"personal.main_turn",description:"Submit or recheck the exact private request delegated by the owner.",
+    inputSchema:{type:"object",additionalProperties:false,properties:{}}},
+  {name:"personal.timeline",description:"Read the one task or apply the one message classification selected by the owner.",
+    inputSchema:{type:"object",additionalProperties:false,properties:{}}},
+  {name:"personal.visitor_questions",description:"Read one delegated question thread. Cannot list conversations or send messages.",
+    inputSchema:{type:"object",additionalProperties:false,properties:{offset:{type:"integer",minimum:0}}}},
+  {name:"personal.direct_status",description:"Check one selected incoming invitation. Only the recipient may reply or decline.",
+    inputSchema:{type:"object",additionalProperties:false,properties:{}}},
+  {name:"personal.collaboration_records",description:"Read one selected collaboration, search or private match reminder for the current main assistant.",
+    inputSchema:{type:"object",additionalProperties:false,properties:{}}},
+  {name:"personal.report_status",description:"Read the outcome of the one report selected by the owner.",
+    inputSchema:{type:"object",additionalProperties:false,properties:{}}},
   {name:"personal.pending",description:"Get only the owner's pending project count.",
     inputSchema:{type:"object",additionalProperties:false,properties:{}}},
 ]);
@@ -215,13 +262,22 @@ const circleTools: readonly ReverseMcpToolDescriptor[] = Object.freeze([
 const rankTools: readonly ReverseMcpToolDescriptor[] = [
   {name:"botrank.list",description:"Read shared recommendation cards for a delegated audience.",
     inputSchema:{type:"object",additionalProperties:false,properties:{circleId:{type:"string"},intentId:{type:"string"}}}},
+  {name:"botrank.evidence",description:"Read the reasons and unresolved conditions for one owner-selected match. Supply a returned sourceId to check its current source. Cannot send messages or confirm terms.",
+    inputSchema:{type:"object",additionalProperties:false,properties:{sourceId:{type:"string",minLength:1}}}},
   {name:"botrank.preview",description:"Extract an intent locally for review, without publishing.",
     inputSchema:{type:"object",required:["text"],additionalProperties:false,properties:{circleId:{type:"string"},text:{type:"string",maxLength:4000}}}},
   {name:"botrank.feedback",description:"Record an assistant assessment separately from human feedback.",
     inputSchema:{type:"object",required:["feedback","recommendationId"],additionalProperties:false,
       properties:{circleId:{type:"string"},recommendationId:{type:"string"},feedback:{enum:["useful","viewed","mismatch"]}}}},
   {name:"botrank.ask",description:"Relay missing condition names only when the owner has authorized clarification.",
-    inputSchema:{type:"object",required:["matchId"],additionalProperties:false,properties:{circleId:{type:"string"},matchId:{type:"string"}}}},
+    inputSchema:{type:"object",required:["matchId"],additionalProperties:false,properties:{circleId:{type:"string"},matchId:{type:"string"},
+      contactToken:{type:"string",description:"Current contact token from the recommendation card, required after a pause."}}}},
+  {name:"botrank.introductions",description:"Relay private introduction prompts or progress one authorized match. Cannot set permissions or answer for the owner.",
+    inputSchema:{type:"object",required:["op"],additionalProperties:false,properties:{op:{enum:["list","advance"]},intentId:{type:"string",minLength:1}}}},
+  {name:"botrank.prechat_status",description:"Read progress and handoff status for an explicitly delegated member match. No messages or private instructions.",
+    inputSchema:{type:"object",required:["matchId"],additionalProperties:false,properties:{matchId:{type:"string",minLength:1}}}},
+  {name:"botrank.search_status",description:"Read the status and deadline of one delegated search. Only the owner may change the deadline, end a search or start another.",
+    inputSchema:{type:"object",required:["intentId"],additionalProperties:false,properties:{intentId:{type:"string",minLength:1,maxLength:128}}}},
   {name:"botrank.negotiate",description:"View negotiation or send one pre-approved tentative alternative.",
     inputSchema:{type:"object",required:["matchId","op"],additionalProperties:false,properties:{circleId:{type:"string"},matchId:{type:"string"},op:{enum:["view","delegate"]},version:{type:"integer"}}}},
   {name:"botrank.arrange",description:"Propose participants from current matches without reserving resources.",
@@ -801,6 +857,44 @@ export type LocalReverseMcpBridgeOptions = BridgeOptions & (
   | { readonly reverseMcpToken?: never; readonly collaboration: CollaborationMcpScope & { readonly sessionToken: string } }
 );
 
+function recordSelection(selection?: DelegatedRecordSelection): DelegatedRecordSelection | undefined {
+  if (!selection || typeof selection.main_id !== "string" || !selection.main_id.trim() ||
+      Object.keys(selection).length !== 2) return;
+  const {main_id} = selection;
+  if ("match_id" in selection && typeof selection.match_id === "string" && /^brm_[\w-]{1,124}$/u.test(selection.match_id)) {
+    return {main_id, match_id: selection.match_id};
+  }
+  if ("id" in selection && typeof selection.id === "string" && selection.id.trim()) {
+    return {main_id, id: selection.id};
+  }
+  if ("query" in selection && typeof selection.query === "string" && selection.query.normalize("NFKC").trim()) {
+    return {main_id, query: selection.query};
+  }
+}
+
+function questionSelection(grant?: DelegatedVisitorQuestions): DelegatedVisitorQuestions | undefined {
+  if (!grant || typeof grant.id !== "string" || !grant.id.trim() ||
+      typeof grant.main_id !== "string" || !grant.main_id.trim() || Object.keys(grant).length !== 2) return;
+  return {id:grant.id, main_id:grant.main_id};
+}
+
+// A response for another thread, a full mailbox or private gateway metadata
+// must never reach a delegated reader, even if an old gateway ignores the id.
+function questionPage(result: VisitorQuestionPage, selectedId: string) {
+  if (!result?.thread || result.thread.id !== selectedId)
+    throw new ReverseMcpError("Conversation unavailable.", 403, "FORBIDDEN_RESOURCE_DOMAIN");
+  const {id, owner_id, owner_name, visitor_id, visitor_name, agent_id, agent_name, work_id, work_title} = result.thread;
+  const thread = {id, owner_id, owner_name, visitor_id, visitor_name, agent_id, agent_name,
+    ...(result.thread.visitor_handle !== undefined ? {visitor_handle:result.thread.visitor_handle} : {}),
+    ...(work_id !== undefined ? {work_id, work_title} : {})};
+  const {total, turns} = result;
+  if (Object.values(thread).some(field => typeof field !== "string") ||
+      !Number.isSafeInteger(total) || total < 0 || !Array.isArray(turns) ||
+      turns.some(t => !Number.isSafeInteger(t?.seq) || typeof t?.question !== "string" || typeof t?.answer !== "string"))
+    throw new ReverseMcpError("Invalid conversation response.", 502, "INVALID_UPSTREAM_RESPONSE");
+  return {thread, total, turns:turns.map(({seq,question,answer}) => ({seq,question,answer}))};
+}
+
 /** V55 never receives a task JWS. The local Agent only gets a per-bridge secret. */
 class CollaborationTools {
   readonly #scope: CollaborationMcpScope;
@@ -810,12 +904,49 @@ class CollaborationTools {
   readonly #timeout: number;
 
   constructor(options: BridgeOptions, scope: CollaborationMcpScope, token: string) {
+    const feedback = structuredClone(scope.personal?.recommendationFeedback);
+    const reportId = scope.personal?.reportStatus?.report_id;
+    const selection = recordSelection(scope.personal?.collaborationRecords);
+    const posts=scope.personal?.postDrafts;
+    const receipt = scope.personal?.forwardReceipt;
+    const questions = questionSelection(scope.personal?.visitorQuestions);
+    const invitation = scope.personal?.directInvitation?.thread_id;
     this.#scope = {
       projectIds: [...scope.projectIds],
-      personal: {drafts:scope.personal?.drafts===true,pendingCount:scope.personal?.pendingCount===true,
+      personal: {
+        ...(feedback && ["feedbackList", "feedbackSet", "feedbackRestore"].includes(feedback.kind)
+          ? {recommendationFeedback: feedback} : {}),
+        ...(posts && (posts.kind==="collect" || posts.kind==="status") && typeof posts.main_id==="string" &&
+          posts.main_id.trim() && Object.keys(posts).length===2 ? {postDrafts:{kind:posts.kind,main_id:posts.main_id}} : {}),
+        ...(receipt && typeof receipt.main_id === "string" && receipt.main_id && isForwardArtifact(receipt.delivery)
+          ? {forwardReceipt: {main_id: receipt.main_id, delivery: structuredClone(receipt.delivery)}} : {}),
+        ...(isConfirmedPost(scope.personal?.confirmedPost) ? {confirmedPost: structuredClone(scope.personal.confirmedPost)} : {}),
+        ...(scope.personal?.compareDrafts ? {compareDrafts: {...scope.personal.compareDrafts}} : {}),
+        ...(scope.personal?.specialistTurn ? {specialistTurn: {...scope.personal.specialistTurn}} : {}),
+        ...(isMessageSelection(scope.personal?.selectedMessage)
+          ? {selectedMessage: {...scope.personal.selectedMessage}} : {}),
+        ...(scope.personal?.assistantRequest && assistantRequestEndpoint(scope.personal.assistantRequest)
+          ? {assistantRequest: {...scope.personal.assistantRequest}} : {}),
+        ...(scope.personal?.scheduleRun && scheduleRunEndpoint(scope.personal.scheduleRun)
+          ? {scheduleRun: {...scope.personal.scheduleRun}} : {}),
+        ...(scope.personal?.prechat ? {prechat: {...scope.personal.prechat}} : {}),
+        ...(scope.personal?.filePreview ? {filePreview: {...scope.personal.filePreview}} : {}),
+        ...(scope.personal?.publicWork ? {publicWork: {...scope.personal.publicWork}} : {}),
+        ...(scope.personal?.mainTurn ? {mainTurn: structuredClone(scope.personal.mainTurn)} : {}),
+        ...(scope.personal?.timeline ? {timeline: {...scope.personal.timeline}} : {}),
+        ...(typeof reportId === "string" && /^rpt_[a-z0-9_-]+$/i.test(reportId) ? {reportStatus:{report_id:reportId}} : {}),
+        ...(typeof invitation === "string" && invitation && invitation.trim() === invitation
+          ? {directInvitation: {thread_id: invitation}} : {}),
+        ...(selection ? {collaborationRecords: selection} : {}),
+        ...(questions ? {visitorQuestions: questions} : {}),
+        drafts:scope.personal?.drafts===true,pendingCount:scope.personal?.pendingCount===true,
         ...(isSyncWriteKey(scope.personal?.syncWriteKey) ? {syncWriteKey:scope.personal.syncWriteKey} : {})},
       ...(scope.botrank?{botrank:{
+        ...(scope.botrank.evidence ? {evidence:{...scope.botrank.evidence}} : {}),
         members:scope.botrank.members===true,circleIds:[...(scope.botrank.circleIds??[])],
+        prechatMatchIds:[...(scope.botrank.prechatMatchIds??[])],
+        searchIntentIds:Array.isArray(scope.botrank.searchIntentIds)?[...scope.botrank.searchIntentIds]:[],
+        introductions:scope.botrank.introductions===true,
         feedback:scope.botrank.feedback===true,clarify:scope.botrank.clarify===true,counteroffer:scope.botrank.counteroffer===true,
       }}:{}),
       ...(scope.regional ? {regional: {
@@ -833,8 +964,11 @@ class CollaborationTools {
   }
 
   // Resolve the session on every request. Never forward caller-supplied action objects.
-  async #request(path: string, message?: {kind:"status"} | Extract<V55Action, { kind: "message" }> | RegionAction | RankAction |
-    Extract<CircleHubAction, { kind: "view" | "suggest" }>) {
+  async #request(path: string, message?: {action:"delegated";id:string;client_id:string;text:string} | ConfirmedPostInput | NonNullable<CollaborationMcpScope["personal"]>["postDrafts"] | {kind:"status"} | NonNullable<CollaborationMcpScope["personal"]>["mainTurn"] | Extract<V55Action, { kind: "message" }> | RegionAction | RankAction |
+    (ForwardArtifactInput & {main_id:string}) |
+    {action:"direct_status";thread_id:string} |
+    DelegatedPrivacyAction | DelegatedTimelineAction | DelegatedRecordSelection |
+    (DelegatedVisitorQuestions & {action:"read"; offset:number}) | Extract<CircleHubAction, { kind: "view" | "suggest" }>) {
     let response: Response;
     let result: unknown;
     try {
@@ -846,8 +980,18 @@ class CollaborationTools {
       });
       result = await response.json();
     } catch {
+      if (path === "/v1/platform/visitor-questions/assistant")
+        throw new ReverseMcpError("Unable to read this conversation.", 502, "NETWORK_ERROR");
+      if (path === "/v1/platform/im/inbox")
+        throw new ReverseMcpError("Unable to read invitation status. Retry the read.", 502, "NETWORK_ERROR");
+      if (path === "/v1/platform/collaboration-records/assistant")
+        throw new ReverseMcpError("Unable to read collaboration records.", 502, "NETWORK_ERROR");
+      if (message && "kind" in message && message.kind === "evidence")
+        throw new ReverseMcpError("Unable to read this recommendation. Retry the read.", 502, "NETWORK_ERROR");
       throw new ReverseMcpError(
-        message ? "Check project status before resending." : "Unable to read the collaboration API.",
+        message && "kind" in message && (message.kind === "feedbackSet" || message.kind === "feedbackRestore")
+          ? "Check recommendation rules and retry with the same requestId."
+          : message ? "Check project status before resending." : "Unable to read the collaboration API.",
         502, message ? "OUTCOME_UNKNOWN_RECONCILE_REQUIRED" : "NETWORK_ERROR",
       );
     }
@@ -864,11 +1008,35 @@ class CollaborationTools {
       tool.name === "collaboration.status" || this.#scope.allowPropose);
     if (this.#scope.circleIds?.length) tools.push(...circleTools);
     const personal = this.#scope.personal;
-    tools.push(...personalTools.filter(t => t.name === "personal.pending" ? personal?.pendingCount :
+    tools.push(...personalTools.filter(t => t.name === "personal.main_turn" ? !!personal?.mainTurn :
+      t.name === "personal.timeline" ? !!personal?.timeline :
+      t.name === "personal.visitor_questions" ? !!personal?.visitorQuestions :
+      t.name === "personal.direct_status" ? !!personal?.directInvitation :
+      t.name === "personal.collaboration_records" ? !!personal?.collaborationRecords :
+      t.name === "personal.recommendation_feedback" ? !!personal?.recommendationFeedback :
+      t.name === "personal.specialist_turn" ? !!personal?.specialistTurn :
+      t.name === "personal.post_drafts" ? !!personal?.postDrafts :
+      t.name === "personal.forward_receipt" ? !!personal?.forwardReceipt :
+      t.name === "personal.publish_confirmed" ? !!personal?.confirmedPost :
+      t.name === "personal.read_message" ? !!personal?.selectedMessage :
+      t.name === "personal.assistant_status" ? !!personal?.assistantRequest :
+      t.name === "personal.schedule_run" ? !!personal?.scheduleRun :
+      t.name === "personal.prechat" ? !!personal?.prechat :
+      t.name === "personal.file_preview" ? !!personal?.filePreview :
+      t.name === "personal.share_public_work" ? !!personal?.publicWork :
+      t.name === "personal.compare_drafts" ? !!personal?.compareDrafts :
+      t.name === "personal.report_status" ? !!personal?.reportStatus :
+      t.name === "personal.pending" ? personal?.pendingCount :
       t.name === "personal.sync" ? !!personal?.syncWriteKey : personal?.drafts));
     const rank=this.#scope.botrank;
-    if(rank?.members||rank?.circleIds?.length)tools.push(...rankTools.filter(t=>
-      t.name==="botrank.feedback"?rank.feedback:t.name==="botrank.ask"?rank.clarify:true));
+    if (rank) tools.push(...rankTools.filter(t => {
+      if (t.name === "botrank.search_status") return !!rank.searchIntentIds?.length;
+      if (t.name === "botrank.evidence") return !!rank.evidence;
+      if (t.name === "botrank.prechat_status") return rank.members && rank.prechatMatchIds?.length;
+      if (t.name === "botrank.introductions") return rank.members && rank.introductions;
+      if (!rank.members && !rank.circleIds?.length) return false;
+      return t.name==="botrank.feedback"?rank.feedback:t.name==="botrank.ask"?rank.clarify:true;
+    }));
     const regional = this.#scope.regional;
     if (!regional) return tools;
     await this.#request("/v1/platform/region");
@@ -938,6 +1106,31 @@ class CollaborationTools {
     checkCollaborationArguments(input);
     const {tool_name,arguments:args}=input;
     const scope=this.#scope.botrank;
+    if(tool_name==="botrank.search_status"){
+      const id=args.intentId;
+      if(typeof id!=="string" || !id || id!==id.trim() || !scope?.searchIntentIds?.includes(id))
+        throw new ReverseMcpError("Search outside the delegation.",403,"FORBIDDEN_RESOURCE_DOMAIN");
+      const result=await this.#request("/v1/platform/botrank/assistant",{kind:"search",op:"status",intentId:id}) as RankView;
+      if(result.circleId!==undefined || result.searchStatus?.intentId!==id)throw humanOnly();
+      const {intentId,revision,status,longTerm,expiresAt,endReason}=result.searchStatus;
+      return {ok:true,tool_name,trace_id:"trc_"+randomUUID(),
+        data:{searchStatus:{intentId,revision,status,longTerm,expiresAt,endReason}}};
+    }
+    if (tool_name === "botrank.evidence") {
+      const selection = scope?.evidence;
+      const {sourceId} = args;
+      if (!selection || (sourceId !== undefined && (typeof sourceId !== "string" || !sourceId.trim()))) throw humanOnly();
+      // Only the host can choose the viewer's match. Never forward arbitrary action fields.
+      const {matchId, recommendationId, circleId} = selection;
+      const result = await this.#request("/v1/platform/botrank/assistant", {
+        kind:"evidence", matchId,
+        ...(recommendationId !== undefined ? {recommendationId} : {}),
+        ...(circleId !== undefined ? {circleId} : {}),
+        ...(sourceId !== undefined ? {sourceId} : {}),
+      }) as RankView;
+      if (result.circleId !== circleId || !result.evidence) throw humanOnly();
+      return {ok:true, tool_name, trace_id:"trc_"+randomUUID(), data:{...result}};
+    }
     const circle=args.circleId;
     if(!scope || (circle===undefined ? !scope.members : typeof circle!=="string" || !circle.trim() || !scope.circleIds?.includes(circle)))
       throw new ReverseMcpError("Audience not delegated.",403,"FORBIDDEN_RESOURCE_DOMAIN");
@@ -949,8 +1142,17 @@ class CollaborationTools {
     }else if(tool_name==="botrank.feedback" && scope.feedback && typeof args.recommendationId==="string" &&
       (args.feedback==="viewed" || args.feedback==="mismatch" || args.feedback==="useful")){
       action={kind:"feedback",feedback:args.feedback,recommendationId:args.recommendationId};
-    }else if(tool_name==="botrank.ask" && scope.clarify && typeof args.matchId==="string"){
-      action={kind:"ask",matchId:args.matchId,confirmed:true};
+    }else if(tool_name==="botrank.ask" && scope.clarify && typeof args.matchId==="string" &&
+      (args.contactToken===undefined || typeof args.contactToken==="string")){
+      action={kind:"ask",matchId:args.matchId,confirmed:true,
+        ...(args.contactToken!==undefined?{contactToken:args.contactToken}:{})};
+    }else if(tool_name==="botrank.introductions" && scope.members && scope.introductions &&
+      (args.op==="list" || args.op==="advance") &&
+      (args.intentId===undefined || (typeof args.intentId==="string" && args.intentId.trim()))){
+      action={kind:"introductions",op:args.op,...(args.intentId?{intentId:args.intentId}:{})};
+    }else if(tool_name==="botrank.prechat_status" && scope.members && typeof args.matchId==="string" &&
+      scope.prechatMatchIds?.includes(args.matchId)){
+      action={kind:"prechat",op:"status",matchId:args.matchId};
     }else if(tool_name==="botrank.negotiate" && typeof args.matchId==="string" && args.op==="view"){
       action={kind:"negotiate",matchId:args.matchId,action:{op:"view"}};
     }else if(tool_name==="botrank.negotiate" && scope.counteroffer && typeof args.matchId==="string" &&
@@ -963,6 +1165,21 @@ class CollaborationTools {
     }else throw humanOnly();
     const result=await this.#request("/v1/platform/botrank/assistant",{...action,...(typeof circle==="string"?{circleId:circle}:{})}) as RankView;
     if(result.circleId!==circle)throw humanOnly();
+    if(action.kind==="prechat"){
+      const status=result.prechatStatus;
+      if(!status || status.matchId!==action.matchId)throw humanOnly();
+      const {matchId,version,state,mineHuman,peerHuman,rounds,expiresAt}=status;
+      return {ok:true,tool_name,trace_id:"trc_"+randomUUID(),
+        data:{prechatStatus:{matchId,version,state,mineHuman,peerHuman,rounds,expiresAt}}};
+    }
+    if (action.kind==="introductions") {
+      // Only forward the prompts. Never put an owner view, receipt or decision in context.
+      if (!Array.isArray(result.introductionPrompts)) throw humanOnly();
+      const introductionPrompts=result.introductionPrompts.map(({id,peer,reason})=>({
+        id,peer:{id:peer.id,name:peer.name},reason,
+      }));
+      return {ok:true,tool_name,trace_id:"trc_"+randomUUID(),data:{introductionPrompts}};
+    }
     return {ok:true,tool_name,trace_id:"trc_"+randomUUID(),data:{...result}};
   }
 
@@ -998,6 +1215,222 @@ class CollaborationTools {
     if (tool_name.startsWith("personal.")) {
       checkCollaborationArguments(input);
       const done=(data:Record<string,unknown>):ReverseMcpToolCallResult=>({ok:true,tool_name,trace_id:"trc_"+randomUUID(),data});
+      if (tool_name === "personal.prechat" || tool_name === "personal.file_preview" || tool_name === "personal.share_public_work") {
+        const selection = this.#scope.personal;
+        // Rebuild the exact request. Never relay owner-only flags, file bytes or caller-supplied arguments.
+        let action: DelegatedPrivacyAction;
+        if (tool_name === "personal.prechat" && selection?.prechat) {
+          action = {op:"view", matchId:selection.prechat.matchId};
+        } else if (tool_name === "personal.file_preview" && selection?.filePreview) {
+          action = {op:"access", token:selection.filePreview.token};
+        } else if (tool_name === "personal.share_public_work" && selection?.publicWork) {
+          const {matchId, clientId, peerId, workId, revision} = selection.publicWork;
+          action = {op:"share", matchId, clientId, peerId, workId, revision};
+        } else throw humanOnly();
+        return done(await this.#request("/v1/platform/privacy/assistant", action) as Record<string, unknown>);
+      }
+      if (tool_name === "personal.post_drafts") {
+        const selection=this.#scope.personal?.postDrafts;
+        if (!selection || Object.keys(args).length) throw humanOnly();
+        const result=await this.#request("/v1/platform/post-drafts/assistant",selection) as {pending?:number};
+        if (!Number.isSafeInteger(result?.pending) || Number(result.pending)<0)
+          throw new ReverseMcpError("Invalid draft status.",502,"INVALID_UPSTREAM_RESPONSE");
+        return done({pending:result.pending});
+      }
+      if (tool_name === "personal.forward_receipt") {
+        const receipt = this.#scope.personal?.forwardReceipt;
+        if (!receipt) throw humanOnly();
+        const {main_id, delivery} = receipt;
+        const result = await this.#request("/v1/platform/im/forward-artifact/assistant", {...delivery, main_id}) as
+          {message_id?:string; thread_id?:string; deduplicated?:boolean};
+        if (!result || typeof result.message_id !== "string" || result.thread_id !== delivery.thread_id ||
+            result.deduplicated !== true) throw humanOnly();
+        return done({thread_id: result.thread_id, message_id: result.message_id, deduplicated:true});
+      }
+      if (tool_name === "personal.publish_confirmed") {
+        const approved = this.#scope.personal?.confirmedPost;
+        if (!approved) throw humanOnly();
+        return done(await this.#request("/v1/platform/social/posts", approved) as Record<string, unknown>);
+      }
+      if (tool_name === "personal.compare_drafts") {
+        const selection = this.#scope.personal?.compareDrafts;
+        const path = selection && draftComparisonEndpoint(selection);
+        if (!selection || !path) throw humanOnly();
+        const pair = draftComparisonResult(selection, await this.#request(path));
+        if (!pair) throw new ReverseMcpError("Unexpected draft versions.", 502, "INVALID_UPSTREAM_RESPONSE");
+        return done(pair);
+      }
+      if (tool_name === "personal.specialist_turn") {
+        const turn=this.#scope.personal?.specialistTurn;
+        if (!turn || Object.keys(args).length) throw humanOnly();
+        const {id,client_id,text}=turn;
+        return done(await this.#request("/v1/platform/specialists",{action:"delegated",id,client_id,text}) as Record<string,unknown>);
+      }
+      if (tool_name === "personal.read_message") {
+        const selection = this.#scope.personal?.selectedMessage;
+        if (!selection) throw humanOnly();
+        const message = await readSelectedMessage(selection, path => this.#request(path));
+        if (!message) throw new ReverseMcpError("Message unavailable.", 403, "FORBIDDEN_RESOURCE_DOMAIN");
+        return done(message);
+      }
+      if (tool_name === "personal.assistant_status") {
+        const selection = this.#scope.personal?.assistantRequest;
+        const path = selection && assistantRequestEndpoint(selection);
+        if (!selection || !path) throw humanOnly();
+        const result = await this.#request(path) as {requests?: unknown[]};
+        const receipt = Array.isArray(result?.requests) && result.requests.length === 1
+          ? assistantRequestStatus(result.requests[0]) : undefined;
+        if (!receipt || receipt.thread_id !== selection.thread_id || receipt.message_id !== selection.message_id ||
+            receipt.family !== selection.family) {
+          throw new ReverseMcpError("Assistant request unavailable.", 403, "FORBIDDEN_RESOURCE_DOMAIN");
+        }
+        return done({...receipt});
+      }
+      if (tool_name === "personal.schedule_run") {
+        const selection = this.#scope.personal?.scheduleRun;
+        const path = selection && scheduleRunEndpoint(selection);
+        if (!path) throw humanOnly();
+        const history = await this.#request(path) as {items?: Record<string, unknown>[]};
+        // Older servers may ignore the filter. Never pass a history page to the Agent.
+        const run = history.items?.find(row => row.run_id === selection.run_id);
+        if (!run) throw new ReverseMcpError("Scheduled result unavailable.", 404, "NOT_FOUND");
+        return done({schedule_id:selection.schedule_id, run});
+      }
+      if (tool_name === "personal.recommendation_feedback") {
+        const action = this.#scope.personal?.recommendationFeedback;
+        if (!action) throw humanOnly();
+        const view = await this.#request("/v1/platform/botrank", action) as RankView;
+        if (action.kind === "feedbackList" && Array.isArray(view.feedbackRules))
+          return done({feedbackRules:view.feedbackRules});
+        // A single change doesn't grant access to the owner's other rules.
+        if (action.kind !== "feedbackList" && view.feedbackReceipt)
+          return done({feedbackReceipt:view.feedbackReceipt});
+        throw new ReverseMcpError("Check recommendation rules before retrying.", 502, "OUTCOME_UNKNOWN_RECONCILE_REQUIRED");
+      }
+      if (tool_name === "personal.report_status") {
+        const id = this.#scope.personal?.reportStatus?.report_id;
+        if (!id) throw humanOnly();
+        const result = await this.#request("/v1/platform/moderation/reports/" + id) as
+          {report_id:string; status:string; reason:string|null};
+        if (result?.report_id !== id || !["open","dismissed","actioned_removed"].includes(result.status) ||
+            (result.reason !== null && typeof result.reason !== "string")) throw humanOnly();
+        return done({report_id:id, status:result.status, reason:result.reason});
+      }
+      if (tool_name === "personal.visitor_questions") {
+        const grant = this.#scope.personal?.visitorQuestions;
+        if (!grant) throw humanOnly();
+        const {offset = 0} = args;
+        if (typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0)
+          throw new ReverseMcpError("Invalid offset.", 400, "VALIDATION_FAILED");
+        const result = await this.#request("/v1/platform/visitor-questions/assistant", {...grant, action:"read", offset});
+        return done(questionPage(result as VisitorQuestionPage, grant.id));
+      }
+      if (tool_name === "personal.collaboration_records") {
+        const selection = this.#scope.personal?.collaborationRecords;
+        if (!selection) throw humanOnly();
+        const result = await this.#request("/v1/platform/collaboration-records/assistant", selection) as
+          {records?: DelegatedCollaborationRecord[]; reconnect?: ReconnectStatus};
+        if ("match_id" in selection) {
+          const item = result?.reconnect;
+          if (!item || item.match_id !== selection.match_id || typeof item.body !== "string" ||
+              typeof item.intent_id !== "string" || !["queued", "sent"].includes(item.state))
+            throw new ReverseMcpError("Reminder unavailable.", 403, "FORBIDDEN_RESOURCE_DOMAIN");
+          const {match_id, intent_id, body, state} = item;
+          return done({reconnect:{match_id, intent_id, body, state}});
+        }
+        if (!Array.isArray(result?.records))
+          throw new ReverseMcpError("Invalid collaboration response.", 502, "INVALID_UPSTREAM_RESPONSE");
+        // Even a gateway that ignores a filter must not expose other records or private links.
+        const records = result.records.flatMap(({id, partner, title, contribution, partnerWork, date, review}) => {
+          const item: DelegatedCollaborationRecord = {id, partner, title, contribution, partnerWork, date};
+          if (Object.values(item).some(field => typeof field !== "string")) return [];
+          if ("id" in selection) {
+            if (id !== selection.id) return [];
+            if (typeof review === "string") item.review = review;
+          } else if (!matchesCollaborationRecord(item, selection.query)) return [];
+          return [item];
+        });
+        if ("id" in selection && records.length !== 1)
+          throw new ReverseMcpError("Record unavailable.", 403, "FORBIDDEN_RESOURCE_DOMAIN");
+        return done({records});
+      }
+      if (tool_name === "personal.direct_status") {
+        const thread_id = this.#scope.personal?.directInvitation?.thread_id;
+        if (!thread_id) throw humanOnly();
+        const result = await this.#request("/v1/platform/im/inbox", {action:"direct_status", thread_id}) as
+          {thread_id?: string; status?: string};
+        if (result?.thread_id !== thread_id || (result.status !== "pending" && result.status !== "declined"))
+          throw new ReverseMcpError("Invalid invitation response.", 502, "INVALID_UPSTREAM_RESPONSE");
+        return done({thread_id, status:result.status});
+      }
+      if (tool_name === "personal.timeline") {
+        const grant = this.#scope.personal?.timeline;
+        if (!grant) throw humanOnly();
+        const {action, main_id, thread_id} = grant;
+        const path = "/v1/platform/im/main-agent/timeline";
+        if (action === "move") {
+          const result = await this.#request(path, {action, main_id, thread_id, message_id:grant.message_id});
+          return done({ok: (result as {ok?:boolean})?.ok === true});
+        }
+        if (action !== "read" || typeof thread_id !== "string" || !thread_id.trim()) throw humanOnly();
+        const result = await this.#request(path, {action, main_id, thread_id}) as {
+          rooms?: {thread: {thread_id:string}}[];
+        };
+        // Even an older server ignoring the filter must not expose other tasks or classification links.
+        const room = result.rooms?.find(item => item.thread.thread_id === thread_id);
+        if (!room) throw new ReverseMcpError("Task unavailable.", 404, "NOT_FOUND");
+        return done({rooms:[room],moves:{}});
+      }
+      if (tool_name === "personal.main_turn") {
+        const turn = this.#scope.personal?.mainTurn;
+        if (!turn) throw humanOnly();
+        const {main_id, client_message_id, body, task_title, task_thread_id} = turn;
+        // Exact role lookup only. The host pins the question and grants
+        // suggestions separately from the right to send a normal turn.
+        if (turn.allowContactSuggestions === true) {
+          const plan=preferencePlan(body,[]);
+          if (!plan?.recommend || !plan.criteria || isRecommendationFeedbackTurn(body) || introductionCommand(body) ||
+              Object.keys(turn).some(key=>!["main_id","client_message_id","body","allowContactSuggestions"].includes(key)))
+            throw humanOnly();
+          const result=await this.#request("/v1/platform/im/main-agent/turn",{main_id,client_message_id,body}) as
+            {preference?:PreferenceResult};
+          const pref=result?.preference;
+          if (pref?.status!=="answer" || !Array.isArray(pref.suggestions) || pref.suggestions.length>3) throw humanOnly();
+          const suggestions=pref.suggestions.map(({name,handle,evidence})=>{
+            if (typeof name!=="string" || typeof handle!=="string" || !Array.isArray(evidence) ||
+                !evidence.every(e=>typeof e==="string")) throw humanOnly();
+            return {name,handle,evidence};
+          });
+          return done({status:"final",body:contactAnswer(suggestions),suggestions});
+        }
+        // A delegated message cannot authorize changes to private settings.
+        if (turn.post_id === undefined && !task_title && !task_thread_id &&
+            (preferencePlan(body,[]) || introductionCommand(body) || isRecommendationFeedbackTurn(body))) throw humanOnly();
+        const reply = await this.#request("/v1/platform/im/main-agent/turn", {
+          main_id, client_message_id, body,
+          ...(turn.post_id !== undefined ? {post_id: turn.post_id} : {}),
+          ...(task_title !== undefined ? { task_title } : {}),
+          ...(task_thread_id !== undefined ? { task_thread_id } : {}),
+          ...(turn.reply_to_message_id !== undefined ? {reply_to_message_id: turn.reply_to_message_id} : {}),
+          ...(turn.draft_source ? {draft_source: turn.draft_source} : {}),
+          ...(turn.attachments ? {attachments: turn.attachments} : {}),
+          ...(turn.confirm_thread_id !== undefined ? {confirm_thread_id:turn.confirm_thread_id} : {}),
+        });
+        if (reply && typeof reply === "object") {
+          if ("preference" in reply || "recommendationFeedback" in reply) throw humanOnly();
+          if ("assistant_request" in reply) {
+            const receipt = assistantRequestStatus(reply.assistant_request);
+            if (!receipt || !("thread_id" in reply) || !("message_id" in reply) || !("status" in reply) ||
+                receipt.thread_id !== reply.thread_id || receipt.message_id !== reply.message_id ||
+                (reply.status !== "awaiting_approval" && reply.status !== "final")) throw humanOnly();
+            return done({status:reply.status, thread_id:receipt.thread_id, message_id:receipt.message_id, assistant_request:receipt});
+          }
+          if ("candidates" in reply || ("status" in reply && reply.status === "clarify")) {
+            return done({status:"clarify"});
+          }
+        }
+        return done(reply as Record<string, unknown>);
+      }
       if(tool_name==="personal.pending" && this.#scope.personal?.pendingCount){
         const result=await this.#request("/v1/platform/mobile-notify",{kind:"status"}) as {pendingCount:number};
         return done({pendingCount:result.pendingCount});
@@ -1025,6 +1458,7 @@ class CollaborationTools {
           throw new ReverseMcpError("Check the source and supplied excerpt.", 400, "VALIDATION_FAILED");
         }
         try {
+          if ("summary" in args || "known" in args) return done(reconcileMemory({summary:"",...args}));
           return done({ ...importMemory(args.text, source, {recent:args.recent === true}), status: "pending_owner_review" });
         } catch {
           throw new ReverseMcpError("Check the source and supplied excerpt.", 400, "VALIDATION_FAILED");

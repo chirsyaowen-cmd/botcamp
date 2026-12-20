@@ -6,6 +6,7 @@ private final class FakeAlarms: MemoryAlarmCenter {
     var requests = [Bool]()
     var replacements = 0
     var failOn = Set<Int>()
+    var discardOn = Set<Int>()
     var pending = ["other": DateComponents(hour: 10, minute: 2)]
 
     func authorized(request: Bool) async throws -> Bool {
@@ -20,6 +21,7 @@ private final class FakeAlarms: MemoryAlarmCenter {
     func replace(id: String, at time: DateComponents) async throws {
         replacements += 1
         if failOn.contains(replacements) { throw CocoaError(.fileWriteUnknown) }
+        if discardOn.contains(replacements) { return }
         pending[id] = time
     }
 
@@ -74,8 +76,9 @@ struct MemorySyncTests {
                 prompts["\(source.rawValue).\(mode.rawValue)"] = prompt
             }
         }
-        precondition(prompts.count == 6)
+        precondition(prompts.count == 12)
         await checkReminders()
+        await checkReviewWindows()
         FileHandle.standardOutput.write(try JSONEncoder().encode(prompts))
     }
 
@@ -155,5 +158,111 @@ struct MemorySyncTests {
         result = await reopened.apply(.refresh)
         precondition(result == nil && !reopened.enabled)
         alarms.check(nil)
+    }
+
+    @MainActor
+    private static func checkReviewWindows() async {
+        let domain = "org.botcamp.tests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: domain)!
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let alarms = FakeAlarms()
+        let zone = TimeZone(identifier: "America/New_York")!
+        let parser = ISO8601DateFormatter()
+        let start = parser.date(from: "2026-10-31T21:00:00-04:00")!
+        var now = start
+        func reopen() -> MemoryReminderPlan {
+            MemoryReminderPlan(center: alarms, defaults: defaults, clock: { now }, zone: zone)
+        }
+        let plan = reopen()
+        precondition(plan.window(for: .doubao) == nil)
+        // The OS may accept a request that never becomes pending.
+        alarms.discardOn = [2]
+        var result = await plan.apply(.enable)
+        precondition(result == .failed && plan.window(for: .doubao) == nil)
+        alarms.check(nil)
+        result = await plan.apply(.enable)
+        precondition(result == nil && plan.enabled)
+        let count = alarms.replacements
+
+        // A nominal 21:00–09:00 interval can be 13 real hours.
+        now = start.addingTimeInterval(12 * 3600)
+        precondition(!plan.window(for: .chatgpt)!.needsBackfill)
+        now.addTimeInterval(1)
+        precondition(plan.window(for: .chatgpt)!.needsBackfill)
+        now = parser.date(from: "2026-11-01T09:00:00-05:00")!.addingTimeInterval(0.3)
+        let second = reopen()
+        result = await second.apply(.refresh)
+        precondition(result == nil && alarms.replacements == count + 2)
+        alarms.check(MemorySchedule())
+        result = await second.apply(.refresh)
+        precondition(result == nil && alarms.replacements == count + 2)
+        let shown = second.window(for: .doubao)!
+        precondition(shown.needsBackfill && shown.since == start)
+        precondition(shown.through == start.addingTimeInterval(13 * 3600))
+        precondition(shown.recentStart == start.addingTimeInterval(3600))
+
+        // Never claim a future, repeated or unseen interval. Only the selected
+        // source advances, and only through the time shown in the dialog.
+        now = start
+        result = await second.apply(.reviewed(shown))
+        precondition(result == .stale)
+        now = shown.through.addingTimeInterval(10 * 60)
+        result = await second.apply(.reviewed(shown))
+        precondition(result == nil && second.window(for: .doubao)?.since == shown.through)
+        result = await second.apply(.reviewed(shown))
+        precondition(result == .stale)
+        result = await second.apply(.change(MemorySchedule(minutes: 7)))
+        precondition(result == nil)
+        for source in MemorySource.allCases {
+            precondition(reopen().window(for: source)?.since == (source == .doubao ? shown.through : start))
+        }
+
+        // Permission loss while confirming a review clears all local markers.
+        alarms.granted = false
+        result = await second.apply(.reviewed(second.window(for: .claude)!))
+        precondition(result == .denied && !reopen().enabled)
+        precondition(defaults.dictionary(forKey: "memory.halfday.reviewed") == nil)
+        alarms.check(nil)
+        alarms.granted = true
+        now = parser.date(from: "2027-03-13T21:00:00-05:00")!
+        result = await second.apply(.enable)
+        precondition(result == nil && second.window(for: .doubao)?.since == now)
+        now = parser.date(from: "2027-03-14T09:00:00-04:00")!
+        result = await second.apply(.refresh)
+        precondition(result == nil && !second.window(for: .chatgpt)!.needsBackfill)
+        result = await second.apply(.disable)
+        precondition(result == nil && defaults.dictionary(forKey: "memory.halfday.reviewed") == nil)
+
+        // Legacy installations have only the enabled flag and wall clock.
+        defaults.set(true, forKey: "memory.halfday.enabled")
+        let legacy = reopen()
+        result = await legacy.apply(.refresh)
+        precondition(result == nil && legacy.window(for: .codex)?.since == now)
+        alarms.check(MemorySchedule(minutes: 7))
+
+        // A move across time zones (without a DST boundary) must not shift
+        // progress, duplicate reminders or alter the intended local hour.
+        let beforeTravel = alarms.replacements
+        let travel = MemoryReminderPlan(center: alarms, defaults: defaults, clock: { now },
+                                        zone: TimeZone(identifier: "Asia/Tokyo")!)
+        result = await travel.apply(.refresh)
+        precondition(result == nil && alarms.replacements == beforeTravel + 2)
+        precondition(travel.window(for: .codex)?.since == now)
+        alarms.check(MemorySchedule(minutes: 7))
+        for i in 0..<720 {
+            now.addTimeInterval(60)
+            let target = MemorySchedule(minutes: i)
+            result = await travel.apply(.change(target))
+            precondition(result == nil && travel.schedule == target)
+            let writes = alarms.replacements
+            result = await travel.apply(.refresh)
+            precondition(result == nil && alarms.replacements == writes)
+            alarms.check(target)
+        }
+        let previous = travel.window(for: .codex)
+        alarms.discardOn = [alarms.replacements + 2]
+        result = await travel.apply(.change(MemorySchedule()))
+        precondition(result == .restored && travel.window(for: .codex) == previous)
+        alarms.check(MemorySchedule(minutes: 719))
     }
 }

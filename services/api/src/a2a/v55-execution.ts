@@ -1,9 +1,10 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { redactSensitiveDiagnostics } from "@botcamp/agent-adapter";
 import { API_ERROR_CODES, BotCampApiError, type V55Provider } from "@botcamp/contracts";
 import type { PlatformStore, RunnerBotJobView } from "../platform-store.js";
-import { isPostgres, prepareHotRead } from "../storage/postgres.js";
+import { PrivateTurnRelay, type TurnRequest, type TurnReply } from "../storage/private-turn-relay.js";
+import { isPostgres, pgNative, prepareHotRead } from "../storage/postgres.js";
 
 interface Target {
   readonly ownerActorId: string;
@@ -85,9 +86,15 @@ export class V55Execution {
   private readonly store: PlatformStore;
   private readonly lastPoll = new Map<string, number>();
 
+  private readonly relay?: PrivateTurnRelay;
+  readonly privatePrefix: string;
+
   constructor(store: PlatformStore) {
     this.store = store;
     this.db = store.getDatabaseHandle();
+    if (isPostgres(this.db)) this.relay = new PrivateTurnRelay(this.db,
+      work => store.runAtomicTransaction(work), request => this.runControl(request));
+    this.privatePrefix = "private-turn:" + (this.relay?.address ?? randomUUID()) + ":";
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS v55_execution_jobs (
         job_id TEXT PRIMARY KEY REFERENCES runner_bot_jobs(job_id) ON DELETE CASCADE,
@@ -203,7 +210,8 @@ export class V55Execution {
         botHandle: bot.handle,
         oarRuntimeFamily: bot.oar_runtime_family,
         permissionProfile: "read_only_probe",
-        prompt: input.prompt,
+        // The live caller is the only source of private instructions.
+        prompt: input.executionKey.startsWith("private-turn:") ? "" : input.prompt,
       });
       this.db.prepare(`INSERT INTO v55_execution_jobs
         (job_id, execution_key, fingerprint, expires_at, provider, peer_owner_id, peer_bot_id, peer_device_id)
@@ -215,6 +223,141 @@ export class V55Execution {
     });
   }
 
+  // A private turn is valid only while the caller still holds the live
+  // authorization. A process restart therefore invalidates even queued work.
+  private readonly privateTurns = new Map<string, {allowed: () => boolean; prompt: string; output: string | null}>();
+
+  enqueuePrivateTurn(input: Target & {prompt: string; expiresAt: string}, allowed: () => boolean) {
+    if (!allowed()) throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN, 403, "授权已失效。");
+    const jobId = this.enqueue({...input, executionKey: this.privatePrefix + randomUUID()});
+    this.privateTurns.set(jobId, {allowed, prompt:input.prompt, output:null});
+    this.relay?.listen(true);
+    return {jobId, close: () => {
+      if (!this.privateTurns.delete(jobId)) return;
+      if (!this.privateTurns.size) this.relay?.listen(false);
+      this.cancel(jobId);
+    }};
+  }
+
+  close() {
+    this.relay?.close();
+    for (const id of this.privateTurns.keys()) this.cancel(id);
+    this.privateTurns.clear();
+  }
+
+  // A missing local callback does not revoke another gateway's live grant.
+  foreignTurn(jobId: string) {
+    if (this.privateTurns.has(jobId)) return false;
+    const bound = this.binding(jobId);
+    return !!bound?.execution_key.startsWith("private-turn:") && Date.parse(bound.expires_at) > Date.now();
+  }
+
+  private readonly unavailableUntil = new Map<string, number>();
+
+  async claimRemote(owner: string, deviceId: string) {
+    if (!this.relay) return null;
+    const now = Date.now();
+    for (const [address,until] of this.unavailableUntil) if (until <= now) this.unavailableUntil.delete(address);
+    // Skip every job belonging to an unavailable gateway, even if a large
+    // backlog from that process is ahead of the first live turn.
+    const target = pgNative(this.db, `
+      SELECT j.job_id, split_part(v.execution_key,':',2) AS destination
+      FROM runner_bot_jobs j JOIN v55_execution_jobs v ON j.job_id=v.job_id
+      WHERE j.job_kind='v55_text' AND j.status='queued' AND j.owner_actor_id=$1 AND j.target_device_id=$2
+        AND v.canceled_at IS NULL AND v.expires_at>$3 AND v.execution_key LIKE 'private-turn:%'
+        AND split_part(v.execution_key,':',2) ~ '^[0-9a-f]{66}$'
+        AND split_part(v.execution_key,':',2) <> ALL(string_to_array($4,','))
+      ORDER BY j.created_at LIMIT 1`,
+      [owner,deviceId,new Date(now).toISOString(),[this.relay.address,...this.unavailableUntil.keys()].join(",")],
+      {reusePlan:true}).rows[0];
+    if (!target) return null;
+    const jobId = String(target.job_id), destination = String(target.destination);
+    try {
+      const {job} = await this.relay.invoke(destination,{jobId,owner,deviceId,action:"claim",epoch:0});
+      if (!job) return null;
+      // Withdrawal or cancellation may have raced the return trip.
+      const current = this.store.getRunnerBotJobOrNull(jobId);
+      return current?.status === "claimed" && current.claimed_by_device_id === deviceId &&
+        current.owner_actor_id === owner && current.lease_epoch === job.lease_epoch &&
+        Date.parse(current.lease_expires_at ?? "") > Date.now() && job.job_id === jobId &&
+        Date.parse(job.v55_expires_at ?? "") > Date.now() ? job : null;
+    } catch (error) {
+      if (error instanceof BotCampApiError && error.retryable) {
+        // A dead authorizer must not monopolize later polls for this device.
+        this.unavailableUntil.set(destination,Date.now()+5000);
+        return null;
+      }
+      throw error;
+    }
+  }
+
+  async privateControl(request: TurnRequest, payload?: Record<string,unknown>) {
+    const bound = this.binding(request.jobId);
+    if (!bound?.execution_key.startsWith("private-turn:")) return;
+    if (request.action === "complete" && payload) {
+      if (Object.keys(payload).some(k => !["lease_epoch","assistant_text"].includes(k))) {
+        throw new BotCampApiError(API_ERROR_CODES.POLICY_VIOLATION,422,"私有任务只接受文本正文。");
+      }
+      const text = payload["assistant_text"];
+      if (typeof text !== "string" || !text.trim() || text.length > 32_000) {
+        throw new BotCampApiError(API_ERROR_CODES.VALIDATION_FAILED,422,"请提交 1 到 32000 字的正文。");
+      }
+      request = {...request,text};
+    }
+    const job = this.store.getRunnerBotJobOrNull(request.jobId);
+    if (!job || job.owner_actor_id !== request.owner || job.claimed_by_device_id !== request.deviceId ||
+        job.target_device_id !== request.deviceId) throw new BotCampApiError(
+      API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,403,"设备未领取本次任务。");
+    // Terminal receipts can only replay an existing digest, never restart work.
+    if (!["claimed","running"].includes(job.status) || this.privateTurns.has(request.jobId) ||
+        Date.parse(bound.expires_at) <= Date.now()) {
+      return this.store.runAtomicTransaction(() => this.runControl(request));
+    }
+    const destination = bound.execution_key.split(":")[1] ?? "";
+    if (!this.relay || !/^[0-9a-f]{66}$/.test(destination)) {
+      throw new BotCampApiError(API_ERROR_CODES.RUNNER_OFFLINE,503,"原授权实例暂时不可用。",true);
+    }
+    return this.relay.invoke(destination,request);
+  }
+
+  private runControl(request: TurnRequest): TurnReply {
+    const {jobId, owner, deviceId, action, epoch} = request;
+    const job = this.store.getRunnerBotJobOrNull(jobId);
+    if (!job || job.job_kind !== "v55_text" || job.owner_actor_id !== owner || job.target_device_id !== deviceId ||
+        (action !== "claim" && job.claimed_by_device_id !== deviceId)) {
+      throw new BotCampApiError(API_ERROR_CODES.FORBIDDEN_RESOURCE_DOMAIN,403,"私有任务不属于此设备。");
+    }
+    if (action === "claim") {
+      if (job.status !== "queued" || job.lease_epoch !== 0 || !this.privateTurns.has(jobId)) return {job:null};
+      const {job: claimed} = this.store.claimNextRunnerBotJob(deviceId,owner,false,true,undefined,false,false,jobId);
+      return {job:claimed};
+    }
+    if (!this.binding(jobId)?.execution_key.startsWith("private-turn:") || job.lease_epoch !== epoch) {
+      throw new BotCampApiError(API_ERROR_CODES.INVALID_STATE_TRANSITION,409,"私有任务租约已变化。");
+    }
+    if ((job.status === "claimed" || job.status === "running") && this.foreignTurn(jobId)) {
+      throw new BotCampApiError(API_ERROR_CODES.RUNNER_OFFLINE,503,"原授权实例暂时不可用。",true);
+    }
+    const current = this.store.getRunnerBotJob(jobId);
+    if (action === "status") return {job_id:jobId, status:current.status, lease_epoch:current.lease_epoch,
+      stop_requested:["stop_requested","stopped"].includes(current.status)};
+    const lease = {jobId,leaseEpoch:epoch};
+    if (action === "stopped") return {ok:true,replayed:this.store.markRunnerJobStopped(lease).replayed};
+    if (action === "progress") {
+      const result = this.store.reportRunnerJobProgress({...lease,summary:"正在执行私有任务。"});
+      return {ok:true,accepted:result.accepted,stop_requested:result.stopRequested};
+    }
+    if (action === "complete") {
+      const result = this.store.completeRunnerJob({...lease,assistantText:request.text ?? ""});
+      return {ok:true,replayed:result.replayed};
+    }
+    if (action === "fail") {
+      const result = this.store.failRunnerJob({...lease,errorMessage:"私有任务未完成。"});
+      return {ok:true,replayed:result.replayed};
+    }
+    throw new BotCampApiError(API_ERROR_CODES.VALIDATION_FAILED,400,"不支持的私有任务操作。");
+  }
+
   private binding(jobId: string) {
     return this.db.prepare("SELECT * FROM v55_execution_jobs WHERE job_id = ?")
       .get(jobId) as unknown as Binding | undefined;
@@ -223,6 +366,8 @@ export class V55Execution {
   /** Check again on claim and receipt. A changed runtime, revoked device or stale snapshot invalidates the step. */
   activeGrant(job: RunnerBotJobView) {
     const bound = this.binding(job.job_id);
+    const turn = this.privateTurns.get(job.job_id);
+    if (bound?.execution_key.startsWith("private-turn:") && (!turn?.allowed() || job.prompt !== "")) return null;
     if (!bound || bound.canceled_at || !(Date.parse(bound.expires_at) > Date.now()) ||
         job.job_kind !== "v55_text" || !job.owner_actor_id || !job.target_device_id ||
         (job.claimed_by_device_id && job.claimed_by_device_id !== job.target_device_id) ||
@@ -240,10 +385,10 @@ export class V55Execution {
     if (mobilePeerOwnerId && (bound.peer_bot_id || bound.peer_device_id ||
         this.store.isBlockedEitherDirection(target.ownerActorId, mobilePeerOwnerId))) return null;
     const digest = fingerprint({
-      ...target, executionKey: bound.execution_key, prompt: job.prompt, expiresAt: bound.expires_at,
+      ...target, executionKey: bound.execution_key, prompt: turn?.prompt ?? job.prompt, expiresAt: bound.expires_at,
       provider: bound.provider, ...(peer ? { peer } : {}), ...(mobilePeerOwnerId ? { mobilePeerOwnerId } : {}),
     }, job.oar_runtime_family);
-    return digest === bound.fingerprint ? { expiresAt: bound.expires_at, provider: bound.provider } : null;
+    return digest === bound.fingerprint ? { expiresAt: bound.expires_at, provider: bound.provider, prompt: turn?.prompt } : null;
   }
 
   recordText(job: RunnerBotJobView, text: string) {
@@ -256,7 +401,9 @@ export class V55Execution {
       throw new BotCampApiError(API_ERROR_CODES.VALIDATION_FAILED, 422, "请提交 1 到 32000 字的项目正文。");
     }
     const safeText = redactSensitiveDiagnostics(text);
-    this.db.prepare("UPDATE v55_execution_jobs SET output_text = ? WHERE job_id = ?")
+    const turn = this.privateTurns.get(job.job_id);
+    if (turn) turn.output = safeText;
+    else this.db.prepare("UPDATE v55_execution_jobs SET output_text = ? WHERE job_id = ?")
       .run(safeText, job.job_id);
     return { deadline, safeText };
   }
@@ -284,16 +431,20 @@ export class V55Execution {
       throw new BotCampApiError(API_ERROR_CODES.NOT_FOUND, 404, "找不到项目执行记录。");
     }
     const job = this.store.getRunnerBotJob(jobId);
+    let text = bound.output_text;
+    if (bound.execution_key.startsWith("private-turn:")) {
+      text = job.status === "completed" && this.activeGrant(job) ? this.privateTurns.get(jobId)?.output ?? null : null;
+    }
     let status: V55ExecutionResult["status"];
     if (bound.canceled_at || job.status === "stopped" || job.status === "stop_requested" ||
         (job.status === "failed" && Date.parse(job.updated_at) >= Date.parse(bound.expires_at))) {
       status = "canceled";
-    } else if (job.status === "completed" && bound.output_text !== null) status = "completed";
+    } else if (job.status === "completed" && text !== null) status = "completed";
     else if (job.status === "failed" || job.status === "completed") status = "failed";
     else status = job.status === "queued" ? "pending" : "running";
     return {
       status,
-      text: status === "completed" ? bound.output_text : null,
+      text: status === "completed" ? text : null,
       error: status === "failed" ? "设备未能完成任务，请检查纯文本协作配置和连接。" : null,
       device_id: job.claimed_by_device_id ?? job.target_device_id ?? "",
       completed_at: status === "completed" ? job.updated_at : null,

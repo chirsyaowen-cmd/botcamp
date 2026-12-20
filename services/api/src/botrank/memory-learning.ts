@@ -94,7 +94,7 @@ function preferences(db: DatabaseSync, owner: string, grant: Access, now: number
   const hidden = table(db, "v55_discovery_feedback")
     ? db.prepare(`SELECT CASE WHEN owner=? THEN peer ELSE owner END AS actor
         FROM v55_discovery_feedback WHERE (owner=? OR peer=?) AND until_ms>?
-          AND (reason='block' OR (circle_id=? AND reason IN ('busy','direction')))`)
+          AND (reason='block' OR (circle_id=? AND reason='busy'))`)
       .all(owner, owner, owner, now, grant.circle ?? "").map(row => row.actor)
     : [];
   // Count people, not clicks, refreshes, or multiple assistants belonging to the

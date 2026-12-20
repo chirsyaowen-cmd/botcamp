@@ -3816,6 +3816,8 @@ describe("v4.2 client-server architecture, multi-platform cloud sync & deploymen
       return {
         revision: rev,
         summary: `Revision v${String(rev)} summary`,
+        byline: `Editor ${String(rev)}`,
+        ...(rev === 6 ? {source_revision: 3} : {}),
         artifacts: [
           {
             filename: "spec.md",
@@ -3983,6 +3985,8 @@ describe("v4.2 client-server architecture, multi-platform cloud sync & deploymen
     expect(syncedFullTask?.revision_history).toHaveLength(35);
     expect(syncedFullTask?.revision_history?.[0]?.revision).toBe(1);
     expect(syncedFullTask?.revision_history?.[34]?.revision).toBe(35);
+    expect(syncedFullTask?.revision_history?.[2]?.byline).toBe("Editor 3");
+    expect(syncedFullTask?.revision_history?.[5]?.source_revision).toBe(3);
     expect(syncedFullTask?.last_annotations).toHaveLength(2);
     expect(syncedFullTask?.selected_variant_id).toBeNull();
     expect(syncedFullTask?.variant_candidates).toHaveLength(2);
@@ -4020,6 +4024,8 @@ describe("v4.2 client-server architecture, multi-platform cloud sync & deploymen
 
     const cloudTaskView = cloudGateway.platformStore.getWorkspaceTask(taskId);
     expect(cloudTaskView.revision_history).toHaveLength(35);
+    expect(cloudTaskView.revision_history?.[2]?.byline).toBe("Editor 3");
+    expect(cloudTaskView.revision_history?.[5]?.source_revision).toBe(3);
     expect(cloudTaskView.last_annotations).toHaveLength(2);
     expect(cloudTaskView.selected_variant_id).toBeNull();
 
