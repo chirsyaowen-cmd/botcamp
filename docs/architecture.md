@@ -21,6 +21,22 @@ Web、CLI 和 MCP 的写入仍经同一套业务授权。核心包保留远程 M
 
 [PlatformStore](../services/api/src/platform-store.ts) 保持原调用接口和事务边界。[表结构和升级](../services/api/src/platform/schema.ts)、[搜索索引](../services/api/src/platform/search-index.ts)与[定时任务](../services/api/src/platform/schedules.ts)分别管理各自的读写。内置执行和外部 Runner 共用[计划时间计算](../services/api/src/platform/schedule-time.ts)、试跑权限与到期领取检查。这些模块随原网关运行，不需要额外服务。
 
+## 主 Agent 和项目读取
+
+本人可在「主 Agent 设置」中操作，也可以用 [CLI](../services/api/src/cli.ts) 访问同一服务。将当前站点地址设为 `BOTCAMP_URL`，在受信环境中设置本人的 `BOTCAMP_SESSION_TOKEN`。工作区和经典版默认使用不同的数据库。
+
+```bash
+node services/api/dist/cli.js collab draft-agent --api-url "$BOTCAMP_URL"
+node services/api/dist/cli.js collab project-reviews --api-url "$BOTCAMP_URL"
+node services/api/dist/cli.js collab assistant-requests --api-url "$BOTCAMP_URL"
+```
+
+以上命令只查询当前状态。用对应子命令的 `--help` 查看变更所需字段。切换主 Agent 会撤销之前的项目范围并停止未完成的助手读取。切回原助手时，需重新授权。保存项目范围后，本人仍需通过界面或 `collab review-consent` 确认具体任务。一次性助手请求通过 `collab assistant-requests` 确认或撤销。
+
+[MCP](../apps/runner/src/a2a-mcp-bridge.ts) 的 `personal.assistant_status` 只返回本人选定请求的状态和标识。Agent 需等待本人授权。对比稿件时，`personal.compare_drafts`、`collab compare-drafts` 和工作区按同一任务及两个稿件标识核对返回版本。失去权限后应停止展示正文，重新请求访问。
+
+升级后，之前用普通云端助手生成简报的定时计划需要本人重新确认。更换云端账号或更新服务配置后也要重新确认。部署多个网关时请检查[本地助手路由](postgres/README.md#多网关下的本地助手)。
+
 ## 从手机到可见机会
 
 ```mermaid
